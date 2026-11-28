@@ -256,6 +256,7 @@ check "fresh-default-dropdown-switch-back" "$LOG/probe-fresh-default.log" "UIPRO
 check "fresh-default-dropdown-legacy-merge" "$LOG/probe-fresh-default.log" "UIPROBE-DROPDOWN legacy_hosts=1 legacy_tabs=2 panel=true roles_after_capture=\[\]"
 check "fresh-default-dropdown-two-windows" "$LOG/probe-fresh-default.log" "UIPROBE-DROPDOWN two_windows panel_is_focused=true visible_after_enable=1 visible_after_active_click=1 key_is_panel=true"
 check "fresh-default-dropdown-race-show" "$LOG/probe-fresh-default.log" "UIPROBE-DROPDOWN race_hide_show visible=true at_target=true "
+check "fresh-default-dropdown-race-placement" "$LOG/probe-fresh-default.log" "UIPROBE-DROPDOWN race_placement_mid_slide visible=true at_new_target=true "
 check "fresh-default-dropdown-race-off" "$LOG/probe-fresh-default.log" "UIPROBE-DROPDOWN race_hide_off visible=true panel=false "
 check "fresh-default-dropdown-off" "$LOG/probe-fresh-default.log" "UIPROBE-DROPDOWN off_restores .* resizable=true closable=true level_normal=true movable=true lights=true toggle_noop=true"
 # Spec 2026-10-02 §3/§7: the workspace sidebar, both sides, large chrome,

@@ -5621,16 +5621,22 @@ extension MemtermAppDelegate {
         // window; quiet runs are never the ACTIVE app, so a real key-window
         // transition may not happen — they drive the delegate entry point.
         var scratch: NSWindow?
+        var realKeyPath = false
         func loseFocus() {
+            realKeyPath = false
             if ProbeSupport.visible {
                 let window = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 200, height: 120),
                                       styleMask: [.titled], backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false
                 window.makeKeyAndOrderFront(nil)
                 scratch = window
-            } else if let panel = dropdown.panelHost {
-                dropdown.panelResignedKey(panel)
+                // While the person is using another app, macOS will not make
+                // a memterm window key, so the real transition cannot happen;
+                // fall back to the delegate entry point it would call.
+                realKeyPath = window.isKeyWindow
+                if realKeyPath { return }
             }
+            if let panel = dropdown.panelHost { dropdown.panelResignedKey(panel) }
         }
         probe.add(ProbeStep(
             name: "dropdown-focus-loss", timeout: 8,
@@ -5642,7 +5648,7 @@ extension MemtermAppDelegate {
             assert: { [self] in
                 scratch?.close()
                 scratch = nil
-                print("UIPROBE-DROPDOWN focus_loss_hides=true real_key_path=\(ProbeSupport.visible)")
+                print("UIPROBE-DROPDOWN focus_loss_hides=true real_key_path=\(realKeyPath)")
                 applyConfigLive(dropdownConfig(hideOnFocusLoss: false))
                 dropdown.show()
                 loseFocus()
@@ -5950,9 +5956,33 @@ extension MemtermAppDelegate {
                 let window = dropdown.panelHost?.window
                 let target = dropdown.targetFrame(config)
                 let atTarget = window.map { $0.frame.equalTo(target) } ?? false
-                print("UIPROBE-DROPDOWN race_hide_show visible=\(window?.isVisible == true) at_target=\(atTarget) frame=\(window.map { frameString($0.frame) } ?? "nil")")
+                let stats = dropdown.probeSlideStats
+                print("UIPROBE-DROPDOWN race_hide_show visible=\(window?.isVisible == true) at_target=\(atTarget) frame=\(window.map { frameString($0.frame) } ?? "nil") ticks=\(stats.ticks) max_tick_ms=\(Int(stats.maxTickMs)) progress=\(String(format: "%.2f", stats.progress))")
                 guard window?.isVisible == true, atTarget else {
                     throw ProbeFailure("a hide immediately followed by show did not end down at the panel frame")
+                }
+            }))
+        // Codex review: a live placement change mid-slide must win — the
+        // slide is settled, not left to finish at the old target.
+        probe.add(ProbeStep(
+            name: "dropdown-race-placement-mid-slide", timeout: 6,
+            action: { [self] in
+                dropdown.probeSlideSeconds = nil
+                dropdown.hide()
+                dropdown.probeSlideSeconds = 0.3
+                dropdown.show()
+                applyConfigLive(dropdownConfig(edge: "top", width: 0.6, height: 0.4, align: "left"))
+                raceDeadline = Date().addingTimeInterval(0.9)
+            },
+            condition: { Date() >= raceDeadline },
+            assert: { [self] in
+                let window = dropdown.panelHost?.window
+                let target = dropdown.targetFrame(config)
+                let atTarget = window.map { $0.frame.equalTo(target) } ?? false
+                print("UIPROBE-DROPDOWN race_placement_mid_slide visible=\(window?.isVisible == true) at_new_target=\(atTarget) frame=\(window.map { frameString($0.frame) } ?? "nil") target=\(frameString(target))")
+                applyConfigLive(dropdownConfig())
+                guard window?.isVisible == true, atTarget else {
+                    throw ProbeFailure("a placement change during a slide did not end at the new placement")
                 }
             }))
         probe.add(ProbeStep(
@@ -6047,6 +6077,10 @@ extension MemtermAppDelegate {
         guard before.origin.y == 0, before.insetTop == 0, tried.y == 0 else {
             throw ProbeFailure("\(label): the tab strip is shifted or scrolls vertically (origin \(before.origin), inset \(before.insetTop), after try \(tried))")
         }
+        // Quiet runs must exercise the INACTIVE-window first click (the
+        // founder's case). macOS can hand activation to this offscreen app
+        // when another app closes; give it back before clicking.
+        if ProbeSupport.quiet, NSApp.isActive { NSApp.deactivate() }
         let ids = strip.probeTabIds()
         let targets = ids.filter { $0 != host.selectedTab?.tabId }.prefix(2)
         guard targets.count == 2 else { throw ProbeFailure("\(label): needs 3+ tabs (have \(ids.count))") }

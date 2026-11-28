@@ -40,7 +40,9 @@ final class DropdownController {
     /// re-checked until a relaunch).
     private var grantPoll: Timer?
     /// The panel currently sliding away (ignored by focus-loss hiding).
-    private var hiding: WindowHostController?
+    /// Weak: app.hosts owns live hosts; a host closed mid-slide must not
+    /// be kept alive here until the next show.
+    private weak var hiding: WindowHostController?
     /// Bumped by every show/hide/mode change: a slide-away completion only
     /// orders the window out if nothing happened since it started (a quick
     /// hide → show must not vanish when the old slide finishes).
@@ -100,8 +102,10 @@ final class DropdownController {
             return
         }
         // A live change of placement re-lays the panel if it is showing.
-        if let host = panelHost, host.window?.isVisible == true, hiding !== host {
-            host.window?.setFrame(targetFrame(config), display: true)
+        // A slide in flight is settled first, or its next tick would
+        // overwrite the new placement and finish at the old target.
+        if let host = panelHost, let window = host.window, window.isVisible, hiding !== host {
+            settleFrame(window, at: targetFrame(config))
         }
     }
 
@@ -109,6 +113,7 @@ final class DropdownController {
     /// window — saved frame, level, style — and stays on screen if it
     /// belongs to the active workspace.
     private func leavePanelMode() {
+        cancelSlide()
         hiding = nil
         generation += 1
         // Every host, not just panels: one may still be waiting on a
@@ -406,7 +411,7 @@ final class DropdownController {
         // A slide-away may still be running (hide → show in quick
         // succession): settle it first, or the two animations fight and the
         // panel stops part-way (visible-probe finding, 2026-11-23).
-        Self.settleFrame(window, at: hidden)
+        settleFrame(window, at: hidden)
         window.alphaValue = 1
         if Self.trace { NSLog("memterm dropdown: show (app active=%d)", NSApp.isActive ? 1 : 0) }
         if !ProbeSupport.quiet {
@@ -436,7 +441,7 @@ final class DropdownController {
         let hidden = DropdownLayout.hiddenFrame(target: target, screen: screenFrame(config),
                                                 edge: edge(config))
         // Same in reverse: a slide-in still running stops where it is.
-        Self.settleFrame(window, at: window.frame)
+        settleFrame(window, at: window.frame)
         animate(window, to: hidden, config: config) { [weak self, weak host] in
             guard let self, let host, self.generation == started,
                   self.hiding === host, host.isPanel else { return }
@@ -468,6 +473,9 @@ final class DropdownController {
         for stale in app.hosts where stale.isPanel || stale.workspaceId != active {
             stale.cancelPendingPanelEntry()
             guard stale.isPanel else { continue }
+            // Its slide stops before its normal frame comes back, or a late
+            // tick would overwrite the restored frame.
+            if let window = stale.window { cancelSlide(owning: window) }
             if hiding === stale { hiding = nil }
             if stale.window?.isVisible == true { stale.orderOutReleasingSurfaces() }
             stale.exitPanelPresentation()
@@ -537,14 +545,10 @@ final class DropdownController {
                                    align: DropdownLayout.Align(rawValue: config.dropdownAlign) ?? .center)
     }
 
-    /// Ends any frame animation in flight and puts the window at `frame`. A
-    /// zero-length animation group replaces the running one; the plain
-    /// setFrame makes the model frame exact.
-    static func settleFrame(_ window: NSWindow, at frame: NSRect) {
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0
-            window.animator().setFrame(frame, display: false)
-        })
+    /// Ends any slide in flight (its completion never runs) and puts the
+    /// window at `frame`.
+    func settleFrame(_ window: NSWindow, at frame: NSRect) {
+        cancelSlide()
         window.setFrame(frame, display: false)
     }
 
@@ -554,6 +558,7 @@ final class DropdownController {
 
     private func animate(_ window: NSWindow, to frame: NSRect, config: Config,
                          completion: (() -> Void)?) {
+        cancelSlide()
         let duration = probeSlideSeconds ?? (ProbeSupport.quiet || ProbeSupport.isUIProbe
             ? 0 : Double(config.dropdownAnimationMs) / 1000)
         guard duration > 0 else {
@@ -561,10 +566,66 @@ final class DropdownController {
             completion?()
             return
         }
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = duration
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            window.animator().setFrame(frame, display: true)
-        }, completionHandler: completion)
+        // Driven by our own timer, not NSAnimationContext (visible-probe
+        // finding 2026-11-28: AppKit's window-frame animation could not be
+        // reliably cancelled — a hide then an immediate show left the panel
+        // stopped part-way). Each tick places the frame from elapsed time,
+        // so the slide always lands on `frame`; a new slide invalidates the
+        // old timer, so a superseded slide's completion never runs.
+        let start = window.frame
+        let began = CACurrentMediaTime()
+        probeSlideStats = (0, 0, 0)
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self, weak window] timer in
+            guard let window else { timer.invalidate(); return }
+            let progress = min(1, (CACurrentMediaTime() - began) / duration)
+            let eased = 1 - pow(1 - progress, 3)  // ease-out
+            let tickStart = CACurrentMediaTime()
+            window.setFrame(Self.interpolate(start, frame, CGFloat(eased)), display: true)
+            if let self {
+                let ms = (CACurrentMediaTime() - tickStart) * 1000
+                self.probeSlideStats = (self.probeSlideStats.ticks + 1,
+                                        max(self.probeSlideStats.maxTickMs, ms), progress)
+            }
+            guard progress >= 1 else { return }
+            timer.invalidate()
+            if self?.slideTimer === timer { self?.slideTimer = nil }
+            completion?()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        slideTimer = timer
+        slideWindow = window
+    }
+
+    private static func interpolate(_ a: NSRect, _ b: NSRect, _ t: CGFloat) -> NSRect {
+        NSRect(x: a.minX + (b.minX - a.minX) * t, y: a.minY + (b.minY - a.minY) * t,
+               width: a.width + (b.width - a.width) * t,
+               height: a.height + (b.height - a.height) * t)
+    }
+
+    /// MEMTERM_UI_PROBE: the last slide's tick count, slowest tick and
+    /// progress (race-leg diagnostics).
+    var probeSlideStats: (ticks: Int, maxTickMs: Double, progress: Double) = (0, 0, 0)
+
+    /// The slide in flight, if any. Cancelled by the next slide, by settling
+    /// and by leaving quake mode.
+    private var slideTimer: Timer?
+
+    /// The window the slide in flight moves.
+    private weak var slideWindow: NSWindow?
+
+    /// Stops any slide in flight WITHOUT running its completion.
+    func cancelSlide() {
+        slideTimer?.invalidate()
+        slideTimer = nil
+        slideWindow = nil
+    }
+
+    /// Stops the slide in flight only if it moves `window` (closing or
+    /// restoring a sibling must not cancel the panel's slide).
+    func cancelSlide(owning window: NSWindow) {
+        // The cancelled slide-away's completion is what clears `hiding`.
+        if hiding?.window === window { hiding = nil }
+        guard slideWindow === window else { return }
+        cancelSlide()
     }
 }

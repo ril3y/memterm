@@ -813,6 +813,7 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         firstResponderObservation = nil
+        if let window { app.dropdown.cancelSlide(owning: window) }
         let remaining = tabs
         tabs = []
         selectedTab = nil
