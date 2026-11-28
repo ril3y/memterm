@@ -5557,6 +5557,22 @@ extension MemtermAppDelegate {
                 }
             }))
 
+        // Founder bug 2026-11-23: tab clicks in the drop-down only sometimes
+        // landed. With the bar on top, then in a sidebar (strip = top row).
+        probe.add(ProbeStep(
+            name: "dropdown-tab-clicks",
+            assert: { [self] in
+                guard let host = dropdown.panelHost else { throw ProbeFailure("no panel") }
+                try ensureTabs(3, in: host, label: "dropdown")
+                try assertTabStripClicks(host, label: "dropdown-top-bar")
+                guard originalConfig.workspaceBar else { return }
+                var side = dropdownConfig()
+                side.workspaceBarPosition = .left
+                applyConfigLive(side)
+                defer { applyConfigLive(dropdownConfig()) }
+                try assertTabStripClicks(host, label: "dropdown-sidebar")
+            }))
+
         // Toggle OFF: slides off its edge and orders out; the host and its
         // live tabs stay (the panel is hidden, not closed).
         probe.add(ProbeStep(
@@ -5997,6 +6013,116 @@ extension MemtermAppDelegate {
             }))
     }
 
+    /// Founder bug 2026-11-23: in the drop-down (and whenever the tab strip
+    /// is the window's top row) tab clicks only sometimes landed, and a drag
+    /// scrolled the strip. Checks the strip is not shifted or scrollable, then
+    /// clicks two unselected tabs near their TOP edge — the part that missed —
+    /// through the window's real event path (sendEvent; quiet runs are never
+    /// the active app, so this also covers a click on an inactive window).
+    /// Each point is hit-tested first: a miss must fail the step, never start
+    /// a window-drag loop.
+    /// Adds tabs through the real ⌘T path until `host` has `count`, bounded
+    /// to the number missing; fails if a new tab lands anywhere else (a
+    /// focus regression must not spawn tabs into a sibling forever).
+    func ensureTabs(_ count: Int, in host: WindowHostController, label: String) throws {
+        for _ in 0..<max(0, count - host.tabs.count) {
+            let before = host.tabs.count
+            host.focusWindow()
+            newWindowForTab(nil)
+            guard host.tabs.count == before + 1 else {
+                throw ProbeFailure("\(label): ⌘T did not add a tab to the target window (\(before) → \(host.tabs.count))")
+            }
+        }
+    }
+
+    func assertTabStripClicks(_ host: WindowHostController, label: String) throws {
+        guard let window = host.window, let frameView = window.contentView?.superview else {
+            throw ProbeFailure("\(label): no window")
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
+        let strip = host.tabStrip!
+        let before = strip.probeScrollState
+        let tried = strip.probeTryScroll(to: NSPoint(x: 0, y: 24))
+        print("UIPROBE-TABCLICK \(label) origin=\(Int(before.origin.x)),\(Int(before.origin.y)) inset_top=\(Int(before.insetTop)) after_scroll_try_y=\(Int(tried.y))")
+        guard before.origin.y == 0, before.insetTop == 0, tried.y == 0 else {
+            throw ProbeFailure("\(label): the tab strip is shifted or scrolls vertically (origin \(before.origin), inset \(before.insetTop), after try \(tried))")
+        }
+        let ids = strip.probeTabIds()
+        let targets = ids.filter { $0 != host.selectedTab?.tabId }.prefix(2)
+        guard targets.count == 2 else { throw ProbeFailure("\(label): needs 3+ tabs (have \(ids.count))") }
+        for id in targets {
+            guard let frame = strip.probeItemFrameInWindow(of: id) else {
+                throw ProbeFailure("\(label): tab \(id.prefix(8)) has no frame")
+            }
+            let point = NSPoint(x: frame.midX, y: frame.maxY - 3)
+            guard let hit = frameView.hitTest(point),
+                  hit is TabItemView || hit.superview is TabItemView else {
+                throw ProbeFailure("\(label): the top of tab \(id.prefix(8)) hits \(frameView.hitTest(point).map { String(describing: type(of: $0)) } ?? "nothing"), not the tab")
+            }
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                if let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                  timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: window.windowNumber, context: nil,
+                                                  eventNumber: 0, clickCount: 1,
+                                                  pressure: type == .leftMouseDown ? 1 : 0) {
+                    window.sendEvent(event)
+                }
+            }
+            let selected = host.selectedTab?.tabId == id
+            print("UIPROBE-TABCLICK \(label) tab=\(id.prefix(8)) selected=\(selected) app_active=\(NSApp.isActive) key=\(window.isKeyWindow)")
+            // Quiet runs are never the active app: there this click IS the
+            // first click on an inactive window (the founder's case), and
+            // the step must prove that, not just log it.
+            if ProbeSupport.quiet, NSApp.isActive {
+                throw ProbeFailure("\(label): quiet run unexpectedly active — the first-click path was not exercised")
+            }
+            guard selected else {
+                throw ProbeFailure("\(label): a click on the top of tab \(id.prefix(8)) did not select it (app active=\(NSApp.isActive), key=\(window.isKeyWindow))")
+            }
+        }
+        // Founder 2026-11-23 ("double clicking on a tab doesn't bring up the
+        // rename"): a real double-click near the top edge opens the rename
+        // sheet; cancelled again here.
+        guard let id = targets.first, let frame = strip.probeItemFrameInWindow(of: id) else { return }
+        let point = NSPoint(x: frame.midX, y: frame.maxY - 3)
+        for count in [1, 2] {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                if let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                  timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: window.windowNumber, context: nil,
+                                                  eventNumber: 0, clickCount: count,
+                                                  pressure: type == .leftMouseDown ? 1 : 0) {
+                    window.sendEvent(event)
+                }
+            }
+        }
+        let sheet = window.attachedSheet
+        print("UIPROBE-TABCLICK \(label) double_click_rename_sheet=\(sheet != nil)")
+        if let sheet { window.endSheet(sheet, returnCode: .alertSecondButtonReturn) }
+        guard sheet != nil else {
+            throw ProbeFailure("\(label): double-clicking the top of a tab did not open Rename")
+        }
+        // Overflow still scrolls SIDEWAYS (only vertical is pinned): add
+        // tabs until they cannot fit at the minimum tab width (bounded by
+        // that arithmetic), scroll right, then close the extras again.
+        let viewport = strip.probeWidths.viewport
+        let needed = Int(viewport / CGFloat(TabStripLayout.minTabWidth)) + 2
+        let tabsBefore = Set(host.tabs.map(\.tabId))
+        try ensureTabs(needed, in: host, label: label)
+        window.contentView?.layoutSubtreeIfNeeded()
+        strip.layoutSubtreeIfNeeded()
+        let widths = strip.probeWidths
+        let moved = strip.probeTryScroll(to: NSPoint(x: 60, y: 24))
+        let back = strip.probeTryScroll(to: NSPoint(x: 0, y: 0))
+        for tab in host.tabs where !tabsBefore.contains(tab.tabId) {
+            host.close(tab: tab, userInitiated: false)
+        }
+        print("UIPROBE-TABCLICK \(label) overflow_doc=\(Int(widths.document)) viewport=\(Int(widths.viewport)) overflow_scroll_x=\(Int(moved.x)) overflow_scroll_y=\(Int(moved.y)) back_x=\(Int(back.x))")
+        guard widths.document > widths.viewport, moved.x > 0, moved.y == 0, back.x == 0 else {
+            throw ProbeFailure("\(label): overflowing tabs must scroll sideways only (got \(moved), back \(back))")
+        }
+    }
+
     /// Spec 2026-10-02 §3/§7: the workspace bar as a sidebar. Left, then
     /// right: the tab strip stays a full-width top row, the bar becomes a
     /// column under it on that side, the terminal fills the rest, chips
@@ -6083,6 +6209,17 @@ extension MemtermAppDelegate {
                     try check(side)
                 }))
         }
+        // Sidebar position: the tab strip is the window's TOP row.
+        probe.add(ProbeStep(
+            name: "tab-strip-top-row-clicks",
+            assert: { [self] in
+                guard originalConfig.workspaceBar, let host = keyHost() else {
+                    probe.skipLine(step: "tab-strip-top-row-clicks", reason: "workspace_bar=false")
+                    return
+                }
+                try ensureTabs(3, in: host, label: "sidebar")
+                try assertTabStripClicks(host, label: "sidebar")
+            }))
         // Large chrome (Appearance › Size follows the terminal font): at
         // font 26 the column is 320 pt and chip chrome doubles — the chip
         // must still span the column with its name inside (Codex review:

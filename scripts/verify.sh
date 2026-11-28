@@ -263,6 +263,13 @@ check "fresh-default-dropdown-off" "$LOG/probe-fresh-default.log" "UIPROBE-DROPD
 check "fresh-default-sidebar-left" "$LOG/probe-fresh-default.log" "UIPROBE-SIDEBAR side=left .* columns=1 stacked=true gear_in_strip=true"
 check "fresh-default-sidebar-right" "$LOG/probe-fresh-default.log" "UIPROBE-SIDEBAR side=right .* columns=1 stacked=true gear_in_strip=true"
 check "fresh-default-sidebar-overflow" "$LOG/probe-fresh-default.log" "UIPROBE-SIDEBAR overflow=[1-9][0-9]* hidden_chips=[1-9][0-9]* title=false active_visible=true"
+# Founder bug 2026-11-23: tab clicks only sometimes landed and a drag scrolled
+# the strip (titlebar content inset on the top-row strip; first click spent
+# on activation). Real sendEvent clicks near each tab's top edge, inactive
+# app, plus a double-click rename — top bar, sidebar, drop-down.
+check "fresh-default-tab-clicks-sidebar" "$LOG/probe-fresh-default.log" "UIPROBE-TABCLICK sidebar double_click_rename_sheet=true"
+check "fresh-default-tab-clicks-dropdown" "$LOG/probe-fresh-default.log" "UIPROBE-TABCLICK dropdown-sidebar double_click_rename_sheet=true"
+check "fresh-default-tab-strip-overflow" "$LOG/probe-fresh-default.log" "UIPROBE-TABCLICK dropdown-top-bar overflow_doc=[0-9]+ viewport=[0-9]+ overflow_scroll_x=[1-9][0-9]* overflow_scroll_y=0 back_x=0"
 check "fresh-default-sidebar-top" "$LOG/probe-fresh-default.log" "UIPROBE-SIDEBAR back_to_top .* gear=true"
 check "fresh-default-dropdown-size-typing" "$LOG/probe-fresh-default.log" "UIPROBE-DROPDOWN settings_typed_field=40 width_after_typing=0.4 "
 check "fresh-default-dropdown-close-all" "$LOG/probe-fresh-default.log" "UIPROBE-DROPDOWN close_all_then_hotkey=true active_before=other panel_in_default=true tab_live=true "

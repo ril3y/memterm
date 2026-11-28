@@ -7,6 +7,13 @@ import SwiftTerm
 // window controller reads for titles and split inheritance.
 
 class PaneView: LocalProcessTerminalView {
+    /// In the drop-down, the first click into a pane lands even while memterm
+    /// is not the active app (founder bug 2026-11-23). Normal windows keep
+    /// the standard macOS behavior: the first click activates.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        (window as? HostWindow)?.presentsAsPanel == true || super.acceptsFirstMouse(for: event)
+    }
+
     var copyOnSelect = true
     var paneTitle = ""
     /// Local filesystem path from OSC 7, when the shell reports one.

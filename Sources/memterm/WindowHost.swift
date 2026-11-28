@@ -762,6 +762,7 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         window.hidesOnDeactivate = false
         window.isExcludedFromWindowsMenu = true
         window.allowsOffscreenFrames = true
+        window.presentsAsPanel = true
         setTrafficLightsHidden(true)
         refocusSelectedPane()
         completion?()
@@ -782,6 +783,7 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         window.hidesOnDeactivate = saved.hidesOnDeactivate
         window.isExcludedFromWindowsMenu = saved.excludedFromWindowsMenu
         window.allowsOffscreenFrames = ProbeSupport.quiet
+        window.presentsAsPanel = false
         setTrafficLightsHidden(false)
         // A zero-length animation group settles any slide still running, so
         // it cannot land on top of the restored frame afterwards.
@@ -857,6 +859,11 @@ private final class TabContentContainerView: NSView {
 /// screen (visible-probe finding, 2026-09-09) and the slide would stop short.
 final class HostWindow: NSWindow {
     var allowsOffscreenFrames = false
+    /// True while presented as the drop-down panel: its terminal panes take
+    /// the first click even when memterm is not the active app (founder bug
+    /// 2026-11-23 — the panel drops over another app, and that click is the
+    /// one the user means).
+    var presentsAsPanel = false
 
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         allowsOffscreenFrames ? frameRect : super.constrainFrameRect(frameRect, to: screen)

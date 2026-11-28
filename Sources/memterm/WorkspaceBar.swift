@@ -876,6 +876,10 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
     /// drag affordance instead.
     override var mouseDownCanMoveWindow: Bool { false }
 
+    /// Same as tabs (founder bug 2026-11-23): the first click on an
+    /// inactive window's chip switches, it is not spent on activation.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     /// The whole chip is one click target: the label must never swallow
     /// clicks or right-clicks (an NSTextField would otherwise receive them
     /// and drop the context-menu path). While the inline editor is up, its

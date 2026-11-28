@@ -61,6 +61,18 @@ final class TabStripView: NSVisualEffectView {
         separator.layer?.backgroundColor = NSColor.separatorColor.cgColor
         addSubview(separator)
 
+        // Founder bug 2026-11-23 ("dragging on the tabs made scrolling a
+        // thing"; tab clicks only sometimes landing): when the strip is the
+        // window's TOP row (sidebar position, or workspace bar hidden) it
+        // sits under the transparent titlebar, and NSScrollView's default
+        // automaticallyAdjustsContentInsets pushed the tabs down by the
+        // titlebar overlap — clipped, vertically scrollable by a drag, and
+        // the upper part of each visible tab hit empty strip. The strip
+        // never insets and never scrolls vertically (TabStripClipView); it
+        // scrolls sideways only when more tabs exist than fit.
+        scrollView.contentView = TabStripClipView()
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsetsZero
         scrollView.drawsBackground = false
         scrollView.hasHorizontalScroller = false
         scrollView.hasVerticalScroller = false
@@ -291,6 +303,31 @@ final class TabStripView: NSVisualEffectView {
         items.first { $0.tab?.tabId == tabId }?.probeActivityView
     }
 
+    /// MEMTERM_UI_PROBE: the strip's scroll offset and content insets —
+    /// both must stay zero while every tab fits (founder bug 2026-11-23).
+    var probeScrollState: (origin: NSPoint, insetTop: CGFloat) {
+        (scrollView.contentView.bounds.origin, scrollView.contentInsets.top)
+    }
+
+    /// MEMTERM_UI_PROBE: document vs viewport width (overflow diagnostics).
+    var probeWidths: (document: CGFloat, viewport: CGFloat, strip: CGFloat) {
+        (content.frame.width, scrollView.contentView.bounds.width, bounds.width)
+    }
+
+    /// MEMTERM_UI_PROBE: tries to scroll the strip the way a drag or wheel
+    /// would, returning where it ended up.
+    func probeTryScroll(to point: NSPoint) -> NSPoint {
+        scrollView.contentView.scroll(to: point)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        return scrollView.contentView.bounds.origin
+    }
+
+    /// MEMTERM_UI_PROBE: a tab item's frame in WINDOW coordinates.
+    func probeItemFrameInWindow(of tabId: String) -> NSRect? {
+        guard let item = items.first(where: { $0.tab?.tabId == tabId }) else { return nil }
+        return item.convert(item.bounds, to: nil)
+    }
+
     func probeTabIds() -> [String] {
         items.compactMap { $0.tab?.tabId }
     }
@@ -339,6 +376,35 @@ final class TabStripView: NSVisualEffectView {
             eventNumber: 0, clickCount: 2, pressure: 1) else { return false }
         item.mouseDown(with: event)
         return true
+    }
+}
+
+/// The strip's clip view: vertical origin pinned at 0, horizontal origin
+/// clamped to the overflow range (0 when every tab fits), so no drag,
+/// autoscroll, wheel or inset can ever leave the tabs shifted.
+final class TabStripClipView: NSClipView {
+    /// y always 0; x within the overflow range for a viewport `width` wide
+    /// (0 when every tab fits).
+    private func clamped(_ origin: NSPoint, width: CGFloat) -> NSPoint {
+        let docWidth = documentView?.frame.width ?? 0
+        return NSPoint(x: min(max(0, origin.x), max(0, docWidth - width)), y: 0)
+    }
+
+    override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+        var rect = super.constrainBoundsRect(proposedBounds)
+        // The PROPOSED viewport's width: during a resize the current bounds
+        // are stale and would clamp x too early.
+        rect.origin = clamped(rect.origin, width: rect.width)
+        return rect
+    }
+
+    // scroll(to:) and setBoundsOrigin do not go through constrainBoundsRect.
+    override func scroll(to newOrigin: NSPoint) {
+        super.scroll(to: clamped(newOrigin, width: bounds.width))
+    }
+
+    override func setBoundsOrigin(_ newOrigin: NSPoint) {
+        super.setBoundsOrigin(clamped(newOrigin, width: bounds.width))
     }
 }
 
@@ -429,6 +495,11 @@ final class TabItemView: NSView {
 
     /// A tab body handles its own clicks — never a window drag.
     override var mouseDownCanMoveWindow: Bool { false }
+
+    /// Founder bug 2026-11-23: a click on a tab of an inactive window (the
+    /// drop-down over another app, most of all) selects it on the FIRST
+    /// click, like browser tabs — AppKit otherwise spends it on activation.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     var probeLabelColor: NSColor? { label.textColor }
     var probeAgentBadge: AgentBadge { activityView.agentBadge }
