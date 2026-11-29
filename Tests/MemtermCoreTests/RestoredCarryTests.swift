@@ -109,6 +109,21 @@ final class RestoredCarryTests: XCTestCase {
         XCTAssertEqual(carry.snapshotDecision(liveAdapter: nil), .clear)  // cwd-bound journal carry still drops
     }
 
+    // Codex review: when the cwd can't be verified, a folder-bound armed
+    // offer must not be typed; resume-by-id and relinquished offers may.
+    func testArmedOfferCwdCheckRequirement() {
+        var bound = RestoredCarry(snapshot: watcher, armed: (command: "tail -f build.log", snapshot: watcher),
+                                  startedCwd: "/tmp")
+        XCTAssertTrue(bound.armedOfferNeedsCwd("tail -f build.log"))
+        XCTAssertFalse(bound.armedOfferNeedsCwd("claude --continue"))  // not restore's offer
+        bound.relinquishArmedOffer()
+        XCTAssertFalse(bound.armedOfferNeedsCwd("tail -f build.log"))
+        let byId = RestoredCarry(snapshot: claude,
+                                 armed: (command: "claude --resume c680bbe1-0d06-412b-8adb-2525964d8075",
+                                         snapshot: claude), startedCwd: "/tmp")
+        XCTAssertFalse(byId.armedOfferNeedsCwd("claude --resume c680bbe1-0d06-412b-8adb-2525964d8075"))
+    }
+
     func testRelinquishKeepsTheJournalCarry() {
         var carry = RestoredCarry(snapshot: claude,
                                   armed: (command: "claude --continue", snapshot: claudeNoId),

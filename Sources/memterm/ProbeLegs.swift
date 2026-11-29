@@ -3710,6 +3710,7 @@ extension MemtermAppDelegate {
             .appendingPathComponent("memterm-probe-cd-\(UUID().uuidString.prefix(8))").path
         let cdAway = cdBase + "/elsewhere"
         let sshArgv = ["ssh", "-F", "./project.conf", "prod"]
+        var cdSent = false
         func cdCleanup() {
             if let controller = cdController { controller.close() }
             if let host = cdHost, let previous = cdPrevious { host.select(previous) }
@@ -3739,10 +3740,13 @@ extension MemtermAppDelegate {
                       let process = pane.process, process.running,
                       let cwd = ProcessInspector.cwd(of: process.shellPid) else { return false }
                 if RestoredCarry.real(cwd) == RestoredCarry.real(cdBase) {
-                    // Armed and journaled before the cd.
-                    guard pane.pendingResumeCommand == "ssh -F ./project.conf prod" else { return false }
+                    // Armed and journaled before the cd; then hold the timer
+                    // poll so only the ⌘R recheck can see the cd.
+                    guard !cdSent, pane.pendingResumeCommand == "ssh -F ./project.conf prod" else { return false }
                     memory?.pollNow()
+                    memory?.probeHoldTimerPoll = true
                     pane.send(txt: "cd \(cdAway)\r")
+                    cdSent = true
                     return false
                 }
                 return RestoredCarry.real(cwd) == RestoredCarry.real(cdAway)
@@ -3751,14 +3755,17 @@ extension MemtermAppDelegate {
                 guard let engine = memory, let pane = cdController?.allPanes().first else {
                     throw ProbeFailure("restore-cd fixture tab missing")
                 }
-                // ⌘R right after the cd, before the poll sees it: the gesture
-                // rechecks the cwd, so the stale ssh command is never typed.
+                // ⌘R right after the cd, with the timer poll held so only the
+                // gesture's recheck can see it: nothing may be typed.
                 let armedBefore = pane.pendingResumeCommand ?? "nil"
-                let viaGesture = keyController()?.currentPane() === pane
-                if viaGesture { typeResumeCommand(nil) } else { engine.recheckRestoreOffer(pane) }
-                print("UIPROBE-RESTORE-CD-GESTURE via_cmd_r=\(viaGesture) armed_before=\(armedBefore) pending_after=\(pane.pendingResumeCommand ?? "nil")")
-                guard pane.pendingResumeCommand == nil else {
-                    throw ProbeFailure("⌘R after a cd would still type the old folder's offer")
+                let typed = typeResumeOffer(into: pane)
+                engine.probeHoldTimerPoll = false
+                print("UIPROBE-RESTORE-CD-GESTURE armed_before=\(armedBefore) typed=\(typed ?? "nothing") pending_after=\(pane.pendingResumeCommand ?? "nil")")
+                guard armedBefore == "ssh -F ./project.conf prod" else {
+                    throw ProbeFailure("the restored ssh offer was not armed when ⌘R was pressed")
+                }
+                guard typed == nil, pane.pendingResumeCommand == nil else {
+                    throw ProbeFailure("⌘R after a cd typed or kept the old folder's offer")
                 }
                 engine.pollNow()
                 engine.pollNow()
@@ -3773,7 +3780,10 @@ extension MemtermAppDelegate {
                     throw ProbeFailure("the armed ⌘R command still targets the old folder after a cd")
                 }
             },
-            onFailure: { cdCleanup() }))
+            onFailure: { [self] in
+                memory?.probeHoldTimerPoll = false
+                cdCleanup()
+            }))
         probe.add(ProbeStep(
             name: "restore-cd-cleanup", timeout: 5,
             action: { cdCleanup() },

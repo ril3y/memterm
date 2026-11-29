@@ -98,6 +98,7 @@ final class MemoryEngine {
         // .common mode: the default mode starves timers while menus track or
         // a modal alert runs — exactly when a crash would flush stale state.
         let poll = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard self?.probeHoldTimerPoll != true else { return }
             self?.pollNow()
         }
         RunLoop.main.add(poll, forMode: .common)
@@ -245,11 +246,20 @@ final class MemoryEngine {
 
     /// ⌘R rechecks the shell's cwd first, so a restore offer that depends on
     /// its folder is never typed after a cd the 2 s poll hasn't seen yet.
-    func recheckRestoreOffer(_ pane: PaneView) {
+    /// Returns false when such an offer can't be verified (cwd unreadable):
+    /// it stays armed but is not typed. Other offers always may proceed.
+    func restoreOfferMayType(_ pane: PaneView) -> Bool {
         guard let process = pane.process, process.running,
-              let cwd = ProcessInspector.cwd(of: process.shellPid) else { return }
+              let cwd = ProcessInspector.cwd(of: process.shellPid) else {
+            return !pane.restoredCarry.armedOfferNeedsCwd(pane.pendingResumeCommand)
+        }
         disarmStaleRestoreOffer(pane, pane.restoredCarry.observe(cwd: cwd))
+        return true
     }
+
+    /// UI probe only: hold the 2 s timer poll so a leg can drive the ⌘R
+    /// recheck deterministically (explicit pollNow calls still run).
+    var probeHoldTimerPoll = false
 
     /// Leaving the folder a restored pane started in disarms the ⌘R offer
     /// restore armed there when it depends on that folder — only if it is

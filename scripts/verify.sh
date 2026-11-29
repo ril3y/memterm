@@ -249,7 +249,7 @@ check "fresh-default-rename-survives" "$LOG/probe-fresh-default.log" "UIPROBE-RE
 check "fresh-default-restore-carry" "$LOG/probe-fresh-default.log" "UIPROBE-RESTORE-CARRY adapter=claude offer=claude --resume [0-9a-f-]+ journaled_cwd=[^ ]+/unmounted/project live_cwd="
 check "fresh-default-restore-carry-forget" "$LOG/probe-fresh-default.log" "UIPROBE-RESTORE-CARRY-FORGET resurrected=false journaled_cwd=[^ ]+ pending=nil "
 check "fresh-default-restore-cd" "$LOG/probe-fresh-default.log" "UIPROBE-RESTORE-CD ssh_journaled=false pending=nil journaled_cwd=[^ ]+/elsewhere "
-check "fresh-default-restore-cd-gesture" "$LOG/probe-fresh-default.log" "UIPROBE-RESTORE-CD-GESTURE via_cmd_r=(true|false) armed_before=(ssh -F ./project.conf prod|nil) pending_after=nil"
+check "fresh-default-restore-cd-gesture" "$LOG/probe-fresh-default.log" "UIPROBE-RESTORE-CD-GESTURE armed_before=ssh -F ./project.conf prod typed=nothing pending_after=nil"
 # Spec 2026-10-02 §7 (one window): the mode presents the SAME window with
 # the same tabs, alone on screen; journals the resting frame with no role;
 # ⌘N/Move Tab never make a second window; switches keep one window; legacy

@@ -91,6 +91,13 @@ public struct RestoredCarry: Equatable {
         armedCommand = nil
     }
 
+    /// Whether typing `pending` requires a verified cwd: it is restore's
+    /// armed offer and that offer depends on the folder it started in.
+    public func armedOfferNeedsCwd(_ pending: String?) -> Bool {
+        guard let armedCommand, pending == armedCommand else { return false }
+        return !armedSurvivesCd
+    }
+
     /// The cwd to journal for an observed shell cwd.
     public func journalCwd(observed: String?) -> String? {
         if let savedCwd, let observed, Self.real(observed) == startedCwd { return savedCwd }

@@ -1014,10 +1014,19 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
             serial.performReconnectGesture()
             return
         }
-        memory?.recheckRestoreOffer(pane)
-        guard let command = pane.pendingResumeCommand else { return }
+        typeResumeOffer(into: pane)
+    }
+
+    /// The ⌘R typing path, returning exactly what was typed (nil = nothing).
+    /// A restore offer bound to its folder is rechecked against the shell's
+    /// cwd first and never typed after a cd or when the cwd can't be read.
+    @discardableResult
+    func typeResumeOffer(into pane: PaneView) -> String? {
+        guard memory?.restoreOfferMayType(pane) ?? true,
+              let command = pane.pendingResumeCommand else { return nil }
         pane.send(txt: command)
         pane.pendingResumeCommand = nil
+        return command
     }
 
     // MARK: - Serial (feature/serial UX)
