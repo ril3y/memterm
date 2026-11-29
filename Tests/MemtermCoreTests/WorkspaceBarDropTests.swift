@@ -128,3 +128,17 @@ final class WorkspaceBarDropTests: XCTestCase {
                        .outside)
     }
 }
+
+/// Dropping a tab on its own workspace's chip is not a move: no highlight,
+/// no action (founder ask: drag a tab onto a chip to move it).
+final class WorkspaceBarDropOwnWorkspaceTests: XCTestCase {
+    func testOwnWorkspaceChipIsNotATarget() {
+        XCTAssertEqual(WorkspaceBarDrop.target(.workspace(id: "a"), excluding: "a"), .outside)
+    }
+
+    func testOtherChipsAndNewWorkspacePassThrough() {
+        XCTAssertEqual(WorkspaceBarDrop.target(.workspace(id: "b"), excluding: "a"), .workspace(id: "b"))
+        XCTAssertEqual(WorkspaceBarDrop.target(.newWorkspace, excluding: "a"), .newWorkspace)
+        XCTAssertEqual(WorkspaceBarDrop.target(.outside, excluding: "a"), .outside)
+    }
+}

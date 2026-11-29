@@ -667,6 +667,12 @@ extension MemtermAppDelegate {
     @objc func newWorkspaceFromTabItem(_ sender: NSMenuItem) {
         guard let request = sender.representedObject as? MoveTabRequest,
               let controller = request.controller else { return }
+        newWorkspace(fromTab: controller)
+    }
+
+    /// Asks for a name, creates the workspace and moves the tab into it (the
+    /// tab menu item, and a tab dropped on the bare workspace bar).
+    func newWorkspace(fromTab controller: TerminalWindowController) {
         let count = memory?.store.listWorkspaces().count ?? 0
         promptForText(title: "New Workspace from Tab",
                       message: "Name the new workspace:",

@@ -6461,6 +6461,59 @@ extension MemtermAppDelegate {
                     try check(side)
                 }))
         }
+        // Founder ask: drag a tab onto a workspace chip to move it there. Runs
+        // with the bar as a sidebar (the vertical axis; the top bar's axis is
+        // covered by WorkspaceBarDropTests). Real press/drag/release path.
+        probe.add(ProbeStep(
+            name: "tab-drag-to-chip",
+            assert: { [self] in
+                guard originalConfig.workspaceBar, let host = keyHost(),
+                      let bar = host.workspaceBar, let strip = host.tabStrip else {
+                    probe.skipLine(step: "tab-drag-to-chip", reason: "workspace_bar=false")
+                    return
+                }
+                try ensureTabs(2, in: host, label: "tab-drag")
+                guard let targetId = createWorkspace(named: "Drop Target") else {
+                    throw ProbeFailure("could not create the drop-target workspace")
+                }
+                host.window?.contentView?.layoutSubtreeIfNeeded()
+                guard let tab = host.tabs.last, let chip = bar.probeChipView(targetId),
+                      let own = bar.probeChipView(tab.workspaceId) else {
+                    throw ProbeFailure("drop-target chip or the tab's own chip missing")
+                }
+                let origin = tab.workspaceId
+                func center(_ view: NSView) -> NSPoint {
+                    view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+                }
+                defer {
+                    if tab.workspaceId != origin { moveTab(tab, toWorkspace: origin) }
+                    forgetWorkspace(targetId)
+                }
+                // Its own workspace's chip: no highlight, no move.
+                let ownDrag = strip.probeDragTab(tab.tabId, to: center(own))
+                let ownNoop = ownDrag?.chips.isEmpty == true && tab.workspaceId == origin
+                // Rendered half: the highlighted chip carries the accent outline.
+                bar.showTabDropTarget(.workspace(id: targetId))
+                let accent = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? .systemBlue
+                let accentPixels = probeLayerBitmap(chip).map { rep in
+                    probeCountPixels(rep) { r, g, b in
+                        abs(r - accent.redComponent) < 0.12 && abs(g - accent.greenComponent) < 0.12
+                            && abs(b - accent.blueComponent) < 0.12
+                    }
+                } ?? 0
+                bar.showTabDropTarget(nil)
+                // Onto the other workspace's chip: highlighted mid-drag, moved on release.
+                let drag = strip.probeDragTab(tab.tabId, to: center(chip))
+                let highlighted = drag?.chips == [targetId]
+                let moved = tab.workspaceId == targetId
+                let cleared = bar.probeDropTargetChipIds().isEmpty && !bar.isNewWorkspaceDropTarget
+                print("UIPROBE-TAB-DRAG-CHIP highlighted=\(highlighted) moved=\(moved) cleared=\(cleared) own_noop=\(ownNoop) accent_px=\(accentPixels) axis=\(bar.position.axis)")
+                guard ownNoop else { throw ProbeFailure("dragging onto its own workspace's chip highlighted or moved the tab") }
+                guard accentPixels >= 40 else { throw ProbeFailure("the drop-target chip shows no accent outline (\(accentPixels) px)") }
+                guard highlighted else { throw ProbeFailure("the target chip was not highlighted mid-drag (\(drag?.chips ?? []))") }
+                guard moved else { throw ProbeFailure("releasing on the chip did not move the tab") }
+                guard cleared else { throw ProbeFailure("the drop highlight stayed on after release") }
+            }))
         // Sidebar position: the tab strip is the window's TOP row.
         addQuietDeactivateStep(probe, before: "tab-strip-top-row-clicks")
         probe.add(ProbeStep(

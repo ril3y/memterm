@@ -72,6 +72,13 @@ public enum WorkspaceBarDrop {
         return .workspace(id: nearest.id)
     }
 
+    /// The tab's own workspace is not a destination: dropping there would be
+    /// a no-op, so it neither highlights nor acts.
+    public static func target(_ target: Target, excluding ownWorkspaceId: String) -> Target {
+        if case .workspace(let id) = target, id == ownWorkspaceId { return .outside }
+        return target
+    }
+
     private static func along(_ point: CGPoint, _ axis: Axis) -> CGFloat {
         axis == .horizontal ? point.x : point.y
     }

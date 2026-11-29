@@ -452,6 +452,45 @@ final class WorkspaceBarView: NSVisualEffectView {
 
     /// TESTING.md §2.3 (bug 2 regression): each chip's frame in bar
     /// coordinates, for rendered-bitmap contrast sampling.
+    // MARK: - Tab drop (founder ask: drag a tab onto a chip to move it)
+
+    /// What a tab dragged to `windowPoint` would drop on. Hidden chips (moved
+    /// to the overflow menu) are not targets; the tab's own workspace is not
+    /// a destination (WorkspaceBarDrop.target(_:excluding:)).
+    func tabDropTarget(atWindowPoint windowPoint: NSPoint,
+                       ownWorkspaceId: String) -> WorkspaceBarDrop.Target {
+        guard window != nil, !isHiddenOrHasHiddenAncestor else { return .outside }
+        let point = convert(windowPoint, from: nil)
+        let chips = chipsById.compactMap { id, chip -> (id: String, frame: CGRect)? in
+            guard chip.superview != nil, !chip.isHidden, chip.frame.width >= 1 else { return nil }
+            return (id, chip.convert(chip.bounds, to: self))
+        }
+        let raw = WorkspaceBarDrop.target(at: point, bounds: bounds, chips: chips,
+                                          axis: position.axis)
+        return WorkspaceBarDrop.target(raw, excluding: ownWorkspaceId)
+    }
+
+    /// Highlights the drop target under a dragged tab (nil clears it).
+    func showTabDropTarget(_ target: WorkspaceBarDrop.Target?) {
+        for (id, chip) in chipsById {
+            chip.isDropTarget = target == .workspace(id: id)
+        }
+        isNewWorkspaceDropTarget = target == .newWorkspace
+    }
+
+    private(set) var isNewWorkspaceDropTarget = false {
+        didSet {
+            guard oldValue != isNewWorkspaceDropTarget else { return }
+            wantsLayer = true
+            layer?.backgroundColor = isNewWorkspaceDropTarget
+                ? NSColor.controlAccentColor.withAlphaComponent(0.12).cgColor : nil
+        }
+    }
+
+    func probeDropTargetChipIds() -> [String] {
+        chipsById.filter { $0.value.isDropTarget }.map(\.key)
+    }
+
     func probeChipFrames() -> [(id: String, frame: NSRect)] {
         chipsById.compactMap { id, chip in
             guard chip.superview != nil, chip.frame.width >= 1 else { return nil }
@@ -503,6 +542,14 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
     private var editor: NSTextField?
     private var renameCancelled = false
     private(set) var isActive = false
+    /// A dragged tab is over this chip: outline it in the accent color.
+    var isDropTarget = false {
+        didSet {
+            guard oldValue != isDropTarget else { return }
+            layer?.borderWidth = isDropTarget ? 2 : 0
+            layer?.borderColor = isDropTarget ? NSColor.controlAccentColor.cgColor : nil
+        }
+    }
     private(set) var isParked = false
     private var name = ""
     private var dotColor = NSColor.systemGray

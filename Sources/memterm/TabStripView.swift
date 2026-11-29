@@ -210,9 +210,30 @@ final class TabStripView: NSVisualEffectView {
         if let tab = item.tab { host?.select(tab) }
     }
 
+    /// Where a dragged tab would land on the workspace bar (nil = not over
+    /// it). Founder ask: drag a tab onto a workspace chip to move it there.
+    private var barDropTarget: WorkspaceBarDrop.Target?
+
+    /// Tracks the workspace bar under a dragged tab and highlights the target.
+    /// Returns true while the cursor is over the bar (in-strip reorder pauses).
+    private func trackBarDrop(_ item: TabItemView, event: NSEvent) -> Bool {
+        guard let bar = host?.workspaceBar, let tab = item.tab else { return false }
+        let target = bar.tabDropTarget(atWindowPoint: event.locationInWindow,
+                                       ownWorkspaceId: tab.workspaceId)
+        if case .outside = target {
+            if barDropTarget != nil { bar.showTabDropTarget(nil) }
+            barDropTarget = nil
+            return bar.bounds.contains(bar.convert(event.locationInWindow, from: nil))
+        }
+        barDropTarget = target
+        bar.showTabDropTarget(target)
+        return true
+    }
+
     func itemDragged(_ item: TabItemView, event: NSEvent) {
-        guard item === pressedItem, let host, items.count > 1 else { return }
+        guard item === pressedItem, let host else { return }
         dragActive = true
+        if trackBarDrop(item, event: event) || items.count < 2 { return }
         let inContent = content.convert(event.locationInWindow, from: nil)
         let maxX = content.frame.width - item.frame.width
         let newX = min(max(0, inContent.x - pressOffsetInItem), max(0, maxX))
@@ -229,10 +250,19 @@ final class TabStripView: NSVisualEffectView {
     func itemMouseUp(_ item: TabItemView, event: NSEvent) {
         guard item === pressedItem else { return }
         pressedItem = nil
+        let drop = barDropTarget
+        barDropTarget = nil
+        host?.workspaceBar?.showTabDropTarget(nil)
         if dragActive {
             dragActive = false
             layoutItems()  // snap the dragged tab into its slot
             host?.reorderCommitted()
+        }
+        guard let drop, let tab = item.tab else { return }
+        switch drop {
+        case .workspace(let id): app.moveTab(tab, toWorkspace: id)
+        case .newWorkspace: app.newWorkspace(fromTab: tab)
+        case .outside: break
         }
     }
 
@@ -274,6 +304,29 @@ final class TabStripView: NSVisualEffectView {
         guard let index = layoutModel.hitTest(x: Double(x)),
               items.indices.contains(index) else { return nil }
         return items[index].tab?.tabId
+    }
+
+    /// MEMTERM_UI_PROBE: drags a tab to a window point through the real
+    /// press / drag / release path; returns what the workspace bar
+    /// highlighted mid-drag (chip ids, and whether the bare bar lit up).
+    func probeDragTab(_ tabId: String, to windowPoint: NSPoint) -> (chips: [String], newWorkspace: Bool)? {
+        guard let item = items.first(where: { $0.tab?.tabId == tabId }), let window else { return nil }
+        let start = item.convert(NSPoint(x: item.bounds.midX, y: item.bounds.midY), to: nil)
+        func event(_ type: NSEvent.EventType, _ point: NSPoint) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                               timestamp: ProcessInfo.processInfo.systemUptime,
+                               windowNumber: window.windowNumber, context: nil,
+                               eventNumber: 0, clickCount: 1, pressure: 1)
+        }
+        guard let down = event(.leftMouseDown, start),
+              let drag = event(.leftMouseDragged, windowPoint),
+              let up = event(.leftMouseUp, windowPoint) else { return nil }
+        itemPressed(item, event: down)
+        itemDragged(item, event: drag)
+        let seen = (chips: host?.workspaceBar?.probeDropTargetChipIds() ?? [],
+                    newWorkspace: host?.workspaceBar?.isNewWorkspaceDropTarget ?? false)
+        itemMouseUp(item, event: up)
+        return seen
     }
 
     func probeItemFrame(of tabId: String) -> NSRect? {

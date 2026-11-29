@@ -243,6 +243,8 @@ check "fresh-default-hidden-surfaces" "$LOG/probe-fresh-default.log" "UIPROBE-HI
 # Quake-style drop-down (2026-09-09): shown at the configured frame, hidden
 # off-edge with its tab live, journaled with its role, per-workspace.
 # Founder 2026-09-19: an inline workspace rename must survive a chip-row refresh and a click into the field.
+# Founder ask 2026-11-29: drag a tab onto a workspace chip to move it (sidebar axis).
+check "fresh-default-tab-drag-chip" "$LOG/probe-fresh-default.log" "UIPROBE-TAB-DRAG-CHIP highlighted=true moved=true cleared=true own_noop=true accent_px=[0-9]+ axis=vertical"
 check "fresh-default-rename-survives" "$LOG/probe-fresh-default.log" "UIPROBE-RENAME-SURVIVES started=true after_refresh=true after_click=true"
 # Founder bug 2026-11-29: a restored offer and an unavailable saved folder
 # survive the capture poll, so a relaunch without ⌘R restores them again.
