@@ -3680,8 +3680,11 @@ extension MemtermAppDelegate {
                 engine.pollNow()
                 engine.flushSync()
                 let after = journaled()
-                print("UIPROBE-RESTORE-CARRY-FORGET snapshot=\(after?.snapshot?.adapter ?? "none") journaled_cwd=\(after?.cwd ?? "nil") pending=\(pane.pendingResumeCommand ?? "nil")")
-                guard after?.snapshot == nil, pane.pendingResumeCommand == nil,
+                // A live non-agent job may legitimately be journaled here; what
+                // must never come back is the carried claude record.
+                let resurrected = after?.snapshot?.adapterState["sessionId"] == carrySession
+                print("UIPROBE-RESTORE-CARRY-FORGET resurrected=\(resurrected) journaled_cwd=\(after?.cwd ?? "nil") pending=\(pane.pendingResumeCommand ?? "nil") live_snapshot=\(after?.snapshot?.exe ?? "none")")
+                guard !resurrected, pane.pendingResumeCommand == nil,
                       after?.cwd != carrySaved else {
                     throw ProbeFailure("Forget Pane was undone by the next capture tick")
                 }
@@ -3692,6 +3695,81 @@ extension MemtermAppDelegate {
             action: { carryCleanup() },
             condition: { [self] in
                 guard let controller = carryController else { return true }
+                return !controllers.contains { $0 === controller }
+            },
+            assert: {}))
+
+        // Codex review: an offer whose captured argv depends on the folder
+        // (`ssh -F ./project.conf prod`) must not follow a cd — neither in the
+        // journal (next launch) nor as this session's armed ⌘R command.
+        var cdController: TerminalWindowController?
+        weak var cdHost: WindowHostController?
+        weak var cdPrevious: TerminalWindowController?
+        let cdPaneId = "probe-restore-cd-\(UUID().uuidString.prefix(8))"
+        let cdBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("memterm-probe-cd-\(UUID().uuidString.prefix(8))").path
+        let cdAway = cdBase + "/elsewhere"
+        let sshArgv = ["ssh", "-F", "./project.conf", "prod"]
+        func cdCleanup() {
+            if let controller = cdController { controller.close() }
+            if let host = cdHost, let previous = cdPrevious { host.select(previous) }
+            try? FileManager.default.removeItem(atPath: cdBase)
+        }
+        probe.add(ProbeStep(
+            name: "restore-offer-cwd-bound", timeout: 10,
+            action: { [self] in
+                try? FileManager.default.createDirectory(atPath: cdAway,
+                                                         withIntermediateDirectories: true)
+                let snap = SnapshotRow(exe: "ssh", argv: sshArgv, adapter: SSHAdapter.name,
+                                       adapterState: [:])
+                let tab = TabRestore(title: "", tree: .pane(cdPaneId),
+                                     panes: [cdPaneId: PaneRestore(cwd: cdBase, shell: nil,
+                                                                   snapshot: snap)])
+                let controller = TerminalWindowController(app: self, workspaceId: activeWorkspaceId,
+                                                          restoredTab: tab)
+                registerController(controller)
+                guard let host = keyHost() ?? hosts.first else { return }
+                cdHost = host
+                cdPrevious = host.selectedTab
+                host.attach(controller, select: true)
+                cdController = controller
+            },
+            condition: { [self] in
+                guard let pane = cdController?.allPanes().first,
+                      let process = pane.process, process.running,
+                      let cwd = ProcessInspector.cwd(of: process.shellPid) else { return false }
+                if RestoredCarry.real(cwd) == RestoredCarry.real(cdBase) {
+                    // Armed and journaled before the cd.
+                    guard pane.pendingResumeCommand == "ssh -F ./project.conf prod" else { return false }
+                    memory?.pollNow()
+                    pane.send(txt: "cd \(cdAway)\r")
+                    return false
+                }
+                return RestoredCarry.real(cwd) == RestoredCarry.real(cdAway)
+            },
+            assert: { [self] in
+                guard let engine = memory, let pane = cdController?.allPanes().first else {
+                    throw ProbeFailure("restore-cd fixture tab missing")
+                }
+                engine.pollNow()
+                engine.pollNow()
+                engine.flushSync()
+                let row = engine.store.loadState().flatMap(\.tabs).compactMap { $0.panes[cdPaneId] }.first
+                let sshJournaled = row?.snapshot?.adapter == SSHAdapter.name
+                print("UIPROBE-RESTORE-CD ssh_journaled=\(sshJournaled) pending=\(pane.pendingResumeCommand ?? "nil") journaled_cwd=\(row?.cwd ?? "nil") live_snapshot=\(row?.snapshot?.exe ?? "none")")
+                guard !sshJournaled else {
+                    throw ProbeFailure("a cwd-bound ssh offer was journaled after a cd")
+                }
+                guard pane.pendingResumeCommand == nil else {
+                    throw ProbeFailure("the armed ⌘R command still targets the old folder after a cd")
+                }
+            },
+            onFailure: { cdCleanup() }))
+        probe.add(ProbeStep(
+            name: "restore-cd-cleanup", timeout: 5,
+            action: { cdCleanup() },
+            condition: { [self] in
+                guard let controller = cdController else { return true }
                 return !controllers.contains { $0 === controller }
             },
             assert: {}))

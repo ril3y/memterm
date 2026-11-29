@@ -812,6 +812,11 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             // with a "project directory unavailable" caveat in its label.
             if let offer = Adapters.resumeOffer(for: snap, cwdUnavailable: fellBack) {
                 pane.pendingResumeCommand = offer.command
+                // The armed offer (post-claims) is disarmed if the user leaves
+                // this folder and it depends on it (RestoredCarry.observe).
+                pane.restoredCarry = RestoredCarry(snapshot: restore?.snapshot,
+                                                   armed: (offer.command, snap), startedCwd: cwd,
+                                                   savedCwd: fellBack ? restore?.cwd : nil)
                 pane.feed(text: "\u{1b}[36mmemterm: was running \(offer.label) — press ⌘R to type: \(offer.command)\u{1b}[0m\r\n")
             }
         }

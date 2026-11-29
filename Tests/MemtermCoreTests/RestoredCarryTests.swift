@@ -69,13 +69,50 @@ final class RestoredCarryTests: XCTestCase {
         XCTAssertEqual(carry.snapshotDecision(liveAdapter: nil), .clear)
     }
 
-    func testCwdIndependentOffersSurviveACd() {
-        for snap in [claude, ssh] {
+    func testResumeByIdSurvivesACd() {
+        var carry = RestoredCarry(snapshot: claude, startedCwd: "/tmp")
+        carry.observe(cwd: "/usr")
+        XCTAssertEqual(carry.snapshotDecision(liveAdapter: nil), .journalCarried(claude))
+    }
+
+    // Codex review: identical command strings don't prove cwd independence —
+    // `ssh -F ./project.conf prod` means something else after a cd.
+    func testReexecOffersDropOnACd() {
+        let relative = SnapshotRow(exe: "ssh", argv: ["ssh", "-F", "./project.conf", "prod"],
+                                   adapter: "ssh", adapterState: [:])
+        for snap in [ssh, relative] {
             var carry = RestoredCarry(snapshot: snap, startedCwd: "/tmp")
             carry.observe(cwd: "/usr")
-            XCTAssertEqual(carry.snapshotDecision(liveAdapter: nil), .journalCarried(snap),
-                           snap.adapter)
+            XCTAssertEqual(carry.snapshotDecision(liveAdapter: nil), .clear, snap.argv.joined(separator: " "))
         }
+    }
+
+    // Codex review: the offer armed for ⌘R in this session goes stale on a cd
+    // too; observe reports the exact armed command so the app clears only it.
+    func testCdReportsTheStaleArmedOffer() {
+        var carry = RestoredCarry(snapshot: watcher, armed: (command: "tail -f build.log", snapshot: watcher),
+                                  startedCwd: "/tmp")
+        XCTAssertNil(carry.observe(cwd: "/tmp"))
+        XCTAssertEqual(carry.observe(cwd: "/usr"), "tail -f build.log")
+        XCTAssertNil(carry.observe(cwd: "/var"))
+    }
+
+    func testClaimsDowngradedArmedOfferIsCwdBound() {
+        // The journaled snapshot keeps its UUID (claims re-run each launch), but
+        // this pane armed `claude --continue`, which depends on the folder.
+        var carry = RestoredCarry(snapshot: claude,
+                                  armed: (command: "claude --continue", snapshot: claudeNoId),
+                                  startedCwd: "/tmp")
+        XCTAssertEqual(carry.observe(cwd: "/usr"), "claude --continue")
+        XCTAssertEqual(carry.snapshotDecision(liveAdapter: nil), .journalCarried(claude))
+    }
+
+    func testResumeByIdArmedOfferSurvivesACd() {
+        var carry = RestoredCarry(snapshot: claude,
+                                  armed: (command: "claude --resume c680bbe1-0d06-412b-8adb-2525964d8075",
+                                          snapshot: claude),
+                                  startedCwd: "/tmp")
+        XCTAssertNil(carry.observe(cwd: "/usr"))
     }
 
     func testCwdDependentOfferDropsWhenLeavingAFallbackFolder() {
@@ -116,7 +153,7 @@ final class RestoredCarryTests: XCTestCase {
 
     func testCwdIndependenceComesFromTheAdapters() {
         XCTAssertTrue(Adapters.offerIsCwdIndependent(claude))
-        XCTAssertTrue(Adapters.offerIsCwdIndependent(ssh))
+        XCTAssertFalse(Adapters.offerIsCwdIndependent(ssh))
         XCTAssertFalse(Adapters.offerIsCwdIndependent(claudeNoId))
         XCTAssertFalse(Adapters.offerIsCwdIndependent(watcher))
         XCTAssertFalse(Adapters.offerIsCwdIndependent(

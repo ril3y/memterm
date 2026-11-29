@@ -194,12 +194,12 @@ final class MemoryEngine {
         if let cwd = ProcessInspector.cwd(of: shellPid) {
             pane.lastKnownCwd = cwd
             pane.cwdSource = "kernel"
-            pane.restoredCarry.observe(cwd: cwd)
+            disarmStaleRestoreOffer(pane, pane.restoredCarry.observe(cwd: cwd))
             store.updatePaneCwd(pane.paneId, cwd: pane.journalCwd ?? cwd, source: "kernel")
         } else if let cwd = pane.currentLocalDirectory {
             pane.lastKnownCwd = cwd
             pane.cwdSource = "osc7"
-            pane.restoredCarry.observe(cwd: cwd)
+            disarmStaleRestoreOffer(pane, pane.restoredCarry.observe(cwd: cwd))
             store.updatePaneCwd(pane.paneId, cwd: pane.journalCwd ?? cwd, source: "osc7")
         }
 
@@ -241,6 +241,13 @@ final class MemoryEngine {
             pane.lastClaudeSessionId = nil
             pane.agentKind = nil
         }
+    }
+
+    /// Leaving the folder a restored pane started in disarms the ⌘R offer
+    /// restore armed there when it depends on that folder — only if it is
+    /// still the armed one (a newer offer, e.g. from an extension, stays).
+    private func disarmStaleRestoreOffer(_ pane: PaneView, _ stale: String?) {
+        if let stale, pane.pendingResumeCommand == stale { pane.pendingResumeCommand = nil }
     }
 
     /// FR-27: a restored pane's offer stays journaled until a live adapter

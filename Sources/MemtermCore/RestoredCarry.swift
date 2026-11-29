@@ -24,14 +24,27 @@ public struct RestoredCarry: Equatable {
     public private(set) var startedCwd: String?
     /// The saved cwd that was unavailable at restore (FR-25 fallback only).
     public private(set) var savedCwd: String?
+    /// The offer restore armed for ⌘R in this session, while it is still
+    /// valid here: its exact command (after FR-36 claims, which may have
+    /// downgraded a UUID to `--continue`) and whether it survives a cd.
+    public private(set) var armedCommand: String?
+    public private(set) var armedSurvivesCd = false
 
     /// `startedCwd`: where the restored shell actually started (the FR-25
     /// fallback when the saved folder was missing). `savedCwd`: the saved
     /// folder, passed only when restore fell back from it.
-    public init(snapshot: SnapshotRow? = nil, startedCwd: String? = nil, savedCwd: String? = nil) {
+    /// `armed`: the offer restore armed for ⌘R and the (post-claims)
+    /// snapshot it was composed from.
+    public init(snapshot: SnapshotRow? = nil,
+                armed: (command: String, snapshot: SnapshotRow)? = nil,
+                startedCwd: String? = nil, savedCwd: String? = nil) {
         if let snapshot, !snapshot.adapter.isEmpty {
             self.snapshot = snapshot
             self.snapshotSurvivesCd = Adapters.offerIsCwdIndependent(snapshot)
+        }
+        if let armed {
+            self.armedCommand = armed.command
+            self.armedSurvivesCd = Adapters.offerIsCwdIndependent(armed.snapshot)
         }
         self.startedCwd = startedCwd.map(Self.real)
         if let savedCwd, let startedCwd, savedCwd != startedCwd {
@@ -58,11 +71,17 @@ public struct RestoredCarry: Equatable {
 
     /// The shell's observed cwd: leaving the starting folder ends the
     /// saved-cwd carry and any cwd-dependent snapshot carry, for good.
-    public mutating func observe(cwd: String) {
-        guard let startedCwd, Self.real(cwd) != startedCwd else { return }
+    /// Returns the armed ⌘R command that just went stale, if any, so the app
+    /// can disarm exactly that offer (and never a newer one from elsewhere).
+    @discardableResult
+    public mutating func observe(cwd: String) -> String? {
+        guard let startedCwd, Self.real(cwd) != startedCwd else { return nil }
         savedCwd = nil
         if !snapshotSurvivesCd { snapshot = nil }
         self.startedCwd = nil
+        let stale = armedSurvivesCd ? nil : armedCommand
+        armedCommand = nil
+        return stale
     }
 
     /// The cwd to journal for an observed shell cwd.
