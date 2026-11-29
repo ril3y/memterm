@@ -189,14 +189,18 @@ final class MemoryEngine {
         let shellPid = process.shellPid
 
         // cwd: kernel truth first, OSC 7 as corroboration/fallback.
+        // FR-25: while the shell still sits in a restore fallback folder, the
+        // journal keeps the saved folder (RestoredCarry).
         if let cwd = ProcessInspector.cwd(of: shellPid) {
             pane.lastKnownCwd = cwd
             pane.cwdSource = "kernel"
-            store.updatePaneCwd(pane.paneId, cwd: cwd, source: "kernel")
+            pane.restoredCarry.observe(cwd: cwd)
+            store.updatePaneCwd(pane.paneId, cwd: pane.journalCwd ?? cwd, source: "kernel")
         } else if let cwd = pane.currentLocalDirectory {
             pane.lastKnownCwd = cwd
             pane.cwdSource = "osc7"
-            store.updatePaneCwd(pane.paneId, cwd: cwd, source: "osc7")
+            pane.restoredCarry.observe(cwd: cwd)
+            store.updatePaneCwd(pane.paneId, cwd: pane.journalCwd ?? cwd, source: "osc7")
         }
 
         // Foreground job via the pty master; shell's child as fallback.
@@ -215,16 +219,16 @@ final class MemoryEngine {
               let procStart = ProcessInspector.startTime(of: pid),
               let argv = ProcessInspector.argv(of: pid), !argv.isEmpty,
               ProcessInspector.startTime(of: pid) == procStart else {
-            store.clearSnapshot(pane.paneId)
+            journalSnapshot(pane, decision: pane.restoredCarry.snapshotDecision(liveAdapter: nil),
+                            live: nil)
             pane.lastClaudeSessionId = nil
             pane.agentKind = nil
             return
         }
         let exe = argv[0]
         if let hit = Adapters.classify(argv: argv, cwd: pane.lastKnownCwd) {
-            store.upsertSnapshot(pane.paneId, exe: exe, argv: argv, pid: pid,
-                                 procStart: procStart,
-                                 adapter: hit.adapter, adapterState: hit.state)
+            journalSnapshot(pane, decision: pane.restoredCarry.snapshotDecision(liveAdapter: hit.adapter),
+                            live: (exe, argv, pid, procStart, hit.adapter, hit.state))
             // Stage 3 (claude-browser badges): keep the pane's live claude
             // binding current for ExtensionHostRuntime.claudeTabSessions().
             pane.lastClaudeSessionId = hit.adapter == ClaudeAdapter.name
@@ -232,11 +236,29 @@ final class MemoryEngine {
             // FR-61: agent status evaluates only panes running an agent.
             pane.agentKind = AgentKind(adapterName: hit.adapter)
         } else {
-            store.upsertSnapshot(pane.paneId, exe: exe, argv: argv, pid: pid,
-                                 procStart: procStart,
-                                 adapter: "", adapterState: [:])
+            journalSnapshot(pane, decision: pane.restoredCarry.snapshotDecision(liveAdapter: ""),
+                            live: (exe, argv, pid, procStart, "", [:]))
             pane.lastClaudeSessionId = nil
             pane.agentKind = nil
+        }
+    }
+
+    /// FR-27: a restored pane's offer stays journaled until a live adapter
+    /// replaces it (RestoredCarry), so relaunching without using ⌘R offers it again.
+    private func journalSnapshot(_ pane: PaneView, decision: RestoredCarry.SnapshotDecision,
+                                 live: (exe: String, argv: [String], pid: pid_t, procStart: Int64,
+                                        adapter: String, state: [String: String])?) {
+        switch decision {
+        case .clear:
+            store.clearSnapshot(pane.paneId)
+        case .journalCarried(let snap):
+            store.upsertSnapshot(pane.paneId, exe: snap.exe, argv: snap.argv, pid: 0,
+                                 adapter: snap.adapter, adapterState: snap.adapterState)
+        case .journalLive:
+            guard let live else { store.clearSnapshot(pane.paneId); return }
+            store.upsertSnapshot(pane.paneId, exe: live.exe, argv: live.argv, pid: live.pid,
+                                 procStart: live.procStart,
+                                 adapter: live.adapter, adapterState: live.state)
         }
     }
 

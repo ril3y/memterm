@@ -793,6 +793,11 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         if fellBack, let saved = restore?.cwd {
             pane.feed(text: "\u{1b}[2mmemterm: directory not available: \(saved)\u{1b}[0m\r\n")
         }
+        // Keep the restored memory until the user replaces it, so relaunching
+        // without touching this pane restores the same offer and folder.
+        pane.restoredCarry = RestoredCarry(snapshot: restore?.snapshot,
+                                           savedCwd: fellBack ? restore?.cwd : nil,
+                                           fallbackCwd: fellBack ? cwd : nil)
         if var snap = restore?.snapshot, !snap.adapter.isEmpty {
             // FR-36/§9: the same Claude session UUID is never offered on two
             // panes. First pane claims it; later panes with the same UUID
@@ -821,7 +826,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         guard let root = paneRoot.subviews.first,
               let tree = snapshotNode(root) else { return nil }
         let panes = allPanes().map {
-            PaneSnap(id: $0.paneId, shell: $0.shellPath, cwd: $0.lastKnownCwd,
+            PaneSnap(id: $0.paneId, shell: $0.shellPath, cwd: $0.journalCwd,
                      cwdSource: $0.cwdSource)
         }
         // Custom names only: a stored auto title would freeze as custom on

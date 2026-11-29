@@ -244,6 +244,9 @@ check "fresh-default-hidden-surfaces" "$LOG/probe-fresh-default.log" "UIPROBE-HI
 # off-edge with its tab live, journaled with its role, per-workspace.
 # Founder 2026-09-19: an inline workspace rename must survive a chip-row refresh and a click into the field.
 check "fresh-default-rename-survives" "$LOG/probe-fresh-default.log" "UIPROBE-RENAME-SURVIVES started=true after_refresh=true after_click=true"
+# Founder bug 2026-11-29: a restored offer and an unavailable saved folder
+# survive the capture poll, so a relaunch without ⌘R restores them again.
+check "fresh-default-restore-carry" "$LOG/probe-fresh-default.log" "UIPROBE-RESTORE-CARRY adapter=claude offer=claude --resume [0-9a-f-]+ journaled_cwd=[^ ]+/unmounted/project live_cwd="
 # Spec 2026-10-02 §7 (one window): the mode presents the SAME window with
 # the same tabs, alone on screen; journals the resting frame with no role;
 # ⌘N/Move Tab never make a second window; switches keep one window; legacy

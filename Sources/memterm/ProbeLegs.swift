@@ -3598,6 +3598,86 @@ extension MemtermAppDelegate {
                 let pane = restoredSerialController?.allPanes().first as? SerialPaneView
                 print("UIPROBE-SERIAL reconnect_absent=false still_closed=\(pane?.isConnected == false)")
             }))
+
+        // Founder bug 2026-11-29: restore, don't use ⌘R, relaunch — the offer
+        // was gone, and a folder that was unavailable at restore (external
+        // drive not yet mounted) was replaced by its fallback for good. The
+        // 2 s capture poll saw a bare shell and erased both. Drives the exact
+        // per-tab restore path (hand-built TabRestore, as serial-restore-offer
+        // does), runs the poll, and asserts the journal still holds the
+        // offer and the saved folder — what the next launch restores from.
+        var carryController: TerminalWindowController?
+        let carryPaneId = "probe-restore-carry-\(UUID().uuidString.prefix(8))"
+        let carrySession = UUID().uuidString.lowercased()
+        let carryBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("memterm-probe-carry-\(UUID().uuidString.prefix(8))").path
+        let carrySaved = carryBase + "/unmounted/project"
+        probe.add(ProbeStep(
+            name: "restore-offer-survives-relaunch", timeout: 10,
+            action: { [self] in
+                try? FileManager.default.createDirectory(atPath: carryBase,
+                                                         withIntermediateDirectories: true)
+                let snap = SnapshotRow(exe: "claude", argv: ["claude"], adapter: ClaudeAdapter.name,
+                                       adapterState: ["sessionId": carrySession])
+                let tab = TabRestore(title: "", tree: .pane(carryPaneId),
+                                     panes: [carryPaneId: PaneRestore(cwd: carrySaved, shell: nil,
+                                                                      snapshot: snap)])
+                let controller = TerminalWindowController(app: self, workspaceId: activeWorkspaceId,
+                                                          restoredTab: tab)
+                registerController(controller)
+                let host = makeHost(frame: nil)
+                host.attach(controller, select: true)
+                host.showWindow(nil)
+                carryController = controller
+            },
+            condition: {
+                guard let pane = carryController?.allPanes().first,
+                      let process = pane.process, process.running,
+                      let cwd = ProcessInspector.cwd(of: process.shellPid) else { return false }
+                return RestoredCarry.real(cwd) == RestoredCarry.real(carryBase)
+            },
+            assert: { [self] in
+                guard let engine = memory, let controller = carryController,
+                      let pane = controller.allPanes().first else {
+                    throw ProbeFailure("restore-carry fixture tab missing")
+                }
+                let expected = "claude --resume \(carrySession)"
+                guard pane.pendingResumeCommand == expected else {
+                    throw ProbeFailure("restored offer not armed: \(pane.pendingResumeCommand ?? "nil")")
+                }
+                // Two capture polls with the shell idle at its prompt.
+                engine.pollNow()
+                engine.pollNow()
+                engine.flushSync()
+                let journaled = engine.store.loadState().flatMap(\.tabs)
+                    .compactMap { $0.panes[carryPaneId] }.first
+                let snap = journaled?.snapshot
+                let offer = snap.flatMap { Adapters.resumeOffer(for: $0, cwdUnavailable: true) }
+                print("UIPROBE-RESTORE-CARRY adapter=\(snap?.adapter ?? "none") offer=\(offer?.command ?? "none") journaled_cwd=\(journaled?.cwd ?? "nil") live_cwd=\(pane.lastKnownCwd ?? "nil")")
+                guard snap?.adapter == ClaudeAdapter.name,
+                      snap?.adapterState["sessionId"] == carrySession,
+                      offer?.command == expected else {
+                    throw ProbeFailure("the restored claude offer was erased by the capture poll")
+                }
+                guard journaled?.cwd == carrySaved else {
+                    throw ProbeFailure("the unavailable saved folder was replaced by the fallback")
+                }
+            },
+            onFailure: {
+                carryController?.close()
+                try? FileManager.default.removeItem(atPath: carryBase)
+            }))
+        probe.add(ProbeStep(
+            name: "restore-carry-cleanup", timeout: 5,
+            action: {
+                carryController?.close()
+                try? FileManager.default.removeItem(atPath: carryBase)
+            },
+            condition: { [self] in
+                guard let controller = carryController else { return true }
+                return !controllers.contains { $0 === controller }
+            },
+            assert: {}))
     }
 
     // MARK: - Claude browser extension legs (stage 3: the first kit consumer)

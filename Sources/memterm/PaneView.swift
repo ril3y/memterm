@@ -30,6 +30,12 @@ class PaneView: LocalProcessTerminalView {
     /// seeded at spawn so a pre-poll topology save never writes NULL.
     var lastKnownCwd: String?
     var cwdSource = "spawn"
+    /// FR-25/FR-27: the restored snapshot and unavailable saved cwd this pane
+    /// keeps journaling until the user replaces them (see RestoredCarry).
+    var restoredCarry = RestoredCarry()
+    /// The cwd written to the journal: the saved folder while the shell still
+    /// sits in the FR-25 fallback, else `lastKnownCwd`.
+    var journalCwd: String? { restoredCarry.journalCwd(observed: lastKnownCwd) }
     /// The captured command ⌘R types into the pty (never executed — FR-29).
     var pendingResumeCommand: String?
     /// Stage 3 (claude-browser badges): the session id of the claude this

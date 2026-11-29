@@ -119,7 +119,7 @@ public struct WindowSnap {
     }
 }
 
-public struct SnapshotRow {
+public struct SnapshotRow: Equatable {
     public var exe: String
     public var argv: [String]
     public var adapter: String
