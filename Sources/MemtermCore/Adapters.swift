@@ -394,6 +394,18 @@ public enum Adapters {
         return isDenylisted(offer.command) ? nil : (offer.label, offer.command)
     }
 
+    /// Whether a snapshot's offer means the same thing from any cwd: true only
+    /// when the adapter still offers the identical command with its project
+    /// directory unavailable (each adapter's own FR-25 declaration — e.g.
+    /// `claude --resume <uuid>` and ssh yes; `claude --continue`, codex and
+    /// watcher argv no). RestoredCarry uses it so a cwd-dependent offer never
+    /// migrates to another folder.
+    public static func offerIsCwdIndependent(_ snap: SnapshotRow) -> Bool {
+        guard let here = resumeOffer(for: snap, cwdUnavailable: false),
+              let anywhere = resumeOffer(for: snap, cwdUnavailable: true) else { return false }
+        return here.command == anywhere.command
+    }
+
     /// Composes a re-exec candidate from captured argv: basename + each
     /// argument shell-quoted. Shared by the re-exec adapters (ssh, watcher);
     /// callers reach it only through `resumeOffer`, which has already run the

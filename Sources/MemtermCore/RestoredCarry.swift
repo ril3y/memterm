@@ -8,22 +8,34 @@ import Foundation
 // login) would journal the fallback folder. Either way, restoring and quitting
 // without touching the pane erased the memory, so the next launch lost the ⌘R
 // offer and the folder. The carry keeps journaling the restored values until
-// the user supersedes them: running an agent (a new offer) or moving to another
-// folder.
+// the user supersedes them:
+// - a live adapter detection replaces the carried snapshot;
+// - leaving the folder the shell started in drops the saved-cwd carry, and
+//   drops the snapshot too unless its offer is cwd-independent (an offer such
+//   as `tail -f build.log` must not migrate to another folder);
+// - Forget gestures reset the carry outright (app side).
 
 public struct RestoredCarry: Equatable {
-    /// The restored snapshot, while no live adapter has replaced it.
+    /// The restored snapshot, while nothing has replaced it.
     public private(set) var snapshot: SnapshotRow?
-    /// The saved cwd that was unavailable at restore, and where the shell
-    /// actually started instead.
+    /// Whether the carried snapshot's offer means the same thing from any cwd.
+    public private(set) var snapshotSurvivesCd = false
+    /// Real path of the folder the restored shell started in.
+    public private(set) var startedCwd: String?
+    /// The saved cwd that was unavailable at restore (FR-25 fallback only).
     public private(set) var savedCwd: String?
-    public private(set) var fallbackCwd: String?
 
-    public init(snapshot: SnapshotRow? = nil, savedCwd: String? = nil, fallbackCwd: String? = nil) {
-        self.snapshot = (snapshot?.adapter.isEmpty ?? true) ? nil : snapshot
-        if let savedCwd, let fallbackCwd, savedCwd != fallbackCwd {
+    /// `startedCwd`: where the restored shell actually started (the FR-25
+    /// fallback when the saved folder was missing). `savedCwd`: the saved
+    /// folder, passed only when restore fell back from it.
+    public init(snapshot: SnapshotRow? = nil, startedCwd: String? = nil, savedCwd: String? = nil) {
+        if let snapshot, !snapshot.adapter.isEmpty {
+            self.snapshot = snapshot
+            self.snapshotSurvivesCd = Adapters.offerIsCwdIndependent(snapshot)
+        }
+        self.startedCwd = startedCwd.map(Self.real)
+        if let savedCwd, let startedCwd, savedCwd != startedCwd {
             self.savedCwd = savedCwd
-            self.fallbackCwd = Self.real(fallbackCwd)
         }
     }
 
@@ -44,17 +56,18 @@ public struct RestoredCarry: Equatable {
         return liveAdapter == nil ? .clear : .journalLive
     }
 
-    /// Drops the cwd carry once the shell is somewhere other than the fallback.
+    /// The shell's observed cwd: leaving the starting folder ends the
+    /// saved-cwd carry and any cwd-dependent snapshot carry, for good.
     public mutating func observe(cwd: String) {
-        if fallbackCwd != nil, Self.real(cwd) != fallbackCwd {
-            savedCwd = nil
-            fallbackCwd = nil
-        }
+        guard let startedCwd, Self.real(cwd) != startedCwd else { return }
+        savedCwd = nil
+        if !snapshotSurvivesCd { snapshot = nil }
+        self.startedCwd = nil
     }
 
     /// The cwd to journal for an observed shell cwd.
     public func journalCwd(observed: String?) -> String? {
-        if let savedCwd, let observed, Self.real(observed) == fallbackCwd { return savedCwd }
+        if let savedCwd, let observed, Self.real(observed) == startedCwd { return savedCwd }
         return observed
     }
 

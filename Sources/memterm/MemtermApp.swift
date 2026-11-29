@@ -978,6 +978,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         let scrollbackDir = memory!.scrollbackDir
         let historyDir = memory!.historyDir
         let archiveDir = memory!.archiveDir
+        memory?.dropRestoredMemory(paneIds: nil)  // FR-57: nothing carried survives
         memory?.shutdown()  // timers off, writer queue drained
         memory = nil        // releases the engine → StateStore deinit closes the db
         // Founder-amended FR-56: Forget Everything is TRUE deletion of the

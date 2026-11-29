@@ -795,9 +795,8 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         }
         // Keep the restored memory until the user replaces it, so relaunching
         // without touching this pane restores the same offer and folder.
-        pane.restoredCarry = RestoredCarry(snapshot: restore?.snapshot,
-                                           savedCwd: fellBack ? restore?.cwd : nil,
-                                           fallbackCwd: fellBack ? cwd : nil)
+        pane.restoredCarry = RestoredCarry(snapshot: restore?.snapshot, startedCwd: cwd,
+                                           savedCwd: fellBack ? restore?.cwd : nil)
         if var snap = restore?.snapshot, !snap.adapter.isEmpty {
             // FR-36/§9: the same Claude session UUID is never offered on two
             // panes. First pane claims it; later panes with the same UUID

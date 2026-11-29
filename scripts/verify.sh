@@ -247,6 +247,7 @@ check "fresh-default-rename-survives" "$LOG/probe-fresh-default.log" "UIPROBE-RE
 # Founder bug 2026-11-29: a restored offer and an unavailable saved folder
 # survive the capture poll, so a relaunch without ⌘R restores them again.
 check "fresh-default-restore-carry" "$LOG/probe-fresh-default.log" "UIPROBE-RESTORE-CARRY adapter=claude offer=claude --resume [0-9a-f-]+ journaled_cwd=[^ ]+/unmounted/project live_cwd="
+check "fresh-default-restore-carry-forget" "$LOG/probe-fresh-default.log" "UIPROBE-RESTORE-CARRY-FORGET snapshot=none journaled_cwd=[^ ]+ pending=nil"
 # Spec 2026-10-02 §7 (one window): the mode presents the SAME window with
 # the same tabs, alone on screen; journals the resting frame with no role;
 # ⌘N/Move Tab never make a second window; switches keep one window; legacy

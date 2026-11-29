@@ -3607,11 +3607,18 @@ extension MemtermAppDelegate {
         // does), runs the poll, and asserts the journal still holds the
         // offer and the saved folder — what the next launch restores from.
         var carryController: TerminalWindowController?
+        weak var carryHost: WindowHostController?
+        weak var carryPrevious: TerminalWindowController?
         let carryPaneId = "probe-restore-carry-\(UUID().uuidString.prefix(8))"
         let carrySession = UUID().uuidString.lowercased()
         let carryBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("memterm-probe-carry-\(UUID().uuidString.prefix(8))").path
         let carrySaved = carryBase + "/unmounted/project"
+        func carryCleanup() {
+            if let controller = carryController { controller.close() }
+            if let host = carryHost, let previous = carryPrevious { host.select(previous) }
+            try? FileManager.default.removeItem(atPath: carryBase)
+        }
         probe.add(ProbeStep(
             name: "restore-offer-survives-relaunch", timeout: 10,
             action: { [self] in
@@ -3625,9 +3632,12 @@ extension MemtermAppDelegate {
                 let controller = TerminalWindowController(app: self, workspaceId: activeWorkspaceId,
                                                           restoredTab: tab)
                 registerController(controller)
-                let host = makeHost(frame: nil)
+                // A tab in an existing window: opening and closing a window of
+                // its own here disturbed the later drop-down legs.
+                guard let host = keyHost() ?? hosts.first else { return }
+                carryHost = host
+                carryPrevious = host.selectedTab
                 host.attach(controller, select: true)
-                host.showWindow(nil)
                 carryController = controller
             },
             condition: {
@@ -3645,34 +3655,41 @@ extension MemtermAppDelegate {
                 guard pane.pendingResumeCommand == expected else {
                     throw ProbeFailure("restored offer not armed: \(pane.pendingResumeCommand ?? "nil")")
                 }
+                func journaled() -> PaneRestore? {
+                    engine.store.loadState().flatMap(\.tabs).compactMap { $0.panes[carryPaneId] }.first
+                }
                 // Two capture polls with the shell idle at its prompt.
                 engine.pollNow()
                 engine.pollNow()
                 engine.flushSync()
-                let journaled = engine.store.loadState().flatMap(\.tabs)
-                    .compactMap { $0.panes[carryPaneId] }.first
-                let snap = journaled?.snapshot
+                let row = journaled()
+                let snap = row?.snapshot
                 let offer = snap.flatMap { Adapters.resumeOffer(for: $0, cwdUnavailable: true) }
-                print("UIPROBE-RESTORE-CARRY adapter=\(snap?.adapter ?? "none") offer=\(offer?.command ?? "none") journaled_cwd=\(journaled?.cwd ?? "nil") live_cwd=\(pane.lastKnownCwd ?? "nil")")
+                print("UIPROBE-RESTORE-CARRY adapter=\(snap?.adapter ?? "none") offer=\(offer?.command ?? "none") journaled_cwd=\(row?.cwd ?? "nil") live_cwd=\(pane.lastKnownCwd ?? "nil")")
                 guard snap?.adapter == ClaudeAdapter.name,
                       snap?.adapterState["sessionId"] == carrySession,
                       offer?.command == expected else {
                     throw ProbeFailure("the restored claude offer was erased by the capture poll")
                 }
-                guard journaled?.cwd == carrySaved else {
+                guard row?.cwd == carrySaved else {
                     throw ProbeFailure("the unavailable saved folder was replaced by the fallback")
                 }
+                // FR-57 (Codex review): Forget Pane must not be undone by the
+                // next capture tick resurrecting the carried memory.
+                engine.forgetPane(carryPaneId)
+                engine.pollNow()
+                engine.flushSync()
+                let after = journaled()
+                print("UIPROBE-RESTORE-CARRY-FORGET snapshot=\(after?.snapshot?.adapter ?? "none") journaled_cwd=\(after?.cwd ?? "nil") pending=\(pane.pendingResumeCommand ?? "nil")")
+                guard after?.snapshot == nil, pane.pendingResumeCommand == nil,
+                      after?.cwd != carrySaved else {
+                    throw ProbeFailure("Forget Pane was undone by the next capture tick")
+                }
             },
-            onFailure: {
-                carryController?.close()
-                try? FileManager.default.removeItem(atPath: carryBase)
-            }))
+            onFailure: { carryCleanup() }))
         probe.add(ProbeStep(
             name: "restore-carry-cleanup", timeout: 5,
-            action: {
-                carryController?.close()
-                try? FileManager.default.removeItem(atPath: carryBase)
-            },
+            action: { carryCleanup() },
             condition: { [self] in
                 guard let controller = carryController else { return true }
                 return !controllers.contains { $0 === controller }

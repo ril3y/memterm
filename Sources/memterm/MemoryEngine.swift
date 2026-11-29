@@ -378,6 +378,7 @@ final class MemoryEngine {
     /// capture tick starts a fresh trail (the hash reset forces the rewrite
     /// through; the zsh hook recreates the .hist on the next command).
     func forgetPane(_ paneId: String) {
+        dropRestoredMemory(paneIds: [paneId])
         store.forgetPanes([paneId], scrollbackDir: scrollbackDir, historyDir: historyDir,
                           archiveDir: archiveDir)
         lastScrollbackHash[paneId] = nil
@@ -387,10 +388,23 @@ final class MemoryEngine {
     /// FR-57 "Forget Tab Memory": the tab's rows, its panes, their snapshots,
     /// their scrollback + history files, and the tab's archived sessions.
     func forgetTab(tabId: String, paneIds: [String]) {
+        dropRestoredMemory(paneIds: Set(paneIds))
         store.forgetTabs([tabId], scrollbackDir: scrollbackDir, historyDir: historyDir,
                          archiveDir: archiveDir)
         for paneId in paneIds { lastScrollbackHash[paneId] = nil }
         app.extensionRuntime?.emit(.archiveChanged)
+    }
+
+    /// FR-57: a Forget must not be undone by the next capture tick — open
+    /// panes drop what they carried from restore (RestoredCarry) and their
+    /// armed ⌘R offer. `nil` = every open pane (Forget Everything).
+    func dropRestoredMemory(paneIds: Set<String>?) {
+        for controller in app.controllers {
+            for pane in controller.allPanes() where paneIds?.contains(pane.paneId) ?? true {
+                pane.restoredCarry = RestoredCarry()
+                pane.pendingResumeCommand = nil
+            }
+        }
     }
 
     /// Per-card Forget (timeline / kit requestForget): one archived session,
