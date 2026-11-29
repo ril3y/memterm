@@ -461,6 +461,18 @@ final class WorkspaceBarView: NSVisualEffectView {
                        ownWorkspaceId: String) -> WorkspaceBarDrop.Target {
         guard window != nil, !isHiddenOrHasHiddenAncestor else { return .outside }
         let point = convert(windowPoint, from: nil)
+        // A control on the bar (the overflow "more workspaces" button, the
+        // gear) is occupied space, not bare bar: no drop there.
+        if let superview, let hit = hitTest(convert(point, to: superview)) {
+            var view: NSView? = hit
+            var overButton = false
+            while let current = view, current !== self {
+                if current is WorkspaceChipView { overButton = false; break }
+                if current is NSButton { overButton = true }
+                view = current.superview
+            }
+            if overButton { return .outside }
+        }
         let chips = chipsById.compactMap { id, chip -> (id: String, frame: CGRect)? in
             guard chip.superview != nil, !chip.isHidden, chip.frame.width >= 1 else { return nil }
             return (id, chip.convert(chip.bounds, to: self))
@@ -485,6 +497,14 @@ final class WorkspaceBarView: NSVisualEffectView {
             layer?.backgroundColor = isNewWorkspaceDropTarget
                 ? NSColor.controlAccentColor.withAlphaComponent(0.12).cgColor : nil
         }
+    }
+
+    /// The overflow button's center in window coordinates while it shows.
+    func probeOverflowButtonWindowCenter() -> NSPoint? {
+        guard !overflowButton.isHidden, overflowButton.superview != nil,
+              overflowButton.frame.width >= 1 else { return nil }
+        return overflowButton.convert(NSPoint(x: overflowButton.bounds.midX,
+                                              y: overflowButton.bounds.midY), to: nil)
     }
 
     func probeDropTargetChipIds() -> [String] {

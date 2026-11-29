@@ -204,6 +204,7 @@ final class TabStripView: NSVisualEffectView {
     func itemPressed(_ item: TabItemView, event: NSEvent) {
         pressedItem = item
         dragActive = false
+        clearBarDrop()
         let inContent = content.convert(event.locationInWindow, from: nil)
         pressOffsetInItem = inContent.x - item.frame.minX
         // Like native tabs, mouse-down selects.
@@ -247,12 +248,23 @@ final class TabStripView: NSVisualEffectView {
         }
     }
 
+    private func clearBarDrop() {
+        if barDropTarget != nil { host?.workspaceBar?.showTabDropTarget(nil) }
+        barDropTarget = nil
+    }
+
     func itemMouseUp(_ item: TabItemView, event: NSEvent) {
         guard item === pressedItem else { return }
         pressedItem = nil
-        let drop = barDropTarget
-        barDropTarget = nil
-        host?.workspaceBar?.showTabDropTarget(nil)
+        // The drop is resolved again where the button came up, against the
+        // bar as it is now (it may have moved, reflowed or gone since the
+        // last drag event); the hover highlight is only a preview.
+        var drop: WorkspaceBarDrop.Target?
+        if dragActive, let bar = host?.workspaceBar, let tab = item.tab {
+            drop = bar.tabDropTarget(atWindowPoint: event.locationInWindow,
+                                     ownWorkspaceId: tab.workspaceId)
+        }
+        clearBarDrop()
         if dragActive {
             dragActive = false
             layoutItems()  // snap the dragged tab into its slot
@@ -307,9 +319,10 @@ final class TabStripView: NSVisualEffectView {
     }
 
     /// MEMTERM_UI_PROBE: drags a tab to a window point through the real
-    /// press / drag / release path; returns what the workspace bar
-    /// highlighted mid-drag (chip ids, and whether the bare bar lit up).
-    func probeDragTab(_ tabId: String, to windowPoint: NSPoint) -> (chips: [String], newWorkspace: Bool)? {
+    /// press / drag / release path (released at `releasePoint`, default the
+    /// drag point); returns what the workspace bar highlighted mid-drag.
+    func probeDragTab(_ tabId: String, to windowPoint: NSPoint,
+                      releaseAt releasePoint: NSPoint? = nil) -> (chips: [String], newWorkspace: Bool)? {
         guard let item = items.first(where: { $0.tab?.tabId == tabId }), let window else { return nil }
         let start = item.convert(NSPoint(x: item.bounds.midX, y: item.bounds.midY), to: nil)
         func event(_ type: NSEvent.EventType, _ point: NSPoint) -> NSEvent? {
@@ -320,7 +333,7 @@ final class TabStripView: NSVisualEffectView {
         }
         guard let down = event(.leftMouseDown, start),
               let drag = event(.leftMouseDragged, windowPoint),
-              let up = event(.leftMouseUp, windowPoint) else { return nil }
+              let up = event(.leftMouseUp, releasePoint ?? windowPoint) else { return nil }
         itemPressed(item, event: down)
         itemDragged(item, event: drag)
         let seen = (chips: host?.workspaceBar?.probeDropTargetChipIds() ?? [],

@@ -6502,12 +6502,24 @@ extension MemtermAppDelegate {
                     }
                 } ?? 0
                 bar.showTabDropTarget(nil)
+                // Codex review: the drop is decided where the button comes up.
+                // Over the target chip, then released back over the tab strip:
+                // no move. Over the overflow / any bar control: never a target.
+                let strayPoint = strip.convert(NSPoint(x: strip.bounds.midX, y: strip.bounds.midY), to: nil)
+                let stray = strip.probeDragTab(tab.tabId, to: center(chip), releaseAt: strayPoint)
+                let releaseRechecked = stray?.chips == [targetId] && tab.workspaceId == origin
+                // Over the target chip, released over its own chip: no move.
+                _ = strip.probeDragTab(tab.tabId, to: center(chip), releaseAt: center(own))
+                let releaseOnOwn = tab.workspaceId == origin
                 // Onto the other workspace's chip: highlighted mid-drag, moved on release.
                 let drag = strip.probeDragTab(tab.tabId, to: center(chip))
                 let highlighted = drag?.chips == [targetId]
                 let moved = tab.workspaceId == targetId
                 let cleared = bar.probeDropTargetChipIds().isEmpty && !bar.isNewWorkspaceDropTarget
-                print("UIPROBE-TAB-DRAG-CHIP highlighted=\(highlighted) moved=\(moved) cleared=\(cleared) own_noop=\(ownNoop) accent_px=\(accentPixels) axis=\(bar.position.axis)")
+                print("UIPROBE-TAB-DRAG-CHIP highlighted=\(highlighted) moved=\(moved) cleared=\(cleared) own_noop=\(ownNoop) release_rechecked=\(releaseRechecked && releaseOnOwn) accent_px=\(accentPixels) axis=\(bar.position.axis)")
+                guard releaseRechecked, releaseOnOwn else {
+                    throw ProbeFailure("a release away from the highlighted chip still moved the tab")
+                }
                 guard ownNoop else { throw ProbeFailure("dragging onto its own workspace's chip highlighted or moved the tab") }
                 guard accentPixels >= 40 else { throw ProbeFailure("the drop-target chip shows no accent outline (\(accentPixels) px)") }
                 guard highlighted else { throw ProbeFailure("the target chip was not highlighted mid-drag (\(drag?.chips ?? []))") }
@@ -6573,6 +6585,13 @@ extension MemtermAppDelegate {
                 let activeVisible = bar.probeChipView(activeWorkspaceId)?.isHidden == false
                 let hiddenChips = extra.filter { bar.probeChipView($0)?.isHidden == true }.count
                 print("UIPROBE-SIDEBAR overflow=\(plan?.overflow.count ?? -1) hidden_chips=\(hiddenChips) title=\(plan?.showTitle ?? true) active_visible=\(activeVisible)")
+                // Codex review: a tab dropped on the overflow button is not
+                // the bare bar (that would open New Workspace).
+                let overflowCenter = bar.probeOverflowButtonWindowCenter()
+                let overflowDrop = overflowCenter.map {
+                    bar.tabDropTarget(atWindowPoint: $0, ownWorkspaceId: "probe-none")
+                }
+                print("UIPROBE-SIDEBAR-OVERFLOW-DROP button=\(overflowCenter != nil) target_outside=\(overflowDrop == .outside)")
                 window.setFrame(saved, display: true)
                 for id in extra { forgetWorkspace(id) }
                 extra = []
@@ -6581,6 +6600,9 @@ extension MemtermAppDelegate {
                 }
                 guard activeVisible, !plan.overflow.contains(activeWorkspaceId) else {
                     throw ProbeFailure("the active workspace's chip overflowed")
+                }
+                guard overflowCenter != nil, overflowDrop == .outside else {
+                    throw ProbeFailure("a tab dropped on the overflow button would not be refused (\(String(describing: overflowDrop)))")
                 }
             }))
         probe.add(ProbeStep(
