@@ -456,6 +456,7 @@ final class DropdownController {
     /// The panel's window resigned key: slide away unless a sheet took the
     /// key (rename / confirm-close) or a workspace switch is in flight.
     func panelResignedKey(_ host: WindowHostController) {
+        slideTrace("panel resigned key (hide_on_focus_loss=\(app.config.dropdownHideOnFocusLoss))")
         guard app.config.dropdownHideOnFocusLoss, !app.isSwitchingWorkspaces,
               host.window?.attachedSheet == nil, hiding !== host else { return }
         hide(host)
@@ -548,6 +549,7 @@ final class DropdownController {
     /// Ends any slide in flight (its completion never runs) and puts the
     /// window at `frame`.
     func settleFrame(_ window: NSWindow, at frame: NSRect) {
+        slideTrace("settle at \(Int(frame.minY))")
         cancelSlide()
         window.setFrame(frame, display: false)
     }
@@ -575,6 +577,7 @@ final class DropdownController {
         let start = window.frame
         let began = CACurrentMediaTime()
         probeSlideStats = (0, 0, 0)
+        slideTrace("slide \(Int(window.frame.minY)) -> \(Int(frame.minY)) over \(duration)s")
         let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self, weak window] timer in
             guard let window else { timer.invalidate(); return }
             let progress = min(1, (CACurrentMediaTime() - began) / duration)
@@ -613,8 +616,18 @@ final class DropdownController {
     /// The window the slide in flight moves.
     private weak var slideWindow: NSWindow?
 
+    /// MEMTERM_UI_PROBE: one line per slide start, cancel, settle and
+    /// focus-loss hide, with the caller, so a race failure says who moved
+    /// the panel.
+    private func slideTrace(_ message: @autoclosure () -> String,
+                            caller: String = #function) {
+        guard ProbeSupport.isUIProbe else { return }
+        print(String(format: "UIPROBE-SLIDE-TRACE t=%.3f ", CACurrentMediaTime()) + "\(caller): \(message())")
+    }
+
     /// Stops any slide in flight WITHOUT running its completion.
     func cancelSlide() {
+        if slideTimer != nil { slideTrace("cancel in-flight slide") }
         slideTimer?.invalidate()
         slideTimer = nil
         slideWindow = nil

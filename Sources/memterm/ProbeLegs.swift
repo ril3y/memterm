@@ -5944,6 +5944,11 @@ extension MemtermAppDelegate {
         probe.add(ProbeStep(
             name: "dropdown-race-hide-then-show", timeout: 6,
             action: { [self] in
+                // Races only: with hide_on_focus_loss on, a visible run where
+                // the person is in another app resigns the panel's key mid-
+                // slide and it (correctly) slides away — slide trace of
+                // 2026-11-28. Focus loss has its own leg.
+                applyConfigLive(dropdownConfig(hideOnFocusLoss: false))
                 dropdown.probeSlideSeconds = nil
                 dropdown.show()
                 dropdown.probeSlideSeconds = 0.3
@@ -5971,7 +5976,8 @@ extension MemtermAppDelegate {
                 dropdown.hide()
                 dropdown.probeSlideSeconds = 0.3
                 dropdown.show()
-                applyConfigLive(dropdownConfig(edge: "top", width: 0.6, height: 0.4, align: "left"))
+                applyConfigLive(dropdownConfig(edge: "top", width: 0.6, height: 0.4, align: "left",
+                                               hideOnFocusLoss: false))
                 raceDeadline = Date().addingTimeInterval(0.9)
             },
             condition: { Date() >= raceDeadline },
@@ -5980,7 +5986,7 @@ extension MemtermAppDelegate {
                 let target = dropdown.targetFrame(config)
                 let atTarget = window.map { $0.frame.equalTo(target) } ?? false
                 print("UIPROBE-DROPDOWN race_placement_mid_slide visible=\(window?.isVisible == true) at_new_target=\(atTarget) frame=\(window.map { frameString($0.frame) } ?? "nil") target=\(frameString(target))")
-                applyConfigLive(dropdownConfig())
+                applyConfigLive(dropdownConfig(hideOnFocusLoss: false))
                 guard window?.isVisible == true, atTarget else {
                     throw ProbeFailure("a placement change during a slide did not end at the new placement")
                 }
