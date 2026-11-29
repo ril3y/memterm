@@ -463,7 +463,13 @@ final class WorkspaceBarView: NSVisualEffectView {
         let point = convert(windowPoint, from: nil)
         // A control on the bar (the overflow "more workspaces" button, the
         // gear) is occupied space, not bare bar: no drop there.
-        if let superview, let hit = hitTest(convert(point, to: superview)) {
+        // What is actually on top at this point, across the whole window: a
+        // sibling drawn over the bar (the top row's gear) is not bar.
+        guard let frameView = window?.contentView?.superview,
+              let hit = frameView.hitTest(windowPoint), hit.isDescendant(of: self) else {
+            return .outside
+        }
+        do {
             var view: NSView? = hit
             var overButton = false
             while let current = view, current !== self {

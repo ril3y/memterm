@@ -6628,6 +6628,20 @@ extension MemtermAppDelegate {
                       abs(content.maxX - width) <= 0.5, host.gearFrameInWindow() != nil else {
                     throw ProbeFailure("back on top, the bar/content/gear are not where they were")
                 }
+                // Codex review: the top row's gear sits over the bar as a
+                // sibling; a tab dropped on it is refused, while nearby bare
+                // bar still means New Workspace.
+                if let gear = host.gearFrameInWindow() {
+                    let gearDrop = bar.tabDropTarget(atWindowPoint: NSPoint(x: gear.midX, y: gear.midY),
+                                                     ownWorkspaceId: "probe-none")
+                    let rowMaxX = bar.convert(NSPoint(x: bar.probeRowMaxX(), y: 0), to: nil).x
+                    let bare = NSPoint(x: (rowMaxX + gear.minX) / 2, y: barFrame.midY)
+                    let bareDrop = bar.tabDropTarget(atWindowPoint: bare, ownWorkspaceId: "probe-none")
+                    print("UIPROBE-TAB-DROP-GEAR gear_outside=\(gearDrop == .outside) bare_new=\(bareDrop == .newWorkspace)")
+                    guard gearDrop == .outside, bareDrop == .newWorkspace else {
+                        throw ProbeFailure("top-bar drop targets wrong: gear=\(gearDrop) bare=\(bareDrop)")
+                    }
+                }
             }))
     }
 

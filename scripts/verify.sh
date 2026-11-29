@@ -245,6 +245,7 @@ check "fresh-default-hidden-surfaces" "$LOG/probe-fresh-default.log" "UIPROBE-HI
 # Founder 2026-09-19: an inline workspace rename must survive a chip-row refresh and a click into the field.
 # Founder ask 2026-11-29: drag a tab onto a workspace chip to move it (sidebar axis).
 check "fresh-default-sidebar-overflow-drop" "$LOG/probe-fresh-default.log" "UIPROBE-SIDEBAR-OVERFLOW-DROP button=true target_outside=true"
+check "fresh-default-tab-drop-gear" "$LOG/probe-fresh-default.log" "UIPROBE-TAB-DROP-GEAR gear_outside=true bare_new=true"
 check "fresh-default-tab-drag-chip" "$LOG/probe-fresh-default.log" "UIPROBE-TAB-DRAG-CHIP highlighted=true moved=true cleared=true own_noop=true release_rechecked=true accent_px=[0-9]+ axis=vertical"
 check "fresh-default-rename-survives" "$LOG/probe-fresh-default.log" "UIPROBE-RENAME-SURVIVES started=true after_refresh=true after_click=true"
 # Founder bug 2026-11-29: a restored offer and an unavailable saved folder
