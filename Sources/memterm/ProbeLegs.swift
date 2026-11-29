@@ -5753,6 +5753,7 @@ extension MemtermAppDelegate {
 
         // Founder bug 2026-11-23: tab clicks in the drop-down only sometimes
         // landed. With the bar on top, then in a sidebar (strip = top row).
+        addQuietDeactivateStep(probe, before: "dropdown-tab-clicks")
         probe.add(ProbeStep(
             name: "dropdown-tab-clicks",
             assert: { [self] in
@@ -6265,6 +6266,23 @@ extension MemtermAppDelegate {
         }
     }
 
+    /// Quiet runs must click as an INACTIVE app (the founder's first-click
+    /// case), but macOS sometimes hands activation to the offscreen probe app
+    /// and NSApp.deactivate() only lands on a later run-loop turn. This step
+    /// deactivates and waits for it, so the click step that follows starts
+    /// inactive instead of racing the deactivation.
+    func addQuietDeactivateStep(_ probe: ProbeRunner, before name: String) {
+        probe.add(ProbeStep(
+            name: "\(name)-deactivate", timeout: 5,
+            action: { if ProbeSupport.quiet, NSApp.isActive { NSApp.deactivate() } },
+            condition: { !ProbeSupport.quiet || !NSApp.isActive },
+            assert: {},
+            onFailure: {
+                let front = NSWorkspace.shared.frontmostApplication
+                print("UIPROBE-ACTIVATION self_pid=\(ProcessInfo.processInfo.processIdentifier) self_bundle=\(Bundle.main.bundleIdentifier ?? "nil") front_pid=\(front?.processIdentifier ?? -1) front_bundle=\(front?.bundleIdentifier ?? "nil") is_active=\(NSApp.isActive) key_window=\(NSApp.keyWindow != nil)")
+            }))
+    }
+
     func assertTabStripClicks(_ host: WindowHostController, label: String) throws {
         guard let window = host.window, let frameView = window.contentView?.superview else {
             throw ProbeFailure("\(label): no window")
@@ -6444,6 +6462,7 @@ extension MemtermAppDelegate {
                 }))
         }
         // Sidebar position: the tab strip is the window's TOP row.
+        addQuietDeactivateStep(probe, before: "tab-strip-top-row-clicks")
         probe.add(ProbeStep(
             name: "tab-strip-top-row-clicks",
             assert: { [self] in
