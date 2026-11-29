@@ -1,5 +1,5 @@
 {
-  "originHash" : "182d5c930b21d8c88325f9e2cf2f605dea7574183f9f375e9925d33bd39beeb9",
+  "originHash" : "9c9f55b57dcb09ae772b11538cb3cd936da36013c89609f60adf37615ac39423",
   "pins" : [
     {
       "identity" : "sparkle",
@@ -24,8 +24,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ril3y/SwiftTerm.git",
       "state" : {
-        "branch" : "feature/translucent-cell-backgrounds",
-        "revision" : "968fa6fd38f0efed7e614d470a6dee9326924088"
+        "revision" : "b98d29401119090e7dd89c50ba11fae982933f77"
       }
     }
   ],

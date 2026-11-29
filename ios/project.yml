@@ -20,7 +20,7 @@ packages:
   # which is the point.
   SwiftTerm:
     url: https://github.com/ril3y/SwiftTerm.git
-    revision: 968fa6fd38f0efed7e614d470a6dee9326924088
+    revision: b98d29401119090e7dd89c50ba11fae982933f77
 targets:
   MemtermRemote:
     type: application

@@ -20,7 +20,11 @@ let package = Package(
     dependencies: [
         // ril3y/SwiftTerm = upstream 1.20.0 + translucentCellBackgrounds
         // (explicit cell backgrounds follow window opacity, iTerm2-style —
-        // founder ask 2026-09-09; PR'd upstream). Back to upstream once merged.
+        // founder ask 2026-09-09) + display pacing (branch perf/redraw-cap:
+        // continuousOutputFrameInterval / pausesDisplayWhenOccluded, founder
+        // CPU report 2026-11-29). Upstream has both ideas since (#759, its
+        // frame loop), but adopting it means reworking memterm's output path
+        // (dataReceived is gone upstream); that migration is a separate task.
         //
         // By REVISION, not by the `feature/translucent-cell-backgrounds`
         // branch it is the tip of. The iOS app is a second, separately
@@ -33,7 +37,7 @@ let package = Package(
         // the same code" a fact rather than a hope. Bump this and
         // `ios/project.yml` together.
         .package(url: "https://github.com/ril3y/SwiftTerm.git",
-                 revision: "968fa6fd38f0efed7e614d470a6dee9326924088"),
+                 revision: "b98d29401119090e7dd89c50ba11fae982933f77"),
         // Self-update (iTerm2-style): Sparkle 2 via its SwiftPM binary
         // distribution. Feed URL + EdDSA public key live in the app's
         // Info.plist (scripts/make-app.sh); release.yml signs each DMG.

@@ -542,6 +542,13 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     private func stylePane(_ pane: PaneView) {
         let config = app.config
         pane.autoresizingMask = [.width, .height]
+        // CPU (founder 2026-11-29: 30-40% with three animating agents): hold a
+        // continuously redrawing program to 30 display passes a second (the
+        // first pass after a quiet period still lands in 1/60 s, so typing is
+        // unchanged), and draw nothing while the window is fully covered or
+        // minimized — the backlog paints when it is visible again.
+        pane.continuousOutputFrameInterval = 33_333_333
+        pane.pausesDisplayWhenOccluded = true
         pane.copyOnSelect = config.copyOnSelect
         pane.optionAsMetaKey = config.optionAsMeta
         pane.bellStyle = config.terminalBellStyle
