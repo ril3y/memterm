@@ -243,6 +243,14 @@ final class MemoryEngine {
         }
     }
 
+    /// ⌘R rechecks the shell's cwd first, so a restore offer that depends on
+    /// its folder is never typed after a cd the 2 s poll hasn't seen yet.
+    func recheckRestoreOffer(_ pane: PaneView) {
+        guard let process = pane.process, process.running,
+              let cwd = ProcessInspector.cwd(of: process.shellPid) else { return }
+        disarmStaleRestoreOffer(pane, pane.restoredCarry.observe(cwd: cwd))
+    }
+
     /// Leaving the folder a restored pane started in disarms the ⌘R offer
     /// restore armed there when it depends on that folder — only if it is
     /// still the armed one (a newer offer, e.g. from an extension, stays).

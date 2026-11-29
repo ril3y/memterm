@@ -403,6 +403,8 @@ final class ExtensionHostRuntime: NSObject {
         guard let offer = Adapters.resumeOffer(for: snap, cwdUnavailable: false)
         else { return false }
         pane.pendingResumeCommand = offer.command
+        // This offer is no longer restore's to disarm on a cd (RestoredCarry).
+        pane.restoredCarry.relinquishArmedOffer()
         pane.feed(text: "\u{1b}[36mmemterm: resume \(offer.label) — press ⌘R to type: \(offer.command)\u{1b}[0m\r\n")
         return true
     }

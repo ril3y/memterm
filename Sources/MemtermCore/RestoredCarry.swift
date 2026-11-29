@@ -84,6 +84,13 @@ public struct RestoredCarry: Equatable {
         return stale
     }
 
+    /// A newer offer replaced the armed one (e.g. the Claude panel staged a
+    /// resume, possibly with identical text): restore no longer owns what ⌘R
+    /// types, so a later cd must not disarm it. The journal carry is kept.
+    public mutating func relinquishArmedOffer() {
+        armedCommand = nil
+    }
+
     /// The cwd to journal for an observed shell cwd.
     public func journalCwd(observed: String?) -> String? {
         if let savedCwd, let observed, Self.real(observed) == startedCwd { return savedCwd }

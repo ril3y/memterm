@@ -1014,6 +1014,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
             serial.performReconnectGesture()
             return
         }
+        memory?.recheckRestoreOffer(pane)
         guard let command = pane.pendingResumeCommand else { return }
         pane.send(txt: command)
         pane.pendingResumeCommand = nil

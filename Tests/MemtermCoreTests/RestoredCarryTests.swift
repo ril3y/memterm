@@ -97,6 +97,26 @@ final class RestoredCarryTests: XCTestCase {
         XCTAssertNil(carry.observe(cwd: "/var"))
     }
 
+    // Codex review: a newer offer with identical text (the Claude panel can
+    // stage `claude --continue` too) takes ownership; a cd must not disarm it,
+    // and the journal carry is unaffected.
+    func testReplacedArmedOfferIsNotReportedOnCd() {
+        var carry = RestoredCarry(snapshot: claudeNoId,
+                                  armed: (command: "claude --continue", snapshot: claudeNoId),
+                                  startedCwd: "/tmp")
+        carry.relinquishArmedOffer()
+        XCTAssertNil(carry.observe(cwd: "/usr"))
+        XCTAssertEqual(carry.snapshotDecision(liveAdapter: nil), .clear)  // cwd-bound journal carry still drops
+    }
+
+    func testRelinquishKeepsTheJournalCarry() {
+        var carry = RestoredCarry(snapshot: claude,
+                                  armed: (command: "claude --continue", snapshot: claudeNoId),
+                                  startedCwd: "/tmp")
+        carry.relinquishArmedOffer()
+        XCTAssertEqual(carry.snapshotDecision(liveAdapter: nil), .journalCarried(claude))
+    }
+
     func testClaimsDowngradedArmedOfferIsCwdBound() {
         // The journaled snapshot keeps its UUID (claims re-run each launch), but
         // this pane armed `claude --continue`, which depends on the folder.

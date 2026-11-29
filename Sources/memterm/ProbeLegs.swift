@@ -3751,6 +3751,15 @@ extension MemtermAppDelegate {
                 guard let engine = memory, let pane = cdController?.allPanes().first else {
                     throw ProbeFailure("restore-cd fixture tab missing")
                 }
+                // ⌘R right after the cd, before the poll sees it: the gesture
+                // rechecks the cwd, so the stale ssh command is never typed.
+                let armedBefore = pane.pendingResumeCommand ?? "nil"
+                let viaGesture = keyController()?.currentPane() === pane
+                if viaGesture { typeResumeCommand(nil) } else { engine.recheckRestoreOffer(pane) }
+                print("UIPROBE-RESTORE-CD-GESTURE via_cmd_r=\(viaGesture) armed_before=\(armedBefore) pending_after=\(pane.pendingResumeCommand ?? "nil")")
+                guard pane.pendingResumeCommand == nil else {
+                    throw ProbeFailure("⌘R after a cd would still type the old folder's offer")
+                }
                 engine.pollNow()
                 engine.pollNow()
                 engine.flushSync()
