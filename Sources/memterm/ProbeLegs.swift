@@ -5058,17 +5058,40 @@ extension MemtermAppDelegate {
                 let hidden = !strip.probeSegments().contains(.tab(tabId: tab.tabId))
                 guard let label = strip.probeGroupLabelView(g) else { throw ProbeFailure("no label") }
                 let badge = label.badge
-                let pulsing = label.probePulseRunning || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                // The timer state is asserted in each branch (Codex review):
+                // running with motion on, stopped under Reduce Motion, stopped
+                // while the window is ordered out, running again when shown.
+                func spin(until done: () -> Bool) {
+                    let deadline = Date().addingTimeInterval(1.5)
+                    while !done(), Date() < deadline { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05)) }
+                }
+                TabGroupLabelView.probeReduceMotionOverride = false
+                NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+                let pulsing = label.probePulseRunning
+                TabGroupLabelView.probeReduceMotionOverride = true
+                NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+                let stoppedUnderReduceMotion = !label.probePulseRunning
+                TabGroupLabelView.probeReduceMotionOverride = false
+                NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+                let resumedWithMotion = label.probePulseRunning
+                host.window?.orderOut(nil)
+                spin { !label.probePulseRunning }
+                let stoppedWhenHidden = !label.probePulseRunning
+                host.window?.orderFront(nil)
+                spin { label.probePulseRunning }
+                let resumedWhenShown = label.probePulseRunning
+                TabGroupLabelView.probeReduceMotionOverride = nil
                 label.probePinPulse(1)
                 let orange = probeLayerBitmap(label).map { probeCountPixels($0, where: isOrange) } ?? 0
                 let alertStands = sink()?.entries.contains { $0.alert == .blocked && $0.paneId == pane.paneId } == true
                 host.select(tab)
                 let expanded = tabGroups[g]?.collapsed == false
-                print("UIPROBE-TABGROUP-AGENT hidden=\(hidden) label_badge=\(badge.rawValue) pulsing=\(pulsing) orange_px=\(orange) alert_stands=\(alertStands) reveal_expands=\(expanded)")
+                print("UIPROBE-TABGROUP-AGENT hidden=\(hidden) label_badge=\(badge.rawValue) pulsing=\(pulsing) reduce_motion_stops=\(stoppedUnderReduceMotion) resumes=\(resumedWithMotion) hidden_window_stops=\(stoppedWhenHidden) shown_resumes=\(resumedWhenShown) orange_px=\(orange) alert_stands=\(alertStands) reveal_expands=\(expanded)")
                 tab.tabGroupId = nil
                 tabGroupsChanged(in: host)
                 if let previous { host.select(previous, revealing: false) }
-                guard hidden, badge == .blocked, pulsing, orange >= 8, alertStands, expanded else {
+                guard hidden, badge == .blocked, pulsing, stoppedUnderReduceMotion, resumedWithMotion,
+                      stoppedWhenHidden, resumedWhenShown, orange >= 8, alertStands, expanded else {
                     throw ProbeFailure("a collapsed group hid its blocked agent's signal")
                 }
             },

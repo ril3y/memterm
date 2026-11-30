@@ -961,6 +961,16 @@ final class HostWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
+    /// Posted after the window is ordered in or out (orderOut / orderFront /
+    /// makeKeyAndOrderFront all funnel here). Occlusion changes miss an
+    /// offscreen window being ordered out; this does not.
+    static let orderingChanged = Notification.Name("memterm.hostWindowOrderingChanged")
+
+    override func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
+        super.order(place, relativeTo: otherWin)
+        NotificationCenter.default.post(name: Self.orderingChanged, object: self)
+    }
+
     /// FR-67: Esc clears the tab strip's multi-selection when there is one;
     /// otherwise it reaches the terminal as always.
     override func sendEvent(_ event: NSEvent) {

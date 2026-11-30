@@ -19,6 +19,11 @@ final class TabGroupLabelView: NSView {
     private(set) var pulsePhase: Double = 1
     private var pulseTimer: Timer?
     private var pulsePinned = false
+    private var windowObserver: NSObjectProtocol?
+    private var orderingObserver: NSObjectProtocol?
+    private var displayOptionsObserver: NSObjectProtocol?
+    /// MEMTERM_UI_PROBE: stands in for the system Reduce Motion setting.
+    static var probeReduceMotionOverride: Bool?
 
     init(app: MemtermAppDelegate, groupId: String) {
         self.app = app
@@ -52,7 +57,41 @@ final class TabGroupLabelView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    deinit { pulseTimer?.invalidate() }
+    deinit {
+        pulseTimer?.invalidate()
+        if let windowObserver { NotificationCenter.default.removeObserver(windowObserver) }
+        if let orderingObserver { NotificationCenter.default.removeObserver(orderingObserver) }
+        if let displayOptionsObserver { NSWorkspace.shared.notificationCenter.removeObserver(displayOptionsObserver) }
+    }
+
+    /// The pulse runs only while the label is in a visible window, and is
+    /// re-evaluated when that window is ordered out / back (occlusion) or
+    /// the accessibility display options (Reduce Motion) change.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let windowObserver { NotificationCenter.default.removeObserver(windowObserver) }
+        if let orderingObserver { NotificationCenter.default.removeObserver(orderingObserver) }
+        windowObserver = nil
+        orderingObserver = nil
+        if let window {
+            windowObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+            ) { [weak self] _ in self?.updatePulse() }
+            orderingObserver = NotificationCenter.default.addObserver(
+                forName: HostWindow.orderingChanged, object: window, queue: .main
+            ) { [weak self] _ in self?.updatePulse() }
+        }
+        if displayOptionsObserver == nil {
+            displayOptionsObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in self?.updatePulse() }
+        }
+        updatePulse()
+    }
+
+    private var reduceMotion: Bool {
+        Self.probeReduceMotionOverride ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
 
     func configure(group: TabGroup, memberCount: Int, badge memberBadge: AgentBadge = .none) {
         self.group = group
@@ -83,7 +122,8 @@ final class TabGroupLabelView: NSView {
     /// (a steady ring under Reduce Motion).
     private func updatePulse() {
         let blocked = badge == .blocked
-        if blocked, !pulsePinned, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        let shown = window?.isVisible == true && !isHiddenOrHasHiddenAncestor
+        if blocked, shown, !pulsePinned, !reduceMotion {
             if pulseTimer == nil {
                 let start = Date()
                 let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
