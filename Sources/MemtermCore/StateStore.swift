@@ -84,14 +84,17 @@ public struct TabSnap {
     public var panes: [PaneSnap]
     /// Founder 2026-08-31: user-set tab color (hex like "#0a84ff"), nil = none.
     public var color: String?
+    /// FR-67: the tab's group (schema v8), nil = ungrouped.
+    public var groupId: String?
 
     public init(id: String, title: String, tree: SplitNode, panes: [PaneSnap],
-                color: String? = nil) {
+                color: String? = nil, groupId: String? = nil) {
         self.id = id
         self.title = title
         self.tree = tree
         self.panes = panes
         self.color = color
+        self.groupId = groupId
     }
 }
 
@@ -150,13 +153,16 @@ public struct TabRestore {
     public var tree: SplitNode
     public var panes: [String: PaneRestore]
     public var color: String?
+    /// FR-67: see TabSnap.groupId.
+    public var groupId: String?
 
     public init(title: String, tree: SplitNode, panes: [String: PaneRestore],
-                color: String? = nil) {
+                color: String? = nil, groupId: String? = nil) {
         self.title = title
         self.tree = tree
         self.panes = panes
         self.color = color
+        self.groupId = groupId
     }
 }
 
@@ -473,7 +479,17 @@ public final class StateStore {
         if !columnExists("windows", "role") {
             exec("ALTER TABLE windows ADD COLUMN role TEXT")
         }
-        run("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '7')")
+        // v7 → v8 (FR-67 tab groups, 2026-11-30): a group table and each
+        // tab's group. Additive; NULL group_id = an ungrouped tab, so a v7
+        // journal restores exactly as before.
+        exec("""
+        CREATE TABLE IF NOT EXISTS tab_groups (id TEXT PRIMARY KEY, workspace_id TEXT, name TEXT,
+                                               color TEXT, collapsed INTEGER, updated_at INTEGER);
+        """)
+        if !columnExists("tabs", "group_id") {
+            exec("ALTER TABLE tabs ADD COLUMN group_id TEXT")
+        }
+        run("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '8')")
     }
 
     private func columnExists(_ table: String, _ name: String) -> Bool {
@@ -630,6 +646,7 @@ public final class StateStore {
                          [.text(id)]) == SQLITE_OK && ok
                 ok = run("DELETE FROM tabs WHERE workspace_id = ?", [.text(id)]) == SQLITE_OK && ok
                 ok = run("DELETE FROM windows WHERE workspace_id = ?", [.text(id)]) == SQLITE_OK && ok
+                ok = run("DELETE FROM tab_groups WHERE workspace_id = ?", [.text(id)]) == SQLITE_OK && ok
                 ok = run("DELETE FROM workspaces WHERE id = ?", [.text(id)]) == SQLITE_OK && ok
                 return ok
             }
@@ -810,6 +827,7 @@ public final class StateStore {
                 let tabBinds = alsoDeleteTabs.map { Bind.text($0) }
                 ok = run("DELETE FROM tabs WHERE id IN (\(tabMarks))", tabBinds) == SQLITE_OK && ok
                 ok = run("DELETE FROM windows WHERE id NOT IN (SELECT DISTINCT window_id FROM tabs)") == SQLITE_OK && ok
+                ok = run(Self.deleteEmptyTabGroupsSQL) == SQLITE_OK && ok
             }
             return ok
         }
@@ -1053,6 +1071,7 @@ public final class StateStore {
                 ok = run("DELETE FROM tabs WHERE id IN (\(marks))", binds) == SQLITE_OK && ok
                 // A window row whose tabs are all gone describes nothing.
                 ok = run("DELETE FROM windows WHERE id NOT IN (SELECT DISTINCT window_id FROM tabs)") == SQLITE_OK && ok
+                ok = run(Self.deleteEmptyTabGroupsSQL) == SQLITE_OK && ok
                 return ok
             }
             if committed {
@@ -1198,14 +1217,21 @@ public final class StateStore {
     /// Full rewrite: every workspace's rows are replaced by `windows`.
     /// (Test seam: app code always uses the scoped overload below.)
     public func saveTopology(_ windows: [WindowSnap]) {
-        saveTopology(windows, forWorkspaces: nil)
+        saveTopology(windows, groups: [], forWorkspaces: nil)
+    }
+
+    public func saveTopology(_ windows: [WindowSnap], forWorkspaces scope: Set<String>?) {
+        saveTopology(windows, groups: [], forWorkspaces: scope)
     }
 
     /// Scoped rewrite: only rows belonging to `scope` workspaces are replaced,
     /// so parked / off-screen workspaces' journal rows survive a capture of
     /// the windows that are actually open. nil scope = full rewrite.
-    public func saveTopology(_ windows: [WindowSnap], forWorkspaces scope: Set<String>?) {
+    /// FR-67: `groups` are written in the same transaction; only groups that
+    /// some saved tab names are kept (an empty group is dropped at capture).
+    public func saveTopology(_ windows: [WindowSnap], groups: [TabGroup], forWorkspaces scope: Set<String>?) {
         let now = Int(Date().timeIntervalSince1970)
+        let referenced = Set(windows.flatMap { $0.tabs.compactMap(\.groupId) })
         writer.async { [self] in
             inTransaction {
                 var ok = true
@@ -1218,7 +1244,9 @@ public final class StateStore {
                         """, binds) == SQLITE_OK && ok
                     ok = run("DELETE FROM tabs WHERE workspace_id IN (\(marks))", binds) == SQLITE_OK && ok
                     ok = run("DELETE FROM windows WHERE workspace_id IN (\(marks))", binds) == SQLITE_OK && ok
+                    ok = run("DELETE FROM tab_groups WHERE workspace_id IN (\(marks))", binds) == SQLITE_OK && ok
                 } else {
+                    ok = run("DELETE FROM tab_groups") == SQLITE_OK && ok
                     ok = run("DELETE FROM windows") == SQLITE_OK && ok
                     ok = run("DELETE FROM tabs") == SQLITE_OK && ok
                     ok = run("DELETE FROM panes") == SQLITE_OK && ok
@@ -1229,15 +1257,21 @@ public final class StateStore {
                               .text(win.workspaceId), .textOrNull(win.role), .int(now)]) == SQLITE_OK && ok
                     for (ti, tab) in win.tabs.enumerated() {
                         let tree = jsonString(tab.tree.toJSONObject()) ?? "{}"
-                        ok = run("INSERT INTO tabs (id, window_id, ord, title, split_tree, workspace_id, color, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                        ok = run("INSERT INTO tabs (id, window_id, ord, title, split_tree, workspace_id, color, group_id, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
                                  [.text(tab.id), .text(win.id), .int(ti), .text(tab.title), .text(tree),
-                                  .text(win.workspaceId), .textOrNull(tab.color), .int(now)]) == SQLITE_OK && ok
+                                  .text(win.workspaceId), .textOrNull(tab.color), .textOrNull(tab.groupId),
+                                  .int(now)]) == SQLITE_OK && ok
                         for pane in tab.panes {
                             ok = run("INSERT INTO panes (id, tab_id, shell, cwd, cwd_source, updated_at) VALUES (?,?,?,?,?,?)",
                                      [.text(pane.id), .text(tab.id), .textOrNull(pane.shell),
                                       .textOrNull(pane.cwd), .textOrNull(pane.cwdSource), .int(now)]) == SQLITE_OK && ok
                         }
                     }
+                }
+                for group in groups where referenced.contains(group.id) {
+                    ok = run("INSERT OR REPLACE INTO tab_groups (id, workspace_id, name, color, collapsed, updated_at) VALUES (?,?,?,?,?,?)",
+                             [.text(group.id), .text(group.workspaceId), .text(group.name), .text(group.color),
+                              .int(group.collapsed ? 1 : 0), .int(now)]) == SQLITE_OK && ok
                 }
                 // Snapshots for panes that no longer exist go with them.
                 ok = run("DELETE FROM pane_snapshot WHERE pane_id NOT IN (SELECT id FROM panes)") == SQLITE_OK && ok
@@ -1336,13 +1370,14 @@ public final class StateStore {
             }
 
             var tabsByWindow: [String: [TabRestore]] = [:]
-            query("SELECT id, window_id, title, split_tree, color FROM tabs ORDER BY ord", []) { stmt in
+            query("SELECT id, window_id, title, split_tree, color, group_id FROM tabs ORDER BY ord", []) { stmt in
                 guard let id = column(stmt, 0), let windowId = column(stmt, 1),
                       let treeJSON = jsonObject(column(stmt, 3)),
                       let tree = SplitNode.from(jsonObject: treeJSON) else { return }
                 tabsByWindow[windowId, default: []].append(
                     TabRestore(title: column(stmt, 2) ?? "", tree: tree,
-                               panes: panesByTab[id] ?? [:], color: column(stmt, 4)))
+                               panes: panesByTab[id] ?? [:], color: column(stmt, 4),
+                               groupId: column(stmt, 5)))
             }
 
             var windows: [WindowRestore] = []
@@ -1359,6 +1394,28 @@ public final class StateStore {
                                              role: column(stmt, 3)))
             }
             return windows
+        }
+    }
+
+    /// FR-67: a group whose last tab was deleted goes with it.
+    static let deleteEmptyTabGroupsSQL =
+        "DELETE FROM tab_groups WHERE id NOT IN (SELECT DISTINCT group_id FROM tabs WHERE group_id IS NOT NULL)"
+
+    /// FR-67: saved tab groups, for one workspace or all.
+    public func loadTabGroups(workspaceId: String? = nil) -> [TabGroup] {
+        writer.sync {
+            var groups: [TabGroup] = []
+            let (sql, binds): (String, [Bind]) = workspaceId.map {
+                ("SELECT id, workspace_id, name, color, collapsed FROM tab_groups WHERE workspace_id = ? ORDER BY rowid",
+                 [Bind.text($0)])
+            } ?? ("SELECT id, workspace_id, name, color, collapsed FROM tab_groups ORDER BY rowid", [])
+            query(sql, binds) { stmt in
+                guard let id = column(stmt, 0), let ws = column(stmt, 1) else { return }
+                groups.append(TabGroup(id: id, workspaceId: ws, name: column(stmt, 2) ?? "",
+                                       color: column(stmt, 3) ?? "#888888",
+                                       collapsed: sqlite3_column_int64(stmt, 4) != 0))
+            }
+            return groups
         }
     }
 
