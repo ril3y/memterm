@@ -1265,14 +1265,31 @@ extension MemtermAppDelegate {
                 // Codex hold 2026-11-30: show brings back the ACTIVE
                 // workspace's window (no global activation needed here):
                 // order it out, present, it is the one back on screen.
+                // Two windows in the active workspace, the SECOND focused:
+                // that one comes back.
                 guard let own = hosts.first(where: { $0.workspaceId == activeWorkspaceId && !$0.tabs.isEmpty })
                 else { throw ProbeFailure("no window in the active workspace") }
+                try ensureTabs(3, in: own, label: "window-hotkey-toggles")
+                guard let spare = own.tabs.last(where: { $0 !== own.selectedTab && $0 !== controllers.first })
+                else { throw ProbeFailure("no spare tab for a second window") }
+                let second = makeHost(frame: nil)
+                own.detach(spare)
+                second.attach(spare, select: true)
+                second.showWindow(nil)
+                second.focusWindow()
+                defer {
+                    // Back where it was; the emptied second window closes.
+                    second.detach(spare)
+                    own.attach(spare, select: false)
+                    own.focusWindow()
+                }
                 own.window?.orderOut(nil)
+                second.window?.orderOut(nil)
                 let hostCount = hosts.count
                 presentActiveWorkspaceWindow()
-                let back = own.window?.isVisible == true
+                let back = second.window?.isVisible == true && own.window?.isVisible != true
                 let resident = !lastWindowTerminates(windowHotkey: true, hasTabs: false)
-                print("UIPROBE-WINHOTKEY show_active_host=\(back) no_extra_window=\(hosts.count == hostCount) resident=\(resident)")
+                print("UIPROBE-WINHOTKEY show_last_focused_host=\(back) no_extra_window=\(hosts.count == hostCount) resident=\(resident)")
                 guard back, hosts.count == hostCount, resident else {
                     throw ProbeFailure("window-mode show did not bring back the active workspace's window (or the app would quit windowless)")
                 }
@@ -1355,6 +1372,13 @@ extension MemtermAppDelegate {
                 if let keepSelected, origin.selectedTab !== keepSelected { origin.select(keepSelected) }
                 swappedOut = closeTabs
                 closeTabs = incoming
+                // "Don't ask me again" on a voided approval must not stick.
+                func buttons(_ view: NSView) -> [NSButton] {
+                    ((view as? NSButton).map { [$0] } ?? []) + view.subviews.flatMap(buttons)
+                }
+                guard let suppress = (sheet.contentView.map(buttons) ?? []).first(where: { $0.title == "Don't ask me again" })
+                else { throw ProbeFailure("the window-close sheet has no Don't ask me again box") }
+                suppress.state = .on
                 guard probePressReturn(in: sheet, expectedTitle: "Close Window") else {
                     throw ProbeFailure("Return is not the sheet's Close Window")
                 }
@@ -1369,9 +1393,12 @@ extension MemtermAppDelegate {
                 guard config.confirmCloseTab, let host = closeHost else { return }
                 let alive = { (set: [TerminalWindowController]) in set.allSatisfy { tab in self.controllers.contains { $0 === tab } } }
                 let kept = hosts.contains { $0 === host } && host.window?.isVisible == true
-                print("UIPROBE-WINCLOSE swap_voided=\(host.probeVoidedCloseApproval) window_kept=\(kept) swapped_in_alive=\(alive(closeTabs)) swapped_out_alive=\(alive(swappedOut))")
+                print("UIPROBE-WINCLOSE swap_voided=\(host.probeVoidedCloseApproval) window_kept=\(kept) swapped_in_alive=\(alive(closeTabs)) swapped_out_alive=\(alive(swappedOut)) still_asks=\(config.confirmCloseTab)")
                 guard host.probeVoidedCloseApproval, kept, alive(closeTabs), alive(swappedOut) else {
                     throw ProbeFailure("a confirm for one tab set closed a different set swapped in under the sheet")
+                }
+                guard config.confirmCloseTab else {
+                    throw ProbeFailure("Don't ask me again on a voided close turned confirmations off")
                 }
                 host.window?.performClose(nil)   // asks afresh for the pair it holds now
             }))

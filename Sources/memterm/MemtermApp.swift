@@ -375,11 +375,14 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Window mode's "bring memterm back" (Dock reopen and the window-mode
-    /// hotkey): the active workspace's window holding tabs, else a fresh one
+    /// hotkey): the active workspace's window holding tabs (the last
+    /// focused one when it qualifies), else a fresh one
     /// (Default when the active workspace is gone). Never a hidden host of
     /// another workspace.
     func presentActiveWorkspaceWindow() {
-        let info = hosts.map { WindowHotkey.HostInfo(workspaceId: $0.workspaceId, hasTabs: !$0.tabs.isEmpty) }
+        let info = hosts.map {
+            WindowHotkey.HostInfo(workspaceId: $0.workspaceId, hasTabs: !$0.tabs.isEmpty, lastFocused: $0 === lastFocusedHost)
+        }
         switch WindowHotkey.showTarget(hosts: info, activeWorkspaceId: activeWorkspaceId) {
         case .existing(let index):
             hosts[index].focusWindow()

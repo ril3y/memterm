@@ -922,14 +922,17 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         alert.suppressionButton?.title = "Don't ask me again"
         alert.beginSheetModal(for: sender) { [weak self, weak sender] response in
             guard let self, response == .alertFirstButtonReturn else { return }
-            if alert.suppressionButton?.state == .on { self.app.setConfirmCloseTab(false) }
+            let stopAsking = alert.suppressionButton?.state == .on
             // Past the sheet's own teardown, like a confirmed tab close.
             DispatchQueue.main.async { [weak self, weak sender] in
                 guard let self, let sender, sender === self.window else { return }
+                // A voided approval voids "Don't ask me again" too: the
+                // replacement tabs must still be asked about.
                 guard approval.stillCovers(workspaceId: self.workspaceId, tabIds: self.tabs.map(\.tabId)) else {
                     self.probeVoidedCloseApproval = true
                     return
                 }
+                if stopAsking { self.app.setConfirmCloseTab(false) }
                 sender.close()
             }
         }

@@ -14,21 +14,26 @@ public enum WindowHotkey {
         dropdownEnabled || windowHotkey
     }
 
-    /// Show brings back the active workspace's window (the first one holding
-    /// tabs), never a hidden host of another workspace; with none, the
-    /// caller makes one (the Dock-reopen path). Codex hold 2026-11-30.
+    /// Show brings back the active workspace's window holding tabs — the
+    /// one last focused if it qualifies (it gets the next keystroke), else
+    /// the first — never a hidden host of another workspace; with none, the
+    /// caller makes one (the Dock-reopen path). Codex holds 2026-11-30.
     public struct HostInfo: Equatable, Sendable {
         public let workspaceId: String?
         public let hasTabs: Bool
-        public init(workspaceId: String?, hasTabs: Bool) {
+        public let lastFocused: Bool
+        public init(workspaceId: String?, hasTabs: Bool, lastFocused: Bool = false) {
             self.workspaceId = workspaceId
             self.hasTabs = hasTabs
+            self.lastFocused = lastFocused
         }
     }
     public enum ShowTarget: Equatable, Sendable { case existing(Int), create }
 
     public static func showTarget(hosts: [HostInfo], activeWorkspaceId: String) -> ShowTarget {
-        hosts.firstIndex { $0.workspaceId == activeWorkspaceId && $0.hasTabs }.map(ShowTarget.existing) ?? .create
+        let eligible = hosts.indices.filter { hosts[$0].workspaceId == activeWorkspaceId && hosts[$0].hasTabs }
+        let pick = eligible.first { hosts[$0].lastFocused } ?? eligible.first
+        return pick.map(ShowTarget.existing) ?? .create
     }
 
     /// While the hotkey is registered the app stays resident after its last

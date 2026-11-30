@@ -47,5 +47,26 @@ final class WindowHotkeyTests: XCTestCase {
         XCTAssertTrue(WindowHotkey.terminatesAfterLastWindow(dropdownEnabled: false, windowHotkey: false, hasTabs: false))
         XCTAssertFalse(WindowHotkey.terminatesAfterLastWindow(dropdownEnabled: false, windowHotkey: false, hasTabs: true))
     }
+
+    /// Codex hold 2026-11-30: with two windows in the active workspace, the
+    /// one focused before hiding comes back (it gets the next keystroke).
+    func testShowPrefersTheLastFocusedWindowOfTheActiveWorkspace() {
+        let two: [WindowHotkey.HostInfo] = [
+            .init(workspaceId: "active", hasTabs: true),
+            .init(workspaceId: "active", hasTabs: true, lastFocused: true),
+        ]
+        XCTAssertEqual(WindowHotkey.showTarget(hosts: two, activeWorkspaceId: "active"), .existing(1))
+        let focusedElsewhere: [WindowHotkey.HostInfo] = [
+            .init(workspaceId: "active", hasTabs: true),
+            .init(workspaceId: "other", hasTabs: true, lastFocused: true),
+        ]
+        XCTAssertEqual(WindowHotkey.showTarget(hosts: focusedElsewhere, activeWorkspaceId: "active"), .existing(0),
+                       "a last-focused window of another workspace never wins")
+        let focusedEmpty: [WindowHotkey.HostInfo] = [
+            .init(workspaceId: "active", hasTabs: false, lastFocused: true),
+            .init(workspaceId: "active", hasTabs: true),
+        ]
+        XCTAssertEqual(WindowHotkey.showTarget(hosts: focusedEmpty, activeWorkspaceId: "active"), .existing(1))
+    }
 }
 
