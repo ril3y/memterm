@@ -202,8 +202,8 @@ final class AgentStatusController {
             reports[id] = nil
         }
         dirty.removeAll()
-        publish()
-        publishList()
+        // One list pass per tick: publish() already republished on a change.
+        if !publish() { publishList() }
     }
 
     private func flushDirty() {
@@ -247,7 +247,9 @@ final class AgentStatusController {
 
     // MARK: Output
 
-    private func publish() {
+    /// Returns whether any badge changed (the list was republished then).
+    @discardableResult
+    private func publish() -> Bool {
         var changedTabs: [TerminalWindowController] = []
         var anyChange = false
         var seen: Set<String> = []
@@ -275,6 +277,7 @@ final class AgentStatusController {
             shownDock = dock
             sink.setDockBadge(dock)
         }
+        return anyChange
     }
 
     func badge(forPane paneId: String) -> AgentBadge { tracker.badge(of: paneId) }
@@ -297,6 +300,9 @@ final class AgentStatusController {
 
     /// Every agent pane across workspaces, needs-you first.
     func listEntries() -> [AgentListEntry] {
+        // With agent status off nothing is tracked, so every agent would
+        // read "idle": list nothing rather than a wrong state.
+        guard app.config.agentsStatus else { return [] }
         var found: [(TerminalWindowController, PaneView, AgentKind)] = []
         for controller in app.controllers {
             for pane in controller.allPanes() {
@@ -335,7 +341,8 @@ final class AgentStatusController {
         let menu = app.agentsMenu
         menu.removeAllItems()
         if entries.isEmpty {
-            let none = NSMenuItem(title: "No agents running", action: nil, keyEquivalent: "")
+            let none = NSMenuItem(title: app.config.agentsStatus ? "No agents running"
+                                    : "Agent status is off (Settings)", action: nil, keyEquivalent: "")
             none.isEnabled = false
             menu.addItem(none)
         }

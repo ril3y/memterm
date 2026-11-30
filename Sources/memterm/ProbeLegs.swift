@@ -4221,39 +4221,75 @@ extension MemtermAppDelegate {
                 let menuTitle = self.agentsMenu.items.first?.title ?? ""
                 var rendered = 0
                 var revealed = false
+                var lastReachable = false
                 if let listed {
+                    // Offscreen host windows (outside every display) so rows get
+                    // real layers and real window hit testing; ordered front
+                    // without activating, so a quiet run stays quiet.
+                    let screens = NSScreen.screens.reduce(NSRect.null) { $0.union($1.frame) }
+                    func renderHost(_ list: AgentListView, height: CGFloat) -> NSWindow {
+                        let window = NSWindow(contentRect: NSRect(x: screens.maxX + 2000, y: screens.minY,
+                                                                  width: 200, height: height),
+                                              styleMask: [.borderless], backing: .buffered, defer: false)
+                        window.isReleasedWhenClosed = false
+                        window.contentView = list
+                        window.orderFrontRegardless()
+                        list.layoutSubtreeIfNeeded()
+                        window.displayIfNeeded()
+                        return window
+                    }
+                    func click(_ window: NSWindow, at point: NSPoint) {
+                        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                            if let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                              timestamp: ProcessInfo.processInfo.systemUptime,
+                                                              windowNumber: window.windowNumber, context: nil,
+                                                              eventNumber: 0, clickCount: 1,
+                                                              pressure: type == .leftMouseDown ? 1 : 0) {
+                                window.sendEvent(event)
+                            }
+                        }
+                    }
                     let probeList = AgentListView(app: self)
                     probeList.update([listed])
-                    // An offscreen host window so the rows get real layer frames.
-                    let renderWindow = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 200, height: 60),
-                                                styleMask: [.borderless], backing: .buffered, defer: false)
-                    renderWindow.isReleasedWhenClosed = false
-                    renderWindow.contentView = probeList
+                    let renderWindow = renderHost(probeList, height: 60)
                     defer { renderWindow.close() }
-                    // Layer trees are built during a display pass of a shown
-                    // window; offscreen and never key, so a quiet run stays quiet.
-                    renderWindow.orderFrontRegardless()
-                    probeList.layoutSubtreeIfNeeded()
-                    renderWindow.displayIfNeeded()
                     if let row = probeList.probeRows().first {
-                        let rowRep = probeLayerBitmap(row)
-                        if let rowRep { rendered = probeCountPixels(rowRep, where: isOrange) }
-                        // Click wiring: a row click asks to reveal exactly its
-                        // pane (reveal itself is the notification-click path;
-                        // calling it here would activate a quiet run).
-                        var asked: String?
-                        probeList.onReveal = { asked = $0 }
-                        let point = row.convert(NSPoint(x: row.bounds.midX, y: row.bounds.midY), to: nil)
-                        if let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
-                                                       timestamp: ProcessInfo.processInfo.systemUptime,
-                                                       windowNumber: 0, context: nil, eventNumber: 0,
-                                                       clickCount: 1, pressure: 0) {
-                            row.mouseUp(with: up)
+                        if let rowRep = probeLayerBitmap(row) {
+                            rendered = probeCountPixels(rowRep, where: isOrange)
                         }
-                        revealed = asked == pane.paneId
+                        // Clicks through the window on the dot and on the label:
+                        // each reveals exactly this pane once (reveal itself is
+                        // the notification-click path; a spy stands in, since
+                        // revealing activates the app).
+                        var asked: [String] = []
+                        probeList.onReveal = { asked.append($0) }
+                        for sub in row.subviews {
+                            click(renderWindow, at: sub.convert(NSPoint(x: sub.bounds.midX, y: sub.bounds.midY), to: nil))
+                        }
+                        revealed = asked == Array(repeating: pane.paneId, count: row.subviews.count)
+                            && !asked.isEmpty
+                    }
+                    // A short column with more agents than fit: the last one
+                    // scrolls into view and is still clickable.
+                    let many = (0..<6).map { index in
+                        AgentListEntry(paneId: "probe-agent-\(index)", kind: listed.kind, badge: .working,
+                                       label: "agent \(index)", workspaceName: listed.workspaceName,
+                                       workspaceOrder: 0, tabOrder: index)
+                    }
+                    let shortList = AgentListView(app: self)
+                    shortList.update(many)
+                    let shortWindow = renderHost(shortList, height: 70)
+                    defer { shortWindow.close() }
+                    if let last = shortList.probeRows().last {
+                        last.scrollToVisible(last.bounds)
+                        shortWindow.displayIfNeeded()
+                        var asked: [String] = []
+                        shortList.onReveal = { asked.append($0) }
+                        click(shortWindow, at: last.convert(NSPoint(x: last.bounds.midX, y: last.bounds.midY), to: nil))
+                        lastReachable = asked == ["probe-agent-5"]
                     }
                 }
-                print("UIPROBE-AGENT-LIST first=\(listed?.paneId == pane.paneId) state=\(listed.map { AgentList.stateLabel($0.badge) } ?? "none") menu_needs_you=\(menuTitle.hasSuffix("needs you")) row_orange_px=\(rendered) revealed=\(revealed)")
+                print("UIPROBE-AGENT-LIST first=\(listed?.paneId == pane.paneId) state=\(listed.map { AgentList.stateLabel($0.badge) } ?? "none") menu_needs_you=\(menuTitle.hasSuffix("needs you")) row_orange_px=\(rendered) revealed=\(revealed) last_row_reachable=\(lastReachable)")
                 guard listed?.paneId == pane.paneId, listed?.badge == .blocked else {
                     throw ProbeFailure("the Agents list does not lead with the blocked pane (\(String(describing: listed)))")
                 }
@@ -4262,6 +4298,7 @@ extension MemtermAppDelegate {
                 }
                 guard rendered >= 8 else { throw ProbeFailure("the Agents row did not render its orange dot (\(rendered) px)") }
                 guard revealed else { throw ProbeFailure("clicking the Agents row did not jump to the agent's tab") }
+                guard lastReachable else { throw ProbeFailure("the last agent in a short Agents column could not be scrolled to and clicked") }
             },
             onFailure: { diagnostics("blocked-failed"); cleanUp() }))
 

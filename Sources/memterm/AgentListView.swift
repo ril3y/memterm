@@ -13,7 +13,9 @@ final class AgentListView: NSView {
         label.textColor = .tertiaryLabelColor
         return label
     }()
-    private let stack = NSStackView()
+    private let stack = FlippedStackView()
+    /// Rows scroll when there are more than the column's share can show.
+    private let scroll = NSScrollView()
     private(set) var entries: [AgentListEntry] = []
     /// What a row click does: reveal the pane. Replaceable for the UI probe
     /// (revealing activates the app, which a quiet probe run must not do).
@@ -34,14 +36,25 @@ final class AgentListView: NSView {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 0
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.documentView = stack
         addSubview(title)
-        addSubview(stack)
+        addSubview(scroll)
         NSLayoutConstraint.activate([
             title.topAnchor.constraint(equalTo: topAnchor, constant: Self.padding),
             title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.padding),
-            stack.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 4),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            scroll.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 4),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.padding),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
         ])
         isHidden = true
     }
@@ -71,6 +84,11 @@ final class AgentListView: NSView {
     }
 
     func probeRows() -> [AgentRowView] { stack.arrangedSubviews.compactMap { $0 as? AgentRowView } }
+}
+
+/// Rows list top-down inside the scroll view.
+final class FlippedStackView: NSStackView {
+    override var isFlipped: Bool { true }
 }
 
 final class AgentRowView: NSView {
@@ -123,6 +141,12 @@ final class AgentRowView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         dot.layer?.backgroundColor = Self.color(for: entry.badge).cgColor
+    }
+
+    /// The whole row is one click target: the dot and label never take the
+    /// mouse, so a click anywhere on the row reveals the pane exactly once.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        frame.contains(point) ? self : nil
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
