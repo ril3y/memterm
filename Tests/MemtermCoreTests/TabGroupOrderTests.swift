@@ -92,7 +92,10 @@ final class TabGroupOrderTests: XCTestCase {
             let dropped = TabGroupOrder.afterDrop([strip[from].tabId], in: moved)
             XCTAssertTrue(TabGroupOrder.isContiguous(dropped),
                           "drop round \(round) \(from)->\(to): \(render(moved)) => \(render(dropped))")
-            XCTAssertEqual(Set(dropped.map(\.tabId)), Set(strip.map(\.tabId)), "no tab lost")
+            let ids = raw.map(\.tabId).sorted()
+            for (name, result) in [("normalized", strip), ("adding", added), ("removing", removed), ("drop", dropped)] {
+                XCTAssertEqual(result.map(\.tabId).sorted(), ids, "\(name) round \(round): no tab lost or duplicated")
+            }
         }
     }
 }
