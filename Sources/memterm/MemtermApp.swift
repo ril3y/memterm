@@ -71,6 +71,19 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     /// Shell ▸ Workspace submenu; rebuilt in place whenever workspaces change
     /// so its ⌃⌘n key equivalents stay live (FR-52).
     let workspaceMenu = NSMenu(title: "Workspace")
+    /// Window ▸ Agents: rebuilt by AgentStatusController.publishList.
+    let agentsMenu: NSMenu = {
+        let menu = NSMenu(title: "Agents")
+        let none = NSMenuItem(title: "No agents running", action: nil, keyEquivalent: "")
+        none.isEnabled = false
+        menu.addItem(none)
+        return menu
+    }()
+
+    @objc func revealAgentItem(_ sender: NSMenuItem) {
+        guard let paneId = sender.representedObject as? String else { return }
+        agentStatus.reveal(paneId: paneId)
+    }
 
     // -- FR-59: non-destructive switching state --
     /// Workspaces most-recently switched AWAY from, newest first — the pick

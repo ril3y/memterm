@@ -203,6 +203,7 @@ final class AgentStatusController {
         }
         dirty.removeAll()
         publish()
+        publishList()
     }
 
     private func flushDirty() {
@@ -267,6 +268,7 @@ final class AgentStatusController {
         for tab in changedTabs { tab.host?.tabChanged(tab) }
         if anyChange {
             for host in app.hosts { host.refreshAgentBadges() }
+            publishList()
         }
         let dock = app.config.agentsDockBadge ? tracker.needsYouCount : 0
         if dock != shownDock {
@@ -287,6 +289,64 @@ final class AgentStatusController {
         let all = app.controllers.filter { $0.workspaceId == id }.map { badge(forTab: $0) }
         let strongest = AgentBadge.strongest(all)
         return strongest == .working ? .none : strongest
+    }
+
+    // MARK: - Agents list (sidebar section + Window ▸ Agents)
+
+    private var shownList: [AgentListEntry]?
+
+    /// Every agent pane across workspaces, needs-you first.
+    func listEntries() -> [AgentListEntry] {
+        var found: [(TerminalWindowController, PaneView, AgentKind)] = []
+        for controller in app.controllers {
+            for pane in controller.allPanes() {
+                if let kind = pane.agentKind ?? tracker.kind(of: pane.paneId) {
+                    found.append((controller, pane, kind))
+                }
+            }
+        }
+        // Workspace names only when there is something to list (the 1 s tick
+        // must not query the store for nothing).
+        guard !found.isEmpty else { return [] }
+        let workspaces = app.memory?.store.listWorkspaces() ?? []
+        var order: [String: (Int, String)] = [:]
+        for (index, row) in workspaces.enumerated() { order[row.id] = (index, row.name) }
+        let entries = found.map { controller, pane, kind -> AgentListEntry in
+            let (workspaceOrder, workspaceName) = order[controller.workspaceId] ?? (Int.max, "")
+            return AgentListEntry(paneId: pane.paneId, kind: kind,
+                                  badge: tracker.badge(of: pane.paneId),
+                                  label: controller.displayTitle, workspaceName: workspaceName,
+                                  workspaceOrder: workspaceOrder,
+                                  tabOrder: controller.host?.tabs.firstIndex { $0 === controller } ?? 0)
+        }
+        return AgentList.ordered(entries)
+    }
+
+    /// The list as last published (a new window starts from it).
+    var currentList: [AgentListEntry] { shownList ?? [] }
+
+    /// Pushes the list to every host and rebuilds Window ▸ Agents, only when
+    /// it changed (agents start/stop, states move, tabs rename).
+    func publishList() {
+        let entries = listEntries()
+        guard entries != shownList else { return }
+        shownList = entries
+        for host in app.hosts { host.refreshAgentList(entries) }
+        let menu = app.agentsMenu
+        menu.removeAllItems()
+        if entries.isEmpty {
+            let none = NSMenuItem(title: "No agents running", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            menu.addItem(none)
+        }
+        for entry in entries {
+            let item = NSMenuItem(title: AgentList.menuTitle(entry),
+                                  action: #selector(MemtermAppDelegate.revealAgentItem(_:)),
+                                  keyEquivalent: "")
+            item.target = app
+            item.representedObject = entry.paneId
+            menu.addItem(item)
+        }
     }
 
     /// Notification click: bring the pane forward (workspace → window → tab → pane).

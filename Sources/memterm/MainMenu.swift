@@ -171,6 +171,11 @@ func buildMainMenu(for app: MemtermAppDelegate) -> NSMenu {
     add("Minimize", to: windowMenu, #selector(NSWindow.performMiniaturize(_:)), "m")
     add("Zoom", to: windowMenu, #selector(NSWindow.performZoom(_:)), "", modifiers: [])
     windowMenu.addItem(.separator())
+    // Founder ask 2026-11-29: every agent pane with its state; pick to jump.
+    let agentsItem = NSMenuItem(title: "Agents", action: nil, keyEquivalent: "")
+    windowMenu.addItem(agentsItem)
+    windowMenu.setSubmenu(app.agentsMenu, for: agentsItem)
+    windowMenu.addItem(.separator())
     // FR-52: ⌘1–⌘8 jump to tab N in the active workspace; ⌘9 = last tab.
     for i in 1...8 {
         let item = NSMenuItem(title: "Tab \(i)",

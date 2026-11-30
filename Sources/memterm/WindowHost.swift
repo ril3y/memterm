@@ -43,6 +43,8 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
     /// Spec 2026-10-02 §3/§7: the workspace sidebar — the same bar view,
     /// moved into this column under the tab strip on the configured side.
     private let sideBar = NSView()
+    /// The Agents section at the bottom of the sidebar column.
+    private(set) lazy var agentList = AgentListView(app: app)
     private var sideBarWidth: NSLayoutConstraint!
     /// The bar's own constraints inside whichever container holds it.
     private var barPlacement: [NSLayoutConstraint] = []
@@ -193,6 +195,18 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         sideBar.translatesAutoresizingMaskIntoConstraints = false
         sideBar.isHidden = true
         content.addSubview(sideBar)
+        sideBar.addSubview(agentList)
+        let listCap = agentList.heightAnchor.constraint(lessThanOrEqualTo: sideBar.heightAnchor,
+                                                        multiplier: 0.45)
+        listCap.priority = .required
+        NSLayoutConstraint.activate([
+            agentList.leadingAnchor.constraint(equalTo: sideBar.leadingAnchor),
+            agentList.trailingAnchor.constraint(equalTo: sideBar.trailingAnchor),
+            agentList.bottomAnchor.constraint(equalTo: sideBar.bottomAnchor),
+            listCap,
+        ])
+        agentList.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        agentList.update(app.agentStatus.currentList)
         blurView.translatesAutoresizingMaskIntoConstraints = false
         sideBarWidth = sideBar.widthAnchor.constraint(
             equalToConstant: CGFloat(Self.sidebarWidth(metrics)))
@@ -577,7 +591,10 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
             bar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             bar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             bar.topAnchor.constraint(equalTo: container.topAnchor),
-            bar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            // In the sidebar the Agents section sits under the chips.
+            container === sideBar
+                ? bar.bottomAnchor.constraint(equalTo: agentList.topAnchor)
+                : bar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ]
         bar.setPosition(placement ?? .top)
         switch placement {
@@ -649,6 +666,10 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
     /// are repainted individually through tabChanged.
     func refreshAgentBadges() {
         workspaceBar?.refreshAgentBadges()
+    }
+
+    func refreshAgentList(_ entries: [AgentListEntry]) {
+        agentList.update(entries)
     }
 
     func updateWorkspaceBar(workspaces: [WorkspaceRow], activeId: String,

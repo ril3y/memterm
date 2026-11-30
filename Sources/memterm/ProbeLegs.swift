@@ -4212,6 +4212,56 @@ extension MemtermAppDelegate {
                 guard orange >= 8 else {
                     throw ProbeFailure("the blocked dot did not render orange (\(orange) orange pixels)")
                 }
+                // Agents list (founder ask 2026-11-29): the blocked pane is
+                // listed first as needs-you, in every host's sidebar list and
+                // in Window ▸ Agents; a row click reveals the pane; the row
+                // renders its orange state dot.
+                self.agentStatus.publishList()
+                let listed = tab.host?.agentList.entries.first
+                let menuTitle = self.agentsMenu.items.first?.title ?? ""
+                var rendered = 0
+                var revealed = false
+                if let listed {
+                    let probeList = AgentListView(app: self)
+                    probeList.update([listed])
+                    // An offscreen host window so the rows get real layer frames.
+                    let renderWindow = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 200, height: 60),
+                                                styleMask: [.borderless], backing: .buffered, defer: false)
+                    renderWindow.isReleasedWhenClosed = false
+                    renderWindow.contentView = probeList
+                    defer { renderWindow.close() }
+                    // Layer trees are built during a display pass of a shown
+                    // window; offscreen and never key, so a quiet run stays quiet.
+                    renderWindow.orderFrontRegardless()
+                    probeList.layoutSubtreeIfNeeded()
+                    renderWindow.displayIfNeeded()
+                    if let row = probeList.probeRows().first {
+                        let rowRep = probeLayerBitmap(row)
+                        if let rowRep { rendered = probeCountPixels(rowRep, where: isOrange) }
+                        // Click wiring: a row click asks to reveal exactly its
+                        // pane (reveal itself is the notification-click path;
+                        // calling it here would activate a quiet run).
+                        var asked: String?
+                        probeList.onReveal = { asked = $0 }
+                        let point = row.convert(NSPoint(x: row.bounds.midX, y: row.bounds.midY), to: nil)
+                        if let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
+                                                       timestamp: ProcessInfo.processInfo.systemUptime,
+                                                       windowNumber: 0, context: nil, eventNumber: 0,
+                                                       clickCount: 1, pressure: 0) {
+                            row.mouseUp(with: up)
+                        }
+                        revealed = asked == pane.paneId
+                    }
+                }
+                print("UIPROBE-AGENT-LIST first=\(listed?.paneId == pane.paneId) state=\(listed.map { AgentList.stateLabel($0.badge) } ?? "none") menu_needs_you=\(menuTitle.hasSuffix("needs you")) row_orange_px=\(rendered) revealed=\(revealed)")
+                guard listed?.paneId == pane.paneId, listed?.badge == .blocked else {
+                    throw ProbeFailure("the Agents list does not lead with the blocked pane (\(String(describing: listed)))")
+                }
+                guard menuTitle.hasSuffix("needs you") else {
+                    throw ProbeFailure("Window ▸ Agents does not show the blocked agent (\(menuTitle))")
+                }
+                guard rendered >= 8 else { throw ProbeFailure("the Agents row did not render its orange dot (\(rendered) px)") }
+                guard revealed else { throw ProbeFailure("clicking the Agents row did not jump to the agent's tab") }
             },
             onFailure: { diagnostics("blocked-failed"); cleanUp() }))
 
