@@ -1262,6 +1262,20 @@ extension MemtermAppDelegate {
                 guard offDoesNothing, acted == expected, dropdown.probeRegisteredHotkey == nil else {
                     throw ProbeFailure("window-mode hotkey toggle did not decide hide/show (or registered a hotkey in an automated run)")
                 }
+                // Codex hold 2026-11-30: show brings back the ACTIVE
+                // workspace's window (no global activation needed here):
+                // order it out, present, it is the one back on screen.
+                guard let own = hosts.first(where: { $0.workspaceId == activeWorkspaceId && !$0.tabs.isEmpty })
+                else { throw ProbeFailure("no window in the active workspace") }
+                own.window?.orderOut(nil)
+                let hostCount = hosts.count
+                presentActiveWorkspaceWindow()
+                let back = own.window?.isVisible == true
+                let resident = !lastWindowTerminates(windowHotkey: true, hasTabs: false)
+                print("UIPROBE-WINHOTKEY show_active_host=\(back) no_extra_window=\(hosts.count == hostCount) resident=\(resident)")
+                guard back, hosts.count == hostCount, resident else {
+                    throw ProbeFailure("window-mode show did not bring back the active workspace's window (or the app would quit windowless)")
+                }
             }))
 
         // ---------------------------------------------------------------
@@ -1270,22 +1284,32 @@ extension MemtermAppDelegate {
         // Cancel keeps everything, Close Window closes it.
         // ---------------------------------------------------------------
         var closeHost: WindowHostController?
+        var closeOrigin: WindowHostController?
         var closeTabs: [TerminalWindowController] = []
+        var swappedOut: [TerminalWindowController] = []
+        var closeSetupError: Error?   // the action cannot throw; assert reports it
         probe.addStateful(ProbeStep(
             name: "window-close-confirms", timeout: 5,
             action: { [self] in
                 guard config.confirmCloseTab, let host = keyHost() else { return }
-                try? ensureTabs(4, in: host, label: "window-close-confirms")
+                do { try ensureTabs(6, in: host, label: "window-close-confirms") } catch {
+                    closeSetupError = error
+                    return
+                }
                 let moved = [host.tabs[host.tabs.count - 1], host.tabs[host.tabs.count - 2]]
                 let fresh = makeHost(frame: nil)
                 for tab in moved { host.detach(tab); fresh.attach(tab, select: true) }
                 fresh.showWindow(nil)
                 closeHost = fresh
+                closeOrigin = host
                 closeTabs = moved
                 fresh.window?.performClose(nil)
             },
-            condition: { [self] in !config.confirmCloseTab || closeHost?.window?.attachedSheet != nil },
+            condition: { [self] in
+                !config.confirmCloseTab || closeSetupError != nil || closeHost?.window?.attachedSheet != nil
+            },
             assert: { [self] in
+                if let closeSetupError { throw closeSetupError }
                 guard config.confirmCloseTab else {
                     probe.skipLine(step: "window-close-confirms", reason: "confirm_close_tab=false")
                     return
@@ -1309,6 +1333,48 @@ extension MemtermAppDelegate {
                 guard kept else { throw ProbeFailure("cancelling the window-close confirm still closed tabs") }
                 host.window?.performClose(nil)
             }))
+        // Codex hold 2026-11-30: the sheet approves the tabs it named. Swap
+        // the window's tabs for a different pair (same count) under the
+        // sheet, confirm: nothing closes, both pairs survive.
+        probe.addStateful(ProbeStep(
+            name: "window-close-swap-voids", timeout: 5,
+            condition: { [self] in !config.confirmCloseTab || closeHost?.window?.attachedSheet != nil },
+            assert: { [self] in
+                guard config.confirmCloseTab, let host = closeHost, let origin = closeOrigin,
+                      let sheet = host.window?.attachedSheet else { return }
+                // Never the origin's selected tab or controllers.first: later
+                // legs rely on both staying put.
+                let keepSelected = origin.selectedTab
+                let incoming = Array(origin.tabs.filter { tab in
+                    !closeTabs.contains { $0 === tab } && tab !== keepSelected && tab !== controllers.first
+                }.suffix(2))
+                guard incoming.count == 2 else { throw ProbeFailure("origin host has no spare pair to swap in") }
+                // In first, so the probe host never empties (an emptied host closes).
+                for tab in incoming { origin.detach(tab); host.attach(tab, select: true) }
+                for tab in closeTabs { host.detach(tab); origin.attach(tab, select: false) }
+                if let keepSelected, origin.selectedTab !== keepSelected { origin.select(keepSelected) }
+                swappedOut = closeTabs
+                closeTabs = incoming
+                guard probePressReturn(in: sheet, expectedTitle: "Close Window") else {
+                    throw ProbeFailure("Return is not the sheet's Close Window")
+                }
+            }))
+        probe.addStateful(ProbeStep(
+            name: "window-close-swap-kept", timeout: 5,
+            condition: { [self] in
+                !config.confirmCloseTab || closeHost?.probeVoidedCloseApproval == true
+                    || !hosts.contains { $0 === closeHost }
+            },
+            assert: { [self] in
+                guard config.confirmCloseTab, let host = closeHost else { return }
+                let alive = { (set: [TerminalWindowController]) in set.allSatisfy { tab in self.controllers.contains { $0 === tab } } }
+                let kept = hosts.contains { $0 === host } && host.window?.isVisible == true
+                print("UIPROBE-WINCLOSE swap_voided=\(host.probeVoidedCloseApproval) window_kept=\(kept) swapped_in_alive=\(alive(closeTabs)) swapped_out_alive=\(alive(swappedOut))")
+                guard host.probeVoidedCloseApproval, kept, alive(closeTabs), alive(swappedOut) else {
+                    throw ProbeFailure("a confirm for one tab set closed a different set swapped in under the sheet")
+                }
+                host.window?.performClose(nil)   // asks afresh for the pair it holds now
+            }))
         probe.addStateful(ProbeStep(
             name: "window-close-confirmed", timeout: 5,
             condition: { [self] in !config.confirmCloseTab || closeHost?.window?.attachedSheet != nil },
@@ -1327,7 +1393,9 @@ extension MemtermAppDelegate {
             assert: { [self] in
                 if config.confirmCloseTab { print("UIPROBE-WINCLOSE confirmed_closed=true") }
                 closeHost = nil
+                closeOrigin = nil
                 closeTabs = []
+                swappedOut = []
             }))
 
         // ---------------------------------------------------------------
@@ -6769,12 +6837,33 @@ extension MemtermAppDelegate {
         probe.add(ProbeStep(
             name: "dropdown-tab-clicks-panel-locked",
             assert: { [self] in
-                guard let panel = dropdown.panelHost else { throw ProbeFailure("no panel") }
-                let drags = panel.tabStrip.probeBackgroundDragsWindow
-                print("UIPROBE-DROPDOWN panel_background_drags=\(drags) movable=\(panel.window?.isMovable == true)")
+                guard let panel = dropdown.panelHost, let window = panel.window, let strip = panel.tabStrip
+                else { throw ProbeFailure("no panel") }
                 // Founder bug 2026-11-30: dragging empty strip space moved
-                // the locked panel (snapped back on the next switch).
-                guard !drags else { throw ProbeFailure("a drag on the panel's empty strip space moves the panel") }
+                // the locked panel (snapped back on the next switch). Press
+                // (single and double) on BOTH background handlers; count the
+                // calls that reached AppKit's drag/zoom.
+                func pressBackgrounds() -> Int {
+                    let before = TabStripView.probeWindowMoveCalls
+                    for view in [strip as NSView, strip.probeBackgroundContent] {
+                        for clicks in [1, 2] {
+                            guard let event = NSEvent.mouseEvent(
+                                with: .leftMouseDown, location: NSPoint(x: 2, y: 2), modifierFlags: [],
+                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                context: nil, eventNumber: 0, clickCount: clicks, pressure: 1) else { continue }
+                            view.mouseDown(with: event)
+                        }
+                    }
+                    return TabStripView.probeWindowMoveCalls - before
+                }
+                let lockedCalls = pressBackgrounds()
+                // Control: the same presses on a movable window do reach AppKit.
+                window.isMovable = true
+                let movableCalls = pressBackgrounds()
+                window.isMovable = false
+                print("UIPROBE-DROPDOWN panel_background_moves=\(lockedCalls) movable_control_moves=\(movableCalls)")
+                guard lockedCalls == 0 else { throw ProbeFailure("a press on the panel's empty strip space reaches the window drag/zoom") }
+                guard movableCalls == 4 else { throw ProbeFailure("control: the background handlers did not reach drag/zoom on a movable window (\(movableCalls)/4)") }
             }))
         probe.add(ProbeStep(
             name: "dropdown-tab-clicks",

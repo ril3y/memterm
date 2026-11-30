@@ -406,7 +406,7 @@ final class DropdownController {
             NSApp.unhide(nil)
             NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
             NSApp.activate(ignoringOtherApps: true)
-            (app.keyHost() ?? app.hosts.first { !$0.tabs.isEmpty })?.focusWindow()
+            app.presentActiveWorkspaceWindow()
         }
     }
 

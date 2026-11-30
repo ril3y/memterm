@@ -541,27 +541,35 @@ final class TabStripView: NSVisualEffectView {
     // MARK: - Background gestures
 
     override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 {
-            // Double-click on empty chrome keeps zoom (never on the locked panel).
-            if window?.isMovable == true { window?.performZoom(nil) }
-            return
-        }
         // The strip row sits BELOW the system titlebar region, so background
         // drags need the explicit drag API (the native tab bar got titlebar
-        // dragging for free).
-        Self.dragWindow(window, with: event)
+        // dragging for free). Double-click on empty chrome keeps zoom.
+        Self.backgroundMouseDown(window, with: event)
     }
 
-    /// performDrag moves a window even when it is not movable; the drop-down
-    /// panel (isMovable = false) must stay put (founder bug 2026-11-30: it
-    /// could be dragged, then snapped back on a workspace switch).
-    static func dragWindow(_ window: NSWindow?, with event: NSEvent) {
+    /// Both background handlers (this view's margins and the scrolling
+    /// content) land here. performDrag moves a window even when it is not
+    /// movable; the drop-down panel (isMovable = false) must stay put
+    /// (founder bug 2026-11-30: it could be dragged, then snapped back on a
+    /// workspace switch) and never zoom.
+    static func backgroundMouseDown(_ window: NSWindow?, with event: NSEvent) {
         guard let window, window.isMovable else { return }
-        window.performDrag(with: event)
+        if ProbeSupport.isUIProbe {
+            // Recorded where AppKit would be called: a synthetic event must
+            // not start a real drag loop.
+            probeWindowMoveCalls += 1
+            return
+        }
+        if event.clickCount == 2 { window.performZoom(nil) } else { window.performDrag(with: event) }
     }
 
-    /// MEMTERM_UI_PROBE: whether a drag on empty strip space moves the window.
-    var probeBackgroundDragsWindow: Bool { window?.isMovable == true }
+    /// MEMTERM_UI_PROBE: how many times a background handler reached the
+    /// AppKit drag/zoom call.
+    static var probeWindowMoveCalls = 0
+
+    /// MEMTERM_UI_PROBE: the scrolling content view (the second background
+    /// handler).
+    var probeBackgroundContent: NSView { content }
 
     // MARK: - Probe support (MEMTERM_UI_PROBE): direct hit-test assertions
     // replace the old synthesized-event monitor BAND leg.
@@ -822,11 +830,7 @@ final class TabStripBackgroundView: NSView {
     override var isFlipped: Bool { false }
 
     override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 {
-            if window?.isMovable == true { window?.performZoom(nil) }
-            return
-        }
-        TabStripView.dragWindow(window, with: event)
+        TabStripView.backgroundMouseDown(window, with: event)
     }
 }
 

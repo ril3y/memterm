@@ -21,4 +21,16 @@ final class WindowCloseConfirmTests: XCTestCase {
         XCTAssertEqual(WindowCloseConfirm.message(tabCount: 13), "Close this window and its 13 tabs?")
         XCTAssertEqual(WindowCloseConfirm.message(tabCount: 1), "Close this window and its tab?")
     }
+
+    /// Codex hold 2026-11-30: the sheet approves the tabs it named; a
+    /// workspace swap (or any tab change) under the sheet voids it.
+    func testApprovalCoversOnlyTheTabsItNamed() {
+        let shown = WindowCloseConfirm.Approval(workspaceId: "A", tabIds: ["t1", "t2"])
+        XCTAssertTrue(shown.stillCovers(workspaceId: "A", tabIds: ["t1", "t2"]))
+        XCTAssertFalse(shown.stillCovers(workspaceId: "B", tabIds: ["t1", "t2"]), "workspace swapped")
+        XCTAssertFalse(shown.stillCovers(workspaceId: "A", tabIds: ["t3", "t4"]), "same count, different tabs")
+        XCTAssertFalse(shown.stillCovers(workspaceId: "A", tabIds: ["t1", "t2", "t5"]), "a tab arrived")
+        XCTAssertTrue(shown.stillCovers(workspaceId: "A", tabIds: ["t2", "t1"]), "reordering is the same set")
+    }
 }
+

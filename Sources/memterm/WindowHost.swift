@@ -898,19 +898,21 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// Set once the user confirmed closing this window (the close then
-    /// proceeds without asking again).
-    private var closeConfirmed = false
+    /// MEMTERM_UI_PROBE: the last confirmed close that found a different
+    /// tab set under the sheet and left the window open.
+    private(set) var probeVoidedCloseApproval = false
 
     /// Founder bug 2026-11-30: the red button closes (archives) every tab in
     /// the window, so under confirm_close_tab it asks first. Programmatic
     /// closes (quit, park, switch, emptied hosts) call close(), which never
-    /// comes here.
+    /// comes here — nor does the confirmed close below.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard !closeConfirmed,
-              WindowCloseConfirm.shouldAsk(tabCount: tabs.count, confirmCloseTab: app.config.confirmCloseTab,
+        guard WindowCloseConfirm.shouldAsk(tabCount: tabs.count, confirmCloseTab: app.config.confirmCloseTab,
                                            terminating: app.isTerminating, switching: app.isSwitchingWorkspaces)
         else { return true }
+        // The sheet approves these tabs, not whatever the window holds when
+        // it is answered (a switch from another window can swap them).
+        let approval = WindowCloseConfirm.Approval(workspaceId: workspaceId, tabIds: tabs.map(\.tabId))
         let alert = NSAlert()
         alert.messageText = WindowCloseConfirm.message(tabCount: tabs.count)
         alert.informativeText = "Their shells will be terminated. The scrollback is filed in the timeline archive."
@@ -921,9 +923,15 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         alert.beginSheetModal(for: sender) { [weak self, weak sender] response in
             guard let self, response == .alertFirstButtonReturn else { return }
             if alert.suppressionButton?.state == .on { self.app.setConfirmCloseTab(false) }
-            self.closeConfirmed = true
             // Past the sheet's own teardown, like a confirmed tab close.
-            DispatchQueue.main.async { sender?.close() }
+            DispatchQueue.main.async { [weak self, weak sender] in
+                guard let self, let sender, sender === self.window else { return }
+                guard approval.stillCovers(workspaceId: self.workspaceId, tabIds: self.tabs.map(\.tabId)) else {
+                    self.probeVoidedCloseApproval = true
+                    return
+                }
+                sender.close()
+            }
         }
         return false
     }

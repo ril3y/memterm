@@ -27,4 +27,25 @@ final class WindowHotkeyTests: XCTestCase {
         XCTAssertFalse(Config.parse("").dropdownWindowHotkey, "off by default")
         XCTAssertTrue(Config.parse(c.serialize()).dropdownWindowHotkey)
     }
+
+    /// Codex hold 2026-11-30: show brings back the ACTIVE workspace's window,
+    /// never a hidden host of another workspace; none there → make one.
+    func testShowPicksTheActiveWorkspacesWindowOrCreates() {
+        let hosts: [WindowHotkey.HostInfo] = [
+            .init(workspaceId: "other", hasTabs: true),
+            .init(workspaceId: "active", hasTabs: false),
+            .init(workspaceId: "active", hasTabs: true),
+        ]
+        XCTAssertEqual(WindowHotkey.showTarget(hosts: hosts, activeWorkspaceId: "active"), .existing(2))
+        XCTAssertEqual(WindowHotkey.showTarget(hosts: Array(hosts.prefix(2)), activeWorkspaceId: "active"), .create)
+        XCTAssertEqual(WindowHotkey.showTarget(hosts: [], activeWorkspaceId: "active"), .create)
+    }
+
+    func testTheAppStaysResidentWhileTheHotkeyIsRegistered() {
+        XCTAssertFalse(WindowHotkey.terminatesAfterLastWindow(dropdownEnabled: false, windowHotkey: true, hasTabs: false))
+        XCTAssertFalse(WindowHotkey.terminatesAfterLastWindow(dropdownEnabled: true, windowHotkey: false, hasTabs: false))
+        XCTAssertTrue(WindowHotkey.terminatesAfterLastWindow(dropdownEnabled: false, windowHotkey: false, hasTabs: false))
+        XCTAssertFalse(WindowHotkey.terminatesAfterLastWindow(dropdownEnabled: false, windowHotkey: false, hasTabs: true))
+    }
 }
+

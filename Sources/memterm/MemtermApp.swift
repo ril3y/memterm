@@ -339,6 +339,15 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         config.save()
     }
 
+    /// The last-window decision past the probe/smoke guard (the probe asks
+    /// it directly). Quake-style drop-down (founder 2026-09-09) or the
+    /// window-mode hotkey: the app stays resident after its last window
+    /// closes, so the next hotkey brings a terminal back.
+    func lastWindowTerminates(windowHotkey: Bool, hasTabs: Bool) -> Bool {
+        WindowHotkey.terminatesAfterLastWindow(dropdownEnabled: config.dropdownEnabled,
+                                               windowHotkey: windowHotkey, hasTabs: hasTabs)
+    }
+
     /// FR-59 corollary: hidden live controllers keep the app alive — closing
     /// the last VISIBLE window must never quit while other workspaces hold
     /// live (hidden) windows. With no controllers left at all, quit as before.
@@ -347,11 +356,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     /// early exit — bug 4's false-green path.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         if ProbeSupport.isUIProbe || smokeMode { return false }
-        // Quake-style drop-down (founder 2026-09-09): with the hotkey enabled
-        // the app stays resident after its last window closes, so the next
-        // hotkey brings a terminal back (in the Default workspace).
-        if config.dropdownEnabled { return false }
-        return controllers.isEmpty
+        return lastWindowTerminates(windowHotkey: config.dropdownWindowHotkey, hasTabs: !controllers.isEmpty)
     }
 
     /// Dock icon click / `open -a memterm` with no visible window (the app
@@ -365,13 +370,22 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
             dropdown.show()
             return false
         }
-        if let hidden = hosts.first(where: { $0.workspaceId == activeWorkspaceId && !$0.tabs.isEmpty }) {
-            hidden.focusWindow()
-            return false
-        }
-        let wsId = workspaceForDropdown()
-        openNewWindow(in: wsId)
+        presentActiveWorkspaceWindow()
         return false
+    }
+
+    /// Window mode's "bring memterm back" (Dock reopen and the window-mode
+    /// hotkey): the active workspace's window holding tabs, else a fresh one
+    /// (Default when the active workspace is gone). Never a hidden host of
+    /// another workspace.
+    func presentActiveWorkspaceWindow() {
+        let info = hosts.map { WindowHotkey.HostInfo(workspaceId: $0.workspaceId, hasTabs: !$0.tabs.isEmpty) }
+        switch WindowHotkey.showTarget(hosts: info, activeWorkspaceId: activeWorkspaceId) {
+        case .existing(let index):
+            hosts[index].focusWindow()
+        case .create:
+            openNewWindow(in: workspaceForDropdown())
+        }
     }
 
     /// The workspace a drop-down toggle lands in: the active one if it still
