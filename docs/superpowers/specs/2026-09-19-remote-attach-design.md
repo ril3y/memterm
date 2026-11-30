@@ -33,7 +33,7 @@ Three units.
 
 ### 2. Relay (new repo dir `relay/`, Node 20 + TypeScript + `ws`, Dockerfile + fly.toml cloned from SmartFoodie's api)
 
-- Endpoints: `wss://…/host` (a host connects, proves its ID by signing a nonce with its key), `wss://…/client` (a device connects, proves its device ID the same way), `GET /` (serves the static web client), `GET /healthz`.
+- Endpoints: `wss://…/host` (a host connects, proves its ID by signing a nonce with its key; every client signs exactly one 32-byte nonce per connection and refuses anything else — see FR-60), `wss://…/client` (a device connects, proves its device ID the same way), `GET /` (serves the static web client), `GET /healthz`.
 - State: `hosts: hostId → {socket, allowedDevices: Set<deviceIdHash>}`; `pairings: token → {hostId, expiresAt}`. All in memory; a restart drops connections, which reconnect and re-announce their allow-lists. Nothing persisted, no database, no secrets.
 - Forwarding: an envelope `{to, from, payload}`; the relay checks `from` matches the authenticated socket and `to` is an allowed pair, then forwards the opaque payload. It never decrypts.
 - Pairing: host registers a token (from its QR code); a device presents the token with its public key; the relay forwards the pairing request to the host; the host answers accept/deny; on accept the relay adds the device hash to the host's allow-list for this connection (the host re-announces the list on every connect, so the host's device list is the truth).

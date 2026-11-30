@@ -29,6 +29,34 @@ public final class RelayConnection {
 
     public static let pingInterval: TimeInterval = 30
     public static let maxBackoff: TimeInterval = 30
+    /// The only challenge size this client will sign: what `relay/src/auth.ts`
+    /// mints. The identity that answers it also signs session Hellos
+    /// (`RemoteHandshake.helloSigningPayload`, a label plus a 65-byte key),
+    /// so a fixed 32-byte nonce keeps the two signing domains disjoint.
+    public static let challengeLength = 32
+
+    /// A relay frame this client refuses: it drops the connection rather
+    /// than sign or trust it, then reconnects with the normal backoff.
+    public enum ProtocolError: Error, Equatable, LocalizedError {
+        case unexpectedChallenge
+        case badChallenge
+        case unexpectedAuthed
+        case wrongAuthedId
+        case frameBeforeAuthed
+        public var errorDescription: String? {
+            switch self {
+            case .unexpectedChallenge: return "relay sent an unexpected challenge"
+            case .badChallenge: return "relay sent a malformed challenge"
+            case .unexpectedAuthed: return "relay confirmed an auth that was never sent"
+            case .wrongAuthedId: return "relay confirmed a different identity"
+            case .frameBeforeAuthed: return "relay sent traffic before authenticating"
+            }
+        }
+    }
+
+    /// Where one connection is in the relay handshake. Reset per connection:
+    /// each socket signs at most one challenge.
+    private enum Handshake { case awaitingChallenge, awaitingAuthed, authed }
 
     public private(set) var state: State = .off
 
@@ -47,6 +75,7 @@ public final class RelayConnection {
     private var reconnectWork: DispatchWorkItem?
     private var pingWork: DispatchWorkItem?
     private var running = false
+    private var handshake: Handshake = .awaitingChallenge
 
     public init(base: URL, role: Role, signer: RemoteSigner,
                 extraAuthFields: @escaping () -> [String: Any] = { [:] },
@@ -117,6 +146,7 @@ public final class RelayConnection {
         // stay open and authenticated at the relay.
         transport?.cancel(); transport = nil
         generation += 1
+        handshake = .awaitingChallenge
         let gen = generation
         guard let url = makeConnectURL(base, role) else {
             // An unusable base URL is a configuration error, not a transient
@@ -190,7 +220,20 @@ public final class RelayConnection {
               let type = object["type"] as? String else { return }
         switch type {
         case "challenge":
-            guard let nonceB64 = object["nonce"] as? String, let nonce = Data(base64Encoded: nonceB64) else { return }
+            // Exactly one challenge per connection, only before `auth` has
+            // gone out, and only of the size the relay mints. Anything else
+            // is refused unsigned: the same key signs session Hellos, so it
+            // must never sign whatever a relay chooses to send.
+            guard handshake == .awaitingChallenge else {
+                handleFailure(ProtocolError.unexpectedChallenge)
+                return
+            }
+            guard let nonceB64 = object["nonce"] as? String, let nonce = Data(base64Encoded: nonceB64),
+                  nonce.count == Self.challengeLength else {
+                handleFailure(ProtocolError.badChallenge)
+                return
+            }
+            handshake = .awaitingAuthed
             let signature: Data
             do {
                 signature = try signer.sign(nonce)
@@ -220,13 +263,35 @@ public final class RelayConnection {
             // 2026-09-21/22).
             events.onControl(object)
         case "authed":
+            guard handshake == .awaitingAuthed else {
+                handleFailure(ProtocolError.unexpectedAuthed)
+                return
+            }
+            // The relay derives the id from the key it just verified, so it
+            // must be ours (relay/src/server.ts sends it on every authed).
+            guard object["id"] as? String == signer.id else {
+                handleFailure(ProtocolError.wrongAuthedId)
+                return
+            }
+            handshake = .authed
             backoff = 1
             setState(.connected)
             events.onControl(object)
         case "env":
+            guard handshake == .authed else {
+                handleFailure(ProtocolError.frameBeforeAuthed)
+                return
+            }
             guard let envelope = RemoteEnvelope.decode(data) else { return }
             events.onEnvelope(envelope)
         default:
+            // The relay sends `authed` before any routing, pairing or
+            // presence frame; anything earlier is not from a relay that
+            // authenticated us, so it never reaches the caller.
+            guard handshake == .authed else {
+                handleFailure(ProtocolError.frameBeforeAuthed)
+                return
+            }
             events.onControl(object)
         }
     }

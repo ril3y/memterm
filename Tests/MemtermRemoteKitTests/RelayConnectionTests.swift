@@ -78,7 +78,7 @@ final class RelayConnectionTests: XCTestCase {
     func testEnvelopesAreDecodedAndForwarded() {
         let c = make()
         c.start(); challenge(factory.current)
-        factory.current.push(["type": "authed"])
+        factory.current.push(["type": "authed", "id": identity.id])
         factory.current.push(["type": "env", "to": identity.id, "from": "abcdefghijklmnop", "payload": Data([1, 2, 3]).base64EncodedString()])
         XCTAssertEqual(envelopes.count, 1)
         XCTAssertEqual(envelopes.first?.from, "abcdefghijklmnop")
@@ -116,7 +116,7 @@ final class RelayConnectionTests: XCTestCase {
         XCTAssertEqual(scheduler.pendingDelays.last, 4, "a challenge without authed must not reset the backoff")
         scheduler.fireNext()
         challenge(factory.current)
-        factory.current.push(["type": "authed"])
+        factory.current.push(["type": "authed", "id": identity.id])
         factory.current.fail("x")
         XCTAssertEqual(scheduler.pendingDelays.last, 1, "authed resets it")
     }
@@ -126,13 +126,13 @@ final class RelayConnectionTests: XCTestCase {
         c.start()
         let first = factory.current
         c.stop()
-        first.push(["type": "authed"])                                   // arrives after stop
+        first.push(["type": "authed", "id": identity.id])                                   // arrives after stop
         XCTAssertFalse(states.contains(.connected))
         c.start()
         let second = factory.current
         first.push(["type": "env", "to": identity.id, "from": "abcdefghijklmnop", "payload": "AQID"])
         XCTAssertTrue(envelopes.isEmpty, "a frame from the replaced socket is ignored")
-        challenge(second); second.push(["type": "authed"])
+        challenge(second); second.push(["type": "authed", "id": identity.id])
         XCTAssertEqual(states.last, .connected)
     }
 
@@ -143,7 +143,7 @@ final class RelayConnectionTests: XCTestCase {
         let c = make()
         c.start()
         challenge(factory.current)
-        factory.current.push(["type": "authed"])
+        factory.current.push(["type": "authed", "id": identity.id])
         let first = factory.current
         XCTAssertFalse(first.cancelled)
         c.start()
@@ -169,6 +169,175 @@ final class RelayConnectionTests: XCTestCase {
         }
         XCTAssertNil(factory.current.lastSent, "no auth frame is ever sent when signing throws")
         XCTAssertEqual(scheduler.pendingDelays, [1], "a reconnect is scheduled with the normal backoff")
+    }
+
+    // MARK: - Challenge hardening (remote-local-network design, revision 1)
+    //
+    // The identity that answers the relay's challenge also signs session
+    // Hellos, so a relay (or anything posing as one) must not get it to
+    // sign arbitrary data. Each connection signs exactly one challenge, only
+    // before it has sent `auth`, and only if the nonce is exactly the 32
+    // bytes `relay/src/auth.ts` mints — a Hello payload is the label plus a
+    // 65-byte key, so the two can never collide. Anything else drops the
+    // connection without signing.
+
+    /// Records every payload it is asked to sign.
+    private final class CountingSigner: RemoteSigner {
+        let inner: RemoteIdentity
+        var signed: [Data] = []
+        init(_ inner: RemoteIdentity) { self.inner = inner }
+        var id: String { inner.id }
+        var publicKeySPKI: Data { inner.publicKeySPKI }
+        func sign(_ data: Data) throws -> Data { signed.append(data); return try inner.sign(data) }
+    }
+
+    private func makeCounting() -> (RelayConnection, CountingSigner) {
+        let signer = CountingSigner(identity)
+        var events = RelayConnection.Events()
+        events.onState = { [self] in states.append($0) }
+        events.onControl = { [self] in controls.append($0) }
+        events.onEnvelope = { [self] in envelopes.append($0) }
+        let c = RelayConnection(base: URL(string: "wss://relay.example.test")!, role: .client, signer: signer,
+                                events: events, transports: factory,
+                                schedule: { [self] d, body in scheduler.schedule(d, body) })
+        return (c, signer)
+    }
+
+    private func authFrames(_ t: FakeWebSocketTransport) -> Int {
+        t.sent.filter { $0.contains("\"type\":\"auth\"") }.count
+    }
+
+    private func assertDropped(_ t: FakeWebSocketTransport, _ why: String,
+                               file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(t.cancelled, "the socket is closed: \(why)", file: file, line: line)
+        guard case .offline = states.last else {
+            return XCTFail("expected .offline (\(why)), got \(String(describing: states.last))", file: file, line: line)
+        }
+        XCTAssertEqual(scheduler.pendingDelays.last, 1, "the normal reconnect backoff applies", file: file, line: line)
+    }
+
+    func testChallengeOfWrongLengthIsNeverSigned() {
+        for count in [0, 16, 31, 33, 64, 65 + RemoteHandshake.helloSigningLabel.utf8.count] {
+            setUp()
+            let (c, signer) = makeCounting()
+            c.start()
+            let t = factory.current
+            t.push(["type": "challenge", "nonce": Data(repeating: 9, count: count).base64EncodedString()])
+            XCTAssertTrue(signer.signed.isEmpty, "a \(count)-byte challenge is not signed")
+            XCTAssertEqual(authFrames(t), 0, "no auth for a \(count)-byte challenge")
+            XCTAssertFalse(controls.contains { $0["type"] as? String == "challenge" },
+                           "a refused challenge is not reported as a handshake step")
+            assertDropped(t, "\(count)-byte challenge")
+            c.stop()
+        }
+    }
+
+    func testHelloShapedChallengeIsNeverSigned() {
+        let (c, signer) = makeCounting()
+        c.start()
+        let t = factory.current
+        let hello = RemoteHandshake.helloSigningPayload(ephemeralRaw: Data(repeating: 4, count: 65))
+        t.push(["type": "challenge", "nonce": hello.base64EncodedString()])
+        XCTAssertTrue(signer.signed.isEmpty, "a relay cannot get a Hello signed through the challenge")
+        assertDropped(t, "Hello-shaped challenge")
+    }
+
+    func testSecondChallengeOnOneConnectionIsNeverSigned() {
+        let (c, signer) = makeCounting()
+        c.start()
+        let t = factory.current
+        challenge(t)
+        XCTAssertEqual(signer.signed.count, 1)
+        t.push(["type": "challenge", "nonce": Data(repeating: 8, count: 32).base64EncodedString()])
+        XCTAssertEqual(signer.signed.count, 1, "only the first challenge is signed")
+        XCTAssertEqual(authFrames(t), 1, "exactly one auth per connection")
+        assertDropped(t, "second challenge")
+    }
+
+    func testChallengeAfterAuthedIsNeverSigned() {
+        let (c, signer) = makeCounting()
+        c.start()
+        let t = factory.current
+        challenge(t)
+        t.push(["type": "authed", "id": identity.id])
+        XCTAssertEqual(states.last, .connected)
+        t.push(["type": "challenge", "nonce": Data(repeating: 8, count: 32).base64EncodedString()])
+        XCTAssertEqual(signer.signed.count, 1, "a challenge after authed is not signed")
+        assertDropped(t, "challenge after authed")
+    }
+
+    func testAuthedBeforeAuthIsAProtocolError() {
+        let (c, signer) = makeCounting()
+        c.start()
+        let t = factory.current
+        t.push(["type": "authed", "id": identity.id])
+        XCTAssertFalse(states.contains(.connected), "authed with no auth sent is not a connection")
+        XCTAssertFalse(controls.contains { $0["type"] as? String == "authed" }, "and is not reported as one")
+        XCTAssertTrue(signer.signed.isEmpty)
+        assertDropped(t, "authed before auth")
+    }
+
+    func testAuthedForAnotherIdentityIsAProtocolError() {
+        let (c, _) = makeCounting()
+        c.start()
+        let t = factory.current
+        challenge(t)
+        t.push(["type": "authed", "id": RemoteIdentity.generate().id])
+        XCTAssertFalse(states.contains(.connected), "an authed naming another key is not our connection")
+        XCTAssertFalse(controls.contains { $0["type"] as? String == "authed" })
+        assertDropped(t, "authed with a different id")
+    }
+
+    func testAuthedWithNoIdIsAProtocolError() {
+        let (c, _) = makeCounting()
+        c.start()
+        let t = factory.current
+        challenge(t)
+        t.push(["type": "authed"])
+        XCTAssertFalse(states.contains(.connected))
+        assertDropped(t, "authed with no id")
+    }
+
+    func testApplicationFramesBeforeAuthedReachNoCallback() {
+        let preAuth: [[String: Any]] = [
+            ["type": "env", "to": identity.id, "from": "abcdefghijklmnop", "payload": "AQID"],
+            ["type": "paired", "hostId": "abcdefghijklmnop", "hostPublicKey": "AQID"],
+            ["type": "pair-denied", "reason": "token"],
+            ["type": "online", "hostId": "abcdefghijklmnop"],
+            ["type": "refused", "reason": "not-allowed"],
+        ]
+        for frame in preAuth {
+            for afterChallenge in [false, true] {
+                setUp()
+                let (c, _) = makeCounting()
+                c.start()
+                let t = factory.current
+                if afterChallenge { challenge(t) }
+                controls = []
+                t.push(frame)
+                let what = "\(frame["type"]!) \(afterChallenge ? "after challenge" : "before challenge")"
+                XCTAssertTrue(envelopes.isEmpty, "\(what): no envelope callback")
+                XCTAssertTrue(controls.isEmpty, "\(what): no control callback")
+                assertDropped(t, what)
+                c.stop()
+            }
+        }
+    }
+
+    func testEachReconnectSignsItsOwnSingleChallenge() {
+        let (c, signer) = makeCounting()
+        c.start()
+        challenge(factory.current)
+        factory.current.push(["type": "authed", "id": identity.id])
+        factory.current.fail("drop")
+        scheduler.fireNext()                                            // reconnect
+        let second = factory.current
+        second.push(["type": "challenge", "nonce": Data(repeating: 3, count: 32).base64EncodedString()])
+        XCTAssertEqual(signer.signed.count, 2, "a fresh connection gets a fresh handshake")
+        XCTAssertEqual(signer.signed.last, Data(repeating: 3, count: 32))
+        XCTAssertEqual(authFrames(second), 1)
+        second.push(["type": "authed", "id": identity.id])
+        XCTAssertEqual(states.last, .connected)
     }
 
     /// Recommendation 4: the ping's re-arm across a reconnect had no

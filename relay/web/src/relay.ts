@@ -42,6 +42,20 @@ export interface RelayEvents {
 
 const MIN_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30_000;
+/**
+ * The only challenge size this client signs: what `relay/src/auth.ts` mints.
+ * The same identity signs session Hellos (label + 65-byte key), so a fixed
+ * 32-byte nonce keeps the two signing domains disjoint.
+ */
+export const CHALLENGE_LENGTH = 32;
+
+/**
+ * Where one socket is in the relay handshake; each socket signs at most one
+ * challenge. `signing` covers the async signature: an `authed` then is early
+ * (no auth has gone out) and is refused. `closed` means this socket was
+ * refused; nothing more on it is acted on.
+ */
+type Handshake = "awaiting-challenge" | "signing" | "awaiting-authed" | "authed" | "closed";
 
 /**
  * One logical connection to the relay's `/client` endpoint. Handles the
@@ -55,6 +69,7 @@ export class RelayClient {
   private closedByCaller = false;
   private backoffMs = MIN_BACKOFF_MS;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  private handshake: Handshake = "awaiting-challenge";
 
   constructor(
     private readonly relayWsUrl: string,
@@ -97,8 +112,9 @@ export class RelayClient {
     if (this.ws && this.ws.readyState !== WebSocket.CLOSED) return;
     const ws = new WebSocket(`${this.relayWsUrl.replace(/\/+$/, "")}/client`);
     this.ws = ws;
+    this.handshake = "awaiting-challenge";
     ws.addEventListener("message", (ev) => {
-      void this.handleMessage(String(ev.data));
+      this.handleMessage(ws, String(ev.data));
     });
     ws.addEventListener("close", () => {
       if (this.ws === ws) this.ws = undefined;
@@ -117,9 +133,14 @@ export class RelayClient {
     this.backoffMs = Math.min(this.backoffMs * 2, MAX_BACKOFF_MS);
   }
 
-  private async handleMessage(raw: string): Promise<void> {
+  private handleMessage(ws: WebSocket, raw: string): void {
+    // A frame from a socket this client has already replaced or refused is
+    // ignored.
+    if (ws !== this.ws || this.handshake === "closed") return;
     const env = parseEnvelope(raw);
     if (env) {
+      // Routing only happens after the relay authenticated us.
+      if (this.handshake !== "authed") return this.refuse(ws);
       this.events.onEnvelope?.(env.from, env.payload);
       return;
     }
@@ -131,19 +152,31 @@ export class RelayClient {
     }
     if (typeof value !== "object" || value === null) return;
     const msg = value as Record<string, unknown>;
-    switch (msg.type) {
-      case "challenge": {
-        if (typeof msg.nonce !== "string") return;
-        const nonce = fromBase64(msg.nonce);
-        if (!nonce) return;
-        const signature = await signNonce(this.identity.privateKey, nonce);
-        this.send({ type: "auth", publicKey: toBase64(this.identity.publicKeySPKI), signature: toBase64(signature) });
-        return;
+    if (msg.type === "challenge") {
+      // Exactly one challenge per socket, only before anything was signed,
+      // and only of the size the relay mints. Anything else closes the
+      // socket unsigned (the close handler reconnects with backoff).
+      const nonce = typeof msg.nonce === "string" ? fromBase64(msg.nonce) : undefined;
+      if (this.handshake !== "awaiting-challenge" || !nonce || nonce.length !== CHALLENGE_LENGTH) {
+        return this.refuse(ws);
       }
-      case "authed":
-        this.backoffMs = MIN_BACKOFF_MS;
-        if (typeof msg.id === "string") this.events.onAuthed?.(msg.id);
-        return;
+      this.handshake = "signing";
+      void this.answerChallenge(ws, nonce);
+      return;
+    }
+    if (msg.type === "authed") {
+      // Only once our auth is on the wire, and only naming our own key (the
+      // relay derives the id from the key it verified).
+      if (this.handshake !== "awaiting-authed" || msg.id !== this.identity.id) return this.refuse(ws);
+      this.handshake = "authed";
+      this.backoffMs = MIN_BACKOFF_MS;
+      this.events.onAuthed?.(msg.id);
+      return;
+    }
+    // The relay sends `authed` before any pairing or presence frame;
+    // anything earlier never reaches the app.
+    if (this.handshake !== "authed") return this.refuse(ws);
+    switch (msg.type) {
       case "paired":
         if (typeof msg.hostId === "string" && typeof msg.hostPublicKey === "string") {
           this.events.onPaired?.(msg.hostId, msg.hostPublicKey);
@@ -164,6 +197,26 @@ export class RelayClient {
         this.events.onRefused?.(typeof msg.reason === "string" ? msg.reason : "refused");
         return;
     }
+  }
+
+  /** Signs the one challenge this socket gets; `auth` goes out only if the socket is still current and still waiting for it. */
+  private async answerChallenge(ws: WebSocket, nonce: Uint8Array): Promise<void> {
+    try {
+      const signature = await signNonce(this.identity.privateKey, nonce);
+      if (ws !== this.ws || this.handshake !== "signing" || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: "auth", publicKey: toBase64(this.identity.publicKeySPKI), signature: toBase64(signature) }));
+      this.handshake = "awaiting-authed";
+    } catch {
+      // A failed signature or send ends this socket; the close handler
+      // reconnects with backoff.
+      if (ws === this.ws) this.refuse(ws);
+    }
+  }
+
+  /** Refuses the current socket: nothing more on it is signed or delivered. */
+  private refuse(ws: WebSocket): void {
+    this.handshake = "closed";
+    ws.close();
   }
 
   private send(obj: unknown): void {

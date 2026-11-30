@@ -47,6 +47,17 @@ final class HostSessionTests: XCTestCase {
         factory.current.push(["type": "authed", "id": phoneIdentity.id])
     }
 
+    /// The relay re-authenticating us with no `start()` in between: the
+    /// socket drops, the connection's own backoff (1 s right after an
+    /// `authed`) reconnects, and the new socket runs its own single
+    /// challenge/auth. A relay cannot do this on one socket — the connection
+    /// refuses a second challenge or `authed` there.
+    private func reconnectAndAuthenticate() {
+        factory.current.fail("dropped")
+        XCTAssertTrue(scheduler.fire(delay: 1), "the connection schedules its reconnect")
+        authenticate()
+    }
+
     /// The Mac's side of the handshake: read the phone's Hello off the wire,
     /// answer with ours, and return the session keys the Mac would hold.
     /// `forHelloAt` picks which sent Hello to answer (Python-style negative
@@ -55,7 +66,12 @@ final class HostSessionTests: XCTestCase {
     /// address either one.
     private func completeHandshake(forHelloAt index: Int = -1) throws -> RemoteSessionKeys {
         let hellos = factory.current.sentEnvelopes
-        let sent = hellos[index >= 0 ? index : hellos.count + index]
+        return try completeHandshake(answering: hellos[index >= 0 ? index : hellos.count + index])
+    }
+
+    /// Answers one specific Hello, whichever socket it went out on. The
+    /// reply arrives on the current socket, as the relay routes it.
+    private func completeHandshake(answering sent: RemoteEnvelope) throws -> RemoteSessionKeys {
         let theirHello = try XCTUnwrap(HelloWire.decode(sent.payload))
         let (mine, ephemeral) = try RemoteHandshake.makeHello(signer: hostIdentity)
         let keys = try RemoteHandshake.deriveKeys(myEphemeral: ephemeral,
@@ -144,24 +160,23 @@ final class HostSessionTests: XCTestCase {
 
     func testAReplyToASupersededHandshakeIsDroppedWhileTheLiveOneSucceeds() throws {
         session.start()
-        factory.current.push(["type": "challenge", "nonce": Data(repeating: 3, count: 32).base64EncodedString()])
-        factory.current.push(["type": "authed", "id": phoneIdentity.id])
+        authenticate()
         // A reconnect: the relay authenticates us again with no start() in
         // between, so a second Hello goes out while the first is still in
         // flight. Two ephemerals now exist; only the newer one is live.
-        factory.current.push(["type": "authed", "id": phoneIdentity.id])
-        let hellos = factory.current.sentEnvelopes
+        reconnectAndAuthenticate()
+        let hellos = factory.made.flatMap(\.sentEnvelopes)
         XCTAssertEqual(hellos.count, 2, "each authed sends its own Hello")
 
         // The Mac answers the SUPERSEDED Hello first. Derive against it, so
         // the reply is cryptographically valid — only its generation is stale.
-        let stale = try completeHandshake(forHelloAt: 0)
+        let stale = try completeHandshake(answering: hellos[0])
         XCTAssertEqual(session.phase, .handshaking, "a stale reply must not open a session")
         try send(.tree(tree(panes: ["p1"])), with: stale)
         XCTAssertNil(session.tree, "nothing sealed under the superseded keys is read")
 
         // Then it answers the live one.
-        let live = try completeHandshake(forHelloAt: 1)
+        let live = try completeHandshake(answering: hellos[1])
         try send(.tree(tree(panes: ["p1"])), with: live)
         XCTAssertEqual(session.phase, .ready)
     }
@@ -391,19 +406,20 @@ final class HostSessionTests: XCTestCase {
     func testAFloodOfAuthedFramesRestartsRatherThanTrimmingTheQueue() throws {
         session.start()
         authenticate()
-        let connections = factory.made.count
         // One Hello is already outstanding from `authenticate()`; fill the
-        // queue to its cap without exceeding it.
+        // queue to its cap without exceeding it. Each extra `authed` needs
+        // its own socket (the connection refuses a second one on the same
+        // socket), so the flood is a run of unanswered reconnects.
         for _ in 1 ..< HostSession.maxPendingHandshakes {
-            factory.current.push(["type": "authed", "id": phoneIdentity.id])
+            reconnectAndAuthenticate()
         }
-        XCTAssertEqual(factory.made.count, connections,
-                       "a full queue is not yet a reason to reconnect")
+        XCTAssertEqual(factory.made.count, HostSession.maxPendingHandshakes,
+                       "a full queue is not yet a reason to restart: one socket per reconnect, no more")
         XCTAssertEqual(session.phase, .handshaking)
 
         // One past the cap.
-        factory.current.push(["type": "authed", "id": phoneIdentity.id])
-        XCTAssertEqual(factory.made.count, connections + 1,
+        reconnectAndAuthenticate()
+        XCTAssertEqual(factory.made.count, HostSession.maxPendingHandshakes + 2,
                        "the queue is bounded by resetting the session, not by dropping entries")
         XCTAssertEqual(session.phase, .connecting)
 
@@ -433,6 +449,8 @@ final class HostSessionTests: XCTestCase {
         factory.current.push(["type": "online", "hostId": hostIdentity.id])
         XCTAssertEqual(session.phase, .connecting, "our own Mac coming back does restart")
         XCTAssertEqual(factory.made.count, connections + 1)
+        // The relay authenticates the new socket before it sends presence.
+        authenticate()
 
         // Back to offline, then a second `online` straight away: a relay must
         // not be able to drive a reconnect loop, since each one makes the Mac
