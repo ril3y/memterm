@@ -79,8 +79,12 @@ a label.
   - Name length is capped like tab titles.
 - Each tab has an optional `groupId`. A group lives in exactly one window
   (one `WindowHostController`'s strip) of one workspace (my call: tab order,
-  the strip and contiguity are all per window today). The runtime group list
-  lives on the host next to its tabs.
+  the strip and contiguity are all per window today).
+- Membership is stored on the tab (`TerminalWindowController.tabGroupId`)
+  and group metadata lives in one app-level table keyed by group id
+  (correction found while planning: a workspace switch swaps a host's whole
+  tab set, so per-host group state would be wrong; on the tab, groups travel
+  wherever their tabs go). A group's window is the window holding its tabs.
 - **Contiguity invariant:** a group's tabs are always adjacent in tab order,
   and the group's label sits immediately before its first tab. A pure
   `TabGroupOrder` function enforces this after every mutation (add to group,
@@ -190,10 +194,11 @@ a label.
 
 ### Persistence (schema v8)
 
-- New table: `tab_groups (id TEXT PRIMARY KEY, workspace_id TEXT, window_id
-  TEXT, name TEXT, color TEXT, collapsed INTEGER, updated_at INTEGER)`. A
-  group has no stored position: its label sits before its first tab, and tab
-  `ord` carries the order.
+- New table: `tab_groups (id TEXT PRIMARY KEY, workspace_id TEXT, name TEXT,
+  color TEXT, collapsed INTEGER, updated_at INTEGER)`. A group has no stored
+  position or window: its label sits before its first tab, tab `ord` carries
+  the order, and its tabs' `window_id` says which window (journaled window ids
+  are the first tab's id, so they are not stable enough to key a group on).
 - New column: `tabs.group_id TEXT`.
 - Migration v7 → v8 follows the existing `ALTER TABLE` pattern. Rows without a
   group id are ungrouped tabs, so old databases restore exactly as before.
