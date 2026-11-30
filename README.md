@@ -45,6 +45,10 @@ Tabs running Claude Code, Codex, or Gemini CLI show what the agent is doing:
 - A notification when an agent needs you, or finishes while you're not looking. Click it to jump to the pane. The Dock icon counts the agents waiting on you.
 - Read-only: memterm watches the screen and never types for the agent. Notifications show the tab's name, never what's on screen.
 
+The **Agents** list (under the workspace chips when the bar is a sidebar, and in Window ▸ Agents) shows every agent with its state, needs-you first; click one to jump to it.
+
+**Agents can message each other** (off by default; Settings ▸ Agents ▸ "Let agents message each other"). In a shell started while it's on, an agent can run `memterm agent list`, `memterm agent send <handle> <message>` and `memterm agent inbox --wait 60`. Messages wait in the recipient's inbox, shown as ✉ on its tab; memterm never types them into anyone's terminal. Scope is one workspace, with size and rate limits, and turning it off drops every queue.
+
 Settings ▸ Agents turns each part on or off and picks an alert sound. Detection rules are ported from [herdr](https://github.com/herdrdev/herdr) (Apache-2.0).
 
 ## Remote attach

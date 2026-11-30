@@ -80,6 +80,16 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         return menu
     }()
 
+    /// FR-66 agent mailbox server (socket exists only while messaging is on).
+    private(set) lazy var agentMail = AgentMailServer(app: self)
+
+    /// Mail arrived, was read, or enrollment changed: repaint tab titles and
+    /// the Agents list.
+    func agentMailChanged() {
+        for controller in controllers { controller.agentMailChanged() }
+        agentStatus.publishList()
+    }
+
     @objc func revealAgentItem(_ sender: NSMenuItem) {
         guard let paneId = sender.representedObject as? String else { return }
         agentStatus.reveal(paneId: paneId)
@@ -218,6 +228,9 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         // exactly as a parked workspace reopens. Restoring them all here
         // presented every workspace's windows at once (the pre-FR-59 loop),
         // stacked over the active one.
+        // FR-66: the mailbox socket comes up before any shell spawns, so
+        // restored panes enroll too.
+        agentMail.apply(enabled: config.agentsMessaging)
         let restored = engine.store.loadState(workspaceId: activeWorkspaceId)
         let restoredAnything = !restored.isEmpty
         if restoredAnything {
@@ -871,6 +884,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     /// shell only shape panes created from now on.
     func applyConfigLive(_ newConfig: Config) {
         config = newConfig
+        agentMail.apply(enabled: newConfig.agentsMessaging)
         fontSize = CGFloat(newConfig.fontSize)
         let font = currentFont()
         for controller in controllers {

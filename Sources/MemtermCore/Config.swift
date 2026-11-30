@@ -161,6 +161,10 @@ public struct Config {
     // FR-61 / FR-62 — agent status and alerts, the [agents] table. On by
     // default: everything stays on this Mac and nothing is ever typed or run.
     public var agentsStatus = true
+    /// FR-66: agents in panes can message each other through memterm's
+    /// mailbox (`memterm agent …`). Off by default; panes enroll when their
+    /// shell starts while this is on.
+    public var agentsMessaging = false
     public var agentsNotifyBlocked = true
     public var agentsNotifyDone = true
     public var agentsDockBadge = true
@@ -300,6 +304,7 @@ public struct Config {
             }
         }
         if let b = boolean(values["agents.status"]) { c.agentsStatus = b }
+        if let b = boolean(values["agents.messaging"]) { c.agentsMessaging = b }
         if let b = boolean(values["agents.notify_blocked"]) { c.agentsNotifyBlocked = b }
         if let b = boolean(values["agents.notify_done"]) { c.agentsNotifyDone = b }
         if let b = boolean(values["agents.dock_badge"]) { c.agentsDockBadge = b }
@@ -440,6 +445,7 @@ public struct Config {
         lines.append("notify_blocked = \(agentsNotifyBlocked)  # notify when an agent needs your input")
         lines.append("notify_done = \(agentsNotifyDone)  # notify when an agent finishes while you're not looking")
         lines.append("dock_badge = \(agentsDockBadge)  # count agents that need you on the Dock icon")
+        lines.append("messaging = \(agentsMessaging)  # agents can message each other (memterm agent …); new shells only")
         if let agentsSound {
             lines.append("sound = \"\(agentsSound)\"  # macOS sound name played with each alert; unset = silent")
         } else {

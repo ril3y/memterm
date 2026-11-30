@@ -345,6 +345,9 @@ extension MemtermAppDelegate {
         guard controller.workspaceId != id, let engine = memory,
               let target = engine.store.listWorkspaces().first(where: { $0.id == id })
         else { return }
+        // FR-66: a moved shell leaves its workspace's mailbox and stays
+        // unenrolled until a new spawn.
+        for pane in controller.allPanes() { agentMail.revoke(paneId: pane.paneId) }
         if target.isParked { engine.store.setWorkspaceParked(id, parked: false) }
         // The scoped topology save that follows rewrites ALL of the target
         // workspace's rows from live windows — so a target with journal rows

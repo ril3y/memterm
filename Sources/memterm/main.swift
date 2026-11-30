@@ -11,6 +11,12 @@ if arguments.contains("--version") {
     exit(0)
 }
 
+// FR-66: `memterm agent …` is a client of the running app's agent mailbox;
+// it never starts AppKit.
+if arguments.first == "agent" {
+    exit(AgentCLI.run(Array(arguments.dropFirst())))
+}
+
 if arguments.contains("--bench") {
     runBench()
     exit(0)

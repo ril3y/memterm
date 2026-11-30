@@ -67,6 +67,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate,
     private let agentsNotifyBlockedCheck = NSButton(checkboxWithTitle: "Notify me when an agent needs my input", target: nil, action: nil)
     private let agentsNotifyDoneCheck = NSButton(checkboxWithTitle: "Notify me when an agent finishes while I'm not looking", target: nil, action: nil)
     private let agentsDockBadgeCheck = NSButton(checkboxWithTitle: "Count agents that need me on the Dock icon", target: nil, action: nil)
+    private let agentsMessagingCheck = NSButton(checkboxWithTitle: "Let agents message each other (memterm agent …, new shells only)", target: nil, action: nil)
     private let agentsSoundPopUp = NSPopUpButton()
     private let optionMetaCheck = NSButton(checkboxWithTitle: "Option key sends Esc+ (meta)", target: nil, action: nil)
     private let mouseReportingCheck = NSButton(checkboxWithTitle: "Allow apps to use the mouse (vim, htop)", target: nil, action: nil)
@@ -262,7 +263,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate,
                       optionMetaCheck, mouseReportingCheck, blurCheck,
                       shellIntegrationCheck, dropdownEnableCheck, dropdownHideCheck,
                       agentsStatusCheck, agentsNotifyBlockedCheck, agentsNotifyDoneCheck,
-                      agentsDockBadgeCheck] {
+                      agentsDockBadgeCheck, agentsMessagingCheck] {
             wire(check)
         }
         workspaceBarPositionPopUp.addItems(withTitles: ["Top", "Left sidebar", "Right sidebar"])
@@ -527,6 +528,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate,
             [NSGridCell.emptyContentView, agentsNotifyDoneCheck],
             [NSGridCell.emptyContentView, caption("Notifications show the tab's name, never what's on screen. Clicking one brings that pane forward.")],
             [NSGridCell.emptyContentView, agentsDockBadgeCheck],
+            [NSGridCell.emptyContentView, agentsMessagingCheck],
             [label("Alert sound:"), agentsSoundPopUp],
         ])
 
@@ -625,6 +627,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate,
         agentsNotifyBlockedCheck.state = config.agentsNotifyBlocked ? .on : .off
         agentsNotifyDoneCheck.state = config.agentsNotifyDone ? .on : .off
         agentsDockBadgeCheck.state = config.agentsDockBadge ? .on : .off
+        agentsMessagingCheck.state = config.agentsMessaging ? .on : .off
         if let sound = config.agentsSound, let index = Config.bellSounds.firstIndex(of: sound) {
             agentsSoundPopUp.selectItem(at: index + 1)  // 0 = None
         } else {
@@ -776,6 +779,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate,
         config.agentsNotifyBlocked = agentsNotifyBlockedCheck.state == .on
         config.agentsNotifyDone = agentsNotifyDoneCheck.state == .on
         config.agentsDockBadge = agentsDockBadgeCheck.state == .on
+        config.agentsMessaging = agentsMessagingCheck.state == .on
         let agentSoundIndex = agentsSoundPopUp.indexOfSelectedItem
         config.agentsSound = agentSoundIndex > 0 && Config.bellSounds.indices.contains(agentSoundIndex - 1)
             ? Config.bellSounds[agentSoundIndex - 1] : nil

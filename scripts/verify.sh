@@ -248,6 +248,8 @@ check "fresh-default-sidebar-overflow-drop" "$LOG/probe-fresh-default.log" "UIPR
 check "fresh-default-tab-drop-gear" "$LOG/probe-fresh-default.log" "UIPROBE-TAB-DROP-GEAR gear_outside=true bare_new=true"
 # Founder ask 2026-11-29: Agents list (sidebar section + Window > Agents), needs-you first, click to jump.
 check "fresh-default-agent-list" "$LOG/probe-fresh-default.log" "UIPROBE-AGENT-LIST first=true state=needs you menu_needs_you=true row_orange_px=[0-9]+ revealed=true last_row_reachable=true"
+# FR-66 agent mailbox end to end (zero PTY bytes to the recipient until it reads).
+check "fresh-default-agent-mail" "$LOG/probe-fresh-default.log" "UIPROBE-AGENT-MAIL socket_0600=true recipient_pty_clean=true badge=true read=true badge_cleared=true legacy_refused=true pause_cancelled_wait=true socket_gone=true"
 check "fresh-default-tab-drag-chip" "$LOG/probe-fresh-default.log" "UIPROBE-TAB-DRAG-CHIP highlighted=true moved=true cleared=true own_noop=true release_rechecked=true accent_px=[0-9]+ axis=vertical"
 check "fresh-default-rename-survives" "$LOG/probe-fresh-default.log" "UIPROBE-RENAME-SURVIVES started=true after_refresh=true after_click=true"
 # Founder bug 2026-11-29: a restored offer and an unavailable saved folder

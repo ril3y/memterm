@@ -6548,6 +6548,120 @@ extension MemtermAppDelegate {
                     try check(side)
                 }))
         }
+        // FR-66 agent mailbox, end to end through the real CLI, socket and
+        // pane environments: two panes spawned while messaging is on exchange
+        // a message; the recipient's terminal receives ZERO bytes until it
+        // asks (its scrollback never shows the body before `inbox`); a shell
+        // spawned before messaging was on is refused; pausing cancels a
+        // pending wait and removes the socket.
+        final class MailState {
+            var a: TerminalWindowController?
+            var b: TerminalWindowController?
+            var legacy: TerminalWindowController?
+            var paused = false
+            var results: [String: Bool] = [:]
+        }
+        let mail = MailState()
+        func mailText(_ c: TerminalWindowController?) -> String {
+            c?.allPanes().first?.scrollbackText(maxLines: 400) ?? ""
+        }
+        func mailType(_ c: TerminalWindowController?, _ line: String) {
+            c?.allPanes().first?.send(txt: line + "\r")
+        }
+        func mailCleanUp() {
+            var off = config
+            off.agentsMessaging = false
+            applyConfigLive(off)
+            for c in [mail.a, mail.b, mail.legacy] { c?.close() }
+        }
+        probe.add(ProbeStep(
+            name: "agent-mail-setup", timeout: 20,
+            action: { [self] in
+                guard let host = keyHost() else { return }
+                host.focusWindow()
+                newWindowForTab(nil)
+                mail.legacy = host.tabs.last          // spawned before messaging is on
+                var on = config
+                on.agentsMessaging = true
+                applyConfigLive(on)
+                newWindowForTab(nil)
+                mail.a = host.tabs.last
+                newWindowForTab(nil)
+                mail.b = host.tabs.last
+            },
+            condition: {
+                [mail.a, mail.b, mail.legacy].allSatisfy { $0?.allPanes().first?.process?.running == true }
+            },
+            assert: { [self] in
+                guard let a = mail.a?.allPanes().first, let b = mail.b?.allPanes().first,
+                      let legacy = mail.legacy?.allPanes().first else {
+                    throw ProbeFailure("mail fixture tabs missing")
+                }
+                let socketThere = FileManager.default.fileExists(atPath: agentMail.socketURL.path)
+                guard agentMail.isRunning, socketThere,
+                      agentMail.mailbox.isEnrolled(paneId: a.paneId),
+                      agentMail.mailbox.isEnrolled(paneId: b.paneId),
+                      !agentMail.mailbox.isEnrolled(paneId: legacy.paneId) else {
+                    throw ProbeFailure("enrollment wrong: running=\(agentMail.isRunning) socket=\(socketThere) a=\(agentMail.mailbox.isEnrolled(paneId: a.paneId)) b=\(agentMail.mailbox.isEnrolled(paneId: b.paneId)) legacy=\(agentMail.mailbox.isEnrolled(paneId: legacy.paneId))")
+                }
+                let attrs = try? FileManager.default.attributesOfItem(atPath: agentMail.socketURL.path)
+                let mode = (attrs?[.posixPermissions] as? NSNumber)?.intValue ?? -1
+                mail.results["socket_0600"] = mode == 0o600
+                mailType(mail.a, "\"$MEMTERM_CLI\" agent send \(b.paneId) hello-from-A --id probe-1")
+            },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-send", timeout: 15,
+            condition: { mailText(mail.a).contains("queued m") },
+            assert: {
+                // The recipient's terminal got nothing: the body is not in it.
+                mail.results["recipient_pty_clean"] = !mailText(mail.b).contains("hello-from-A")
+                mail.results["badge"] = mail.b?.displayTitle.contains("✉1") == true
+                mailType(mail.b, "\"$MEMTERM_CLI\" agent inbox")
+            },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-inbox", timeout: 15,
+            condition: { mailText(mail.b).contains("hello-from-A") },
+            assert: { [self] in
+                mail.results["read"] = true
+                mail.results["badge_cleared"] = mail.b?.displayTitle.contains("✉") == false
+                let cli = Bundle.main.executablePath ?? "memterm"
+                mailType(mail.legacy, "'\(cli)' agent list")
+            },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-unenrolled-refused", timeout: 15,
+            condition: { mailText(mail.legacy).contains("not inside an enrolled memterm pane") },
+            assert: {
+                mail.results["legacy_refused"] = true
+                mailType(mail.b, "\"$MEMTERM_CLI\" agent inbox --wait 30")
+            },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-pause-cancels-wait", timeout: 20,
+            condition: { [self] in
+                if !mail.paused, agentMail.probeWaiterCount == 1 {
+                    mail.paused = true
+                    var off = config
+                    off.agentsMessaging = false
+                    applyConfigLive(off)
+                }
+                return mailText(mail.b).contains("cancelled: messaging paused")
+            },
+            assert: { [self] in
+                mail.results["pause_cancelled_wait"] = true
+                mail.results["socket_gone"] = !FileManager.default.fileExists(atPath: agentMail.socketURL.path)
+                    && !agentMail.isRunning
+                let r = mail.results
+                print("UIPROBE-AGENT-MAIL socket_0600=\(r["socket_0600"] == true) recipient_pty_clean=\(r["recipient_pty_clean"] == true) badge=\(r["badge"] == true) read=\(r["read"] == true) badge_cleared=\(r["badge_cleared"] == true) legacy_refused=\(r["legacy_refused"] == true) pause_cancelled_wait=\(r["pause_cancelled_wait"] == true) socket_gone=\(r["socket_gone"] == true)")
+                mailCleanUp()
+                let failed = r.filter { !$0.value }.map(\.key)
+                guard failed.isEmpty, r.count == 8 else {
+                    throw ProbeFailure("agent mailbox checks failed: \(failed.sorted())")
+                }
+            },
+            onFailure: { mailCleanUp() }))
         // Founder ask: drag a tab onto a workspace chip to move it there. Runs
         // with the bar as a sidebar (the vertical axis; the top bar's axis is
         // covered by WorkspaceBarDropTests). Real press/drag/release path.

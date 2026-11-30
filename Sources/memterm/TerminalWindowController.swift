@@ -193,6 +193,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         activityRefreshWork = nil
         let panes = allPanes()
         for pane in panes {
+            app.agentMail.revoke(paneId: pane.paneId)
             pane.processDelegate = nil
             app.claudeClaims.release(paneId: pane.paneId)
             (pane as? SerialPaneView)?.shutdown()
@@ -712,6 +713,18 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
                 userZdotdir: userZdotdir,
                 integrationDir: integrationDir.path)
         }
+        // FR-66: while agent messaging is on, a newly spawned shell enrolls
+        // its pane (credential in the environment only, never argv).
+        if let mail = app.agentMail.enrollmentEnvironment(
+            paneId: pane.paneId, workspaceId: workspaceId,
+            label: cwd.map { ($0 as NSString).lastPathComponent } ?? "shell") {
+            var base = environment ?? Terminal.getEnvironmentVariables(termName: "xterm-256color")
+            if let dir = Bundle.main.executableURL?.deletingLastPathComponent().path,
+               let index = base.firstIndex(where: { $0.hasPrefix("PATH=") }) {
+                base[index] += ":\(dir)"   // appended: never shadows the user's own commands
+            }
+            environment = base + mail
+        }
         pane.startProcess(executable: shell, environment: environment,
                           execName: "-\(shellName)", currentDirectory: cwd)
     }
@@ -966,6 +979,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     }
 
     func close(pane: PaneView, reason: SessionCloseReason = .userClose) {
+        app.agentMail.revoke(paneId: pane.paneId)
         pane.processDelegate = nil
         app.claudeClaims.release(paneId: pane.paneId)
         (pane as? SerialPaneView)?.shutdown()  // serial fd, no process to kill
@@ -1139,8 +1153,14 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         } else {
             displayTitle = "memterm"
         }
+        // FR-66: unread agent mail for any pane in this tab.
+        let unread = allPanes().reduce(0) { $0 + app.agentMail.mailbox.unreadCount(paneId: $1.paneId) }
+        if unread > 0 { displayTitle += " ✉\(unread)" }
         host?.tabChanged(self)
     }
+
+    /// FR-66: mail arrived or was read somewhere; repaint this tab's title.
+    func agentMailChanged() { refreshTitle() }
 
     @objc func ctxSetTabColor(_ sender: NSMenuItem) {
         let hex = sender.representedObject as? String
