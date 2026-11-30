@@ -69,7 +69,11 @@ final class DropdownController {
     /// system-wide hotkey from a probe would fire into the founder's session.
     func applyConfig(_ config: Config) {
         let automated = ProbeSupport.isUIProbe || ProbeSupport.isSmoke
-        let trigger = config.dropdownEnabled ? DropdownTrigger.parse(config.dropdownHotkey) : nil
+        // The hotkey serves the panel (quake style) or, opted in, hides and
+        // shows memterm in window mode (founder ask 2026-11-30).
+        let trigger = WindowHotkey.registersHotkey(dropdownEnabled: config.dropdownEnabled,
+                                                   windowHotkey: config.dropdownWindowHotkey)
+            ? DropdownTrigger.parse(config.dropdownHotkey) : nil
         // Combo → Carbon hotkey (never in automated runs: a real system-wide
         // hotkey from a probe would fire into the founder's session).
         var wantedCombo: HotkeySpec?
@@ -376,8 +380,34 @@ final class DropdownController {
     /// The hotkey, the menu item and the double-tap all land here. With
     /// quake style off there is no panel to toggle (the window is a window).
     func toggle() {
-        guard app.config.dropdownEnabled else { return }
-        if isShowing { hide() } else { show() }
+        if app.config.dropdownEnabled {
+            if isShowing { hide() } else { show() }
+        } else if app.config.dropdownWindowHotkey {
+            toggleWindowMode()
+        }
+    }
+
+    /// MEMTERM_UI_PROBE: what the last window-mode toggle decided (automated
+    /// runs record it instead of hiding the app).
+    private(set) var probeLastWindowHotkeyAction: WindowHotkey.Action?
+    func probeResetWindowHotkey() { probeLastWindowHotkeyAction = nil }
+
+    /// Window mode: the hotkey hides memterm (like ⌘H) and brings it back
+    /// where it was, focused.
+    private func toggleWindowMode() {
+        let action = WindowHotkey.action(appActive: NSApp.isActive, appHidden: NSApp.isHidden,
+                                         hasVisibleWindow: app.hosts.contains { $0.window?.isVisible == true })
+        probeLastWindowHotkeyAction = action
+        guard !(ProbeSupport.isUIProbe || ProbeSupport.isSmoke) else { return }
+        switch action {
+        case .hide:
+            NSApp.hide(nil)
+        case .show:
+            NSApp.unhide(nil)
+            NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
+            NSApp.activate(ignoringOtherApps: true)
+            (app.keyHost() ?? app.hosts.first { !$0.tabs.isEmpty })?.focusWindow()
+        }
     }
 
     /// MEMTERM_UI_PROBE: whether the last show() slid the panel in (a

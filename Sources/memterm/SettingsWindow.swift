@@ -55,6 +55,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate,
     private let dropdownHeightField = NSTextField()
     private let dropdownHeightStepper = NSStepper()
     private let dropdownHideCheck = NSButton(checkboxWithTitle: "Hide when another window takes focus", target: nil, action: nil)
+    /// Founder ask 2026-11-30: with the drop-down off, the hotkey hides
+    /// memterm and brings it back.
+    private let windowHotkeyCheck = NSButton(checkboxWithTitle: "With the drop-down off, the hotkey hides and shows memterm", target: nil, action: nil)
     private let dropdownSpeedSlider = NSSlider()
     private let dropdownSpeedLabel = NSTextField(labelWithString: "")
 
@@ -261,7 +264,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate,
     private func buildForm() {
         for check in [sameCwdCheck, copyOnSelectCheck, confirmQuitCheck, confirmCloseTabCheck, workspaceBarCheck,
                       optionMetaCheck, mouseReportingCheck, blurCheck,
-                      shellIntegrationCheck, dropdownEnableCheck, dropdownHideCheck,
+                      shellIntegrationCheck, dropdownEnableCheck, dropdownHideCheck, windowHotkeyCheck,
                       agentsStatusCheck, agentsNotifyBlockedCheck, agentsNotifyDoneCheck,
                       agentsDockBadgeCheck, agentsMessagingCheck] {
             wire(check)
@@ -463,6 +466,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate,
             [label("Screen:"), dropdownScreenPopUp],
             [label("Slide speed:"), NSStackView(views: [caption("Instant"), dropdownSpeedSlider, caption("Slow"), dropdownSpeedLabel])],
             [NSGridCell.emptyContentView, dropdownHideCheck],
+            [NSGridCell.emptyContentView, windowHotkeyCheck],
             [NSGridCell.emptyContentView, caption("A global hotkey slides a terminal in from the screen edge and away again. Shell ▸ Toggle Drop-down Terminal does the same.")],
         ])
 
@@ -698,6 +702,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate,
         dropdownHeightField.stringValue = String(Int((config.dropdownHeight * 100).rounded()))
         dropdownHeightStepper.doubleValue = config.dropdownHeight * 100
         dropdownHideCheck.state = config.dropdownHideOnFocusLoss ? .on : .off
+        windowHotkeyCheck.state = config.dropdownWindowHotkey ? .on : .off
         dropdownSpeedSlider.doubleValue = Double(config.dropdownAnimationMs)
         dropdownSpeedLabel.stringValue = Self.speedReadout(config.dropdownAnimationMs)
         blurCheck.isEnabled = !config.isWindowOpaque
@@ -820,6 +825,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate,
             config.dropdownHeight = (DropdownLayout.clamp(h / 100) * 100).rounded() / 100
         }
         config.dropdownHideOnFocusLoss = dropdownHideCheck.state == .on
+        config.dropdownWindowHotkey = windowHotkeyCheck.state == .on
         config.dropdownAnimationMs = Int(dropdownSpeedSlider.doubleValue.rounded())
         blurCheck.isEnabled = !config.isWindowOpaque
 

@@ -1236,6 +1236,34 @@ extension MemtermAppDelegate {
             },
             condition: { [self] in activeWorkspaceId == tgReturn && keyHost()?.probeCrossfadeActive == false }))
 
+        // Founder ask 2026-11-30: with the drop-down off and window_hotkey on,
+        // the hotkey (and Shell ▸ Toggle Drop-down Terminal) hides memterm or
+        // brings it back; off, it does nothing in window mode.
+        probe.add(ProbeStep(
+            name: "window-hotkey-toggles",
+            assert: { [self] in
+                guard !config.dropdownEnabled else {
+                    probe.skipLine(step: "window-hotkey-toggles", reason: "drop-down on")
+                    return
+                }
+                let saved = config
+                defer { applyConfigLive(saved) }
+                dropdown.probeResetWindowHotkey()
+                dropdown.toggle()
+                let offDoesNothing = dropdown.probeLastWindowHotkeyAction == nil
+                var on = config
+                on.dropdownWindowHotkey = true
+                applyConfigLive(on)
+                toggleDropdown(nil)   // the menu twin of the hotkey
+                let expected = WindowHotkey.action(appActive: NSApp.isActive, appHidden: NSApp.isHidden,
+                                                   hasVisibleWindow: hosts.contains { $0.window?.isVisible == true })
+                let acted = dropdown.probeLastWindowHotkeyAction
+                print("UIPROBE-WINHOTKEY off_does_nothing=\(offDoesNothing) action=\(acted.map { "\($0)" } ?? "nil") expected=\(expected) registered=\(dropdown.probeRegisteredHotkey ?? "none")")
+                guard offDoesNothing, acted == expected, dropdown.probeRegisteredHotkey == nil else {
+                    throw ProbeFailure("window-mode hotkey toggle did not decide hide/show (or registered a hotkey in an automated run)")
+                }
+            }))
+
         // ---------------------------------------------------------------
         // Founder bug 2026-11-30: one red-button click archived all 13 tabs
         // of a window. The window close asks first (confirm_close_tab);

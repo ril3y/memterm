@@ -84,6 +84,9 @@ public struct Config {
     /// DropdownTrigger spelling: a combo ("ctrl+`", "cmd+shift+t", "f12") or
     /// "double-tap ctrl|opt|shift|cmd|esc".
     public var dropdownHotkey = "ctrl+`"
+    /// Founder ask 2026-11-30: with the drop-down off, the hotkey hides
+    /// memterm and brings it back. Opt-in (registers a global hotkey).
+    public var dropdownWindowHotkey = false
     /// DropdownLayout.Edge raw value: top | left | right.
     public var dropdownEdge = "top"
     /// Fractions of the screen's visible frame (DropdownLayout.sizeRange).
@@ -260,6 +263,7 @@ public struct Config {
         if let b = boolean(values["confirm_quit"]) { c.confirmQuit = b }
         if let b = boolean(values["confirm_close_tab"]) { c.confirmCloseTab = b }
         if let b = boolean(values["dropdown.enabled"]) { c.dropdownEnabled = b }
+        if let b = boolean(values["dropdown.window_hotkey"]) { c.dropdownWindowHotkey = b }
         if let s = string(values["dropdown.hotkey"]), let trigger = DropdownTrigger.parse(s) {
             c.dropdownHotkey = trigger.configString
         }
@@ -423,6 +427,7 @@ public struct Config {
         lines.append("[dropdown]")
         lines.append("enabled = \(dropdownEnabled)  # registers the global hotkey")
         lines.append("hotkey = \"\(dropdownHotkey)\"  # ctrl+`, cmd+shift+t, f12 — or double-tap ctrl|opt|shift|cmd|esc (needs Accessibility)")
+        lines.append("window_hotkey = \(dropdownWindowHotkey)  # with the drop-down off, the hotkey hides memterm and brings it back")
         lines.append("edge = \"\(dropdownEdge)\"  # top | left | right — the edge it slides from")
         lines.append("width = \(Self.twoDecimals(dropdownWidth))  # fraction of the screen, 0.2–1.0")
         lines.append("height = \(Self.twoDecimals(dropdownHeight))  # fraction of the screen, 0.2–1.0")
