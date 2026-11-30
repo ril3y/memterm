@@ -44,6 +44,10 @@ final class TabStripView: NSVisualEffectView {
     /// The tabs a drag carries, frozen in order when the drag starts (live
     /// reorder re-sorts the selection mid-drag).
     private var dragTargets: [TerminalWindowController] = []
+    /// The strip's order and membership before the drag, restored when the
+    /// release lands somewhere that is not a drop (the live preview is not
+    /// committed).
+    private var dragStartEntries: [TabGroupEntry] = []
 
     /// Set by the host: the top visible chrome row clears the traffic lights.
     var leadingInset: CGFloat = 8 {
@@ -157,7 +161,12 @@ final class TabStripView: NSVisualEffectView {
     private func syncGroupLabels() {
         guard let host else { return }
         var counts: [String: Int] = [:]
-        for tab in host.tabs { if let g = tab.tabGroupId, app.tabGroups[g] != nil { counts[g, default: 0] += 1 } }
+        var badges: [String: [AgentBadge]] = [:]
+        for tab in host.tabs {
+            guard let g = tab.tabGroupId, app.tabGroups[g] != nil else { continue }
+            counts[g, default: 0] += 1
+            badges[g, default: []].append(app.agentStatus.badge(forTab: tab))
+        }
         for (id, view) in groupLabels where counts[id] == nil {
             view.removeFromSuperview()
             groupLabels[id] = nil
@@ -169,7 +178,8 @@ final class TabStripView: NSVisualEffectView {
             let view = groupLabels[id] ?? TabGroupLabelView(app: app, groupId: id)
             view.strip = self
             if view.superview !== content { content.addSubview(view) }
-            view.configure(group: group, memberCount: count)
+            view.configure(group: group, memberCount: count,
+                           badge: TabStripSegments.collapsedBadge(badges[id] ?? []))
             groupLabels[id] = view
             let line = groupUnderlines[id] ?? NSView()
             line.wantsLayer = true
@@ -194,6 +204,12 @@ final class TabStripView: NSVisualEffectView {
     func refreshItem(for tab: TerminalWindowController) {
         guard let item = items.first(where: { $0.tab === tab }) else { return }
         item.configure(selected: tab === host?.selectedTab)
+        // FR-61/67: a grouped tab's agent state also shows on its group's
+        // collapsed label.
+        if tab.tabGroupId != nil {
+            syncGroupLabels()
+            layoutItems()
+        }
     }
 
     // MARK: - Layout
@@ -346,7 +362,10 @@ final class TabStripView: NSVisualEffectView {
 
     func itemDragged(_ item: TabItemView, event: NSEvent) {
         guard item === pressedItem, let host else { return }
-        if !dragActive { dragTargets = targets(for: item) }
+        if !dragActive {
+            dragTargets = targets(for: item)
+            dragStartEntries = host.entries()
+        }
         dragActive = true
         if trackBarDrop(item, event: event) || items.count < 2 { return }
         let inContent = content.convert(event.locationInWindow, from: nil)
@@ -356,10 +375,22 @@ final class TabStripView: NSVisualEffectView {
         // Autoscroll while dragging near the clipped edges.
         item.autoscroll(with: event)
         guard let fromIndex = items.firstIndex(where: { $0 === item }) else { return }
-        if case .reorder(let target) = layoutModel.dropTarget(forDragCenterX: Double(item.frame.midX)),
+        if case .reorder(let target) = dropTarget(for: item, pointerX: inContent.x),
            target != fromIndex {
             host.reorderTab(from: fromIndex, to: target)
         }
+    }
+
+    /// The pointer over a collapsed label targets that group (a dragged tab
+    /// is clamped inside the strip, so its center can never reach a label at
+    /// the trailing end); otherwise the tab's center picks the reorder slot.
+    private func dropTarget(for item: TabItemView, pointerX: CGFloat) -> TabStripDrop {
+        if let index = layoutModel.hitTest(x: Double(pointerX)),
+           case .label(let groupId) = layoutModel.segments[index],
+           app.tabGroups[groupId]?.collapsed == true {
+            return .appendToGroup(groupId)
+        }
+        return layoutModel.dropTarget(forDragCenterX: Double(item.frame.midX))
     }
 
     private func clearBarDrop() {
@@ -371,7 +402,9 @@ final class TabStripView: NSVisualEffectView {
         guard item === pressedItem else { return }
         pressedItem = nil
         let moving = dragActive ? dragTargets : targets(for: item)
+        let startEntries = dragStartEntries
         dragTargets = []
+        dragStartEntries = []
         // The drop is resolved again where the button came up, against the
         // bar as it is now (it may have moved, reflowed or gone since the
         // last drag event); the hover highlight is only a preview.
@@ -384,7 +417,8 @@ final class TabStripView: NSVisualEffectView {
         }
         let overStrip = bounds.contains(convert(event.locationInWindow, from: nil))
         // FR-67: where the dragged tab sits in the strip (before snapping).
-        let stripDrop = dragActive ? layoutModel.dropTarget(forDragCenterX: Double(item.frame.midX)) : nil
+        let stripDrop = dragActive
+            ? dropTarget(for: item, pointerX: content.convert(event.locationInWindow, from: nil).x) : nil
         clearBarDrop()
         if dragActive {
             dragActive = false
@@ -395,6 +429,9 @@ final class TabStripView: NSVisualEffectView {
                 if overStrip, !overBar, let stripDrop {
                     applyStripDrop(stripDrop, dragged: tab, moving: moving, in: host)
                 } else {
+                    // Not a strip drop: undo the live preview, then let a
+                    // bar drop (below) move tabs from the original order.
+                    host.applyGroupOrder(startEntries)
                     app.tabGroupsChanged(in: host)
                 }
             }
@@ -422,7 +459,8 @@ final class TabStripView: NSVisualEffectView {
         let entries: [TabGroupEntry]
         switch drop {
         case .appendToGroup(let groupId):
-            entries = TabGroupOrder.adding(ids, to: groupId, in: host.entries())
+            // The frozen drag order, not the live preview's.
+            entries = TabGroupOrder.appending(ids, to: groupId, in: host.entries())
         case .reorder:
             entries = ids.count > 1
                 ? TabGroupOrder.movingSelection(ids, anchor: dragged.tabId, in: host.entries())
@@ -515,7 +553,8 @@ final class TabStripView: NSVisualEffectView {
     /// press / drag / release path (released at `releasePoint`, default the
     /// drag point); returns what the workspace bar highlighted mid-drag.
     func probeDragTab(_ tabId: String, to windowPoint: NSPoint,
-                      releaseAt releasePoint: NSPoint? = nil) -> (chips: [String], newWorkspace: Bool)? {
+                      releaseAt releasePoint: NSPoint? = nil,
+                      via waypoints: [NSPoint] = []) -> (chips: [String], newWorkspace: Bool)? {
         guard let item = items.first(where: { $0.tab?.tabId == tabId }), let window else { return nil }
         let start = item.convert(NSPoint(x: item.bounds.midX, y: item.bounds.midY), to: nil)
         func event(_ type: NSEvent.EventType, _ point: NSPoint) -> NSEvent? {
@@ -528,6 +567,10 @@ final class TabStripView: NSVisualEffectView {
               let drag = event(.leftMouseDragged, windowPoint),
               let up = event(.leftMouseUp, releasePoint ?? windowPoint) else { return nil }
         itemPressed(item, event: down)
+        // Intermediate drag events (a live preview reorder on the way).
+        for point in waypoints {
+            if let step = event(.leftMouseDragged, point) { itemDragged(item, event: step) }
+        }
         itemDragged(item, event: drag)
         let seen = (chips: host?.workspaceBar?.probeDropTargetChipIds() ?? [],
                     newWorkspace: host?.workspaceBar?.isNewWorkspaceDropTarget ?? false)
@@ -636,6 +679,7 @@ final class TabStripView: NSVisualEffectView {
     }
     var probeAvailableWidth: CGFloat { scrollView.frame.width }
     func probeGroupLabelText(of groupId: String) -> String? { groupLabels[groupId]?.text }
+    func probeGroupLabelView(_ groupId: String) -> TabGroupLabelView? { groupLabels[groupId] }
     /// A group label's frame in this strip's coordinates.
     func probeGroupLabelFrame(of groupId: String) -> NSRect? {
         guard let view = groupLabels[groupId], !view.isHidden else { return nil }

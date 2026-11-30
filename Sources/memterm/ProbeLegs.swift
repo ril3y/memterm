@@ -516,6 +516,25 @@ extension MemtermAppDelegate {
             }))
 
         // ---------------------------------------------------------------
+        // FR-67 tab groups run in their OWN workspace so the default
+        // workspace's tabs, selection and shells (which later legs use) are
+        // left exactly as found.
+        // ---------------------------------------------------------------
+        var tgHome: String = StateStore.defaultWorkspaceId
+        var tgReturn: String = StateStore.defaultWorkspaceId
+        probe.addStateful(ProbeStep(
+            name: "tab-group-isolate", timeout: 10,
+            action: { [self] in
+                tgReturn = activeWorkspaceId
+                if let id = createWorkspace(named: "Tab Groups Probe") {
+                    tgHome = id
+                    switchToWorkspace(id)
+                }
+            },
+            condition: { [self] in
+                activeWorkspaceId == tgHome && keyHost()?.workspaceId == tgHome && keyHost()?.probeCrossfadeActive == false
+            }))
+        // ---------------------------------------------------------------
         // FR-67 tab groups: model, journal, and the close successor.
         // ---------------------------------------------------------------
         probe.addStateful(ProbeStep(
@@ -618,7 +637,7 @@ extension MemtermAppDelegate {
                 let bHidden = host.isHidden(host.tabs[1])
                 let cHidden = host.isHidden(host.tabs[2])
                 print("UIPROBE-TABGROUP-FOCUS selected=\(selected) second_selected=\(secondSelected) primary_is_first=\(primaryIsFirst) collapsed=\(group?.collapsed == true) b_hidden=\(bHidden) c_hidden=\(cHidden)")
-                switchToWorkspace(StateStore.defaultWorkspaceId)
+                switchToWorkspace(tgHome)
                 forgetWorkspace(id)
                 guard selected == "tg-c", secondSelected == "tg-e", primaryIsFirst,
                       group?.collapsed == true, bHidden, !cHidden else {
@@ -962,6 +981,8 @@ extension MemtermAppDelegate {
             assert: { [self] in
                 guard let host = keyHost() else { throw ProbeFailure("no key host") }
                 let strip = host.tabStrip!
+                let previouslySelected = host.selectedTab
+                defer { if let previouslySelected, host.tabs.contains(where: { $0 === previouslySelected }) { host.select(previouslySelected, revealing: false) } }
                 for tab in host.tabs where tab.tabGroupId != nil { tab.tabGroupId = nil }
                 tabGroupsChanged(in: host)
                 let (a, c, d) = (host.tabs[0], host.tabs[2], host.tabs[3])
@@ -985,6 +1006,8 @@ extension MemtermAppDelegate {
                     return
                 }
                 let strip = host.tabStrip!
+                let previouslySelected = host.selectedTab
+                defer { if let previouslySelected, host.tabs.contains(where: { $0 === previouslySelected }) { host.select(previouslySelected, revealing: false) } }
                 let (a, c) = (host.tabs[0], host.tabs[2])
                 strip.probeClickTab(a.tabId, modifiers: [])
                 strip.probeClickTab(c.tabId, modifiers: .command)
@@ -995,6 +1018,61 @@ extension MemtermAppDelegate {
                 print("UIPROBE-TABGROUP-OWNCHIP unchanged=\(before == after) same_workspace=\(a.workspaceId == c.workspaceId)")
                 guard before == after else { throw ProbeFailure("a release over the tab's own chip gathered or moved tabs") }
             }))
+        // Codex Task 7 review 2: a frozen multi-drag that crosses another
+        // selected tab and lands on a trailing collapsed label appends in the
+        // frozen order; a drag that previews a reorder and is released over
+        // its own chip restores the original order.
+        probe.addStateful(ProbeStep(
+            name: "tab-group-drop-frozen-order",
+            assert: { [self] in
+                guard let host = keyHost() else { throw ProbeFailure("no key host") }
+                try ensureTabs(6, in: host, label: "tab-group-drop-frozen-order")
+                let strip = host.tabStrip!
+                let previouslySelected = host.selectedTab
+                defer { if let previouslySelected, host.tabs.contains(where: { $0 === previouslySelected }) { host.select(previouslySelected, revealing: false) } }
+                for tab in host.tabs where tab.tabGroupId != nil { tab.tabGroupId = nil }
+                tabGroupsChanged(in: host)
+                let (a, c) = (host.tabs[0], host.tabs[2])
+                guard let g = createGroup(named: "Tail", from: [host.tabs[4], host.tabs[5]]) else { throw ProbeFailure("no group") }
+                strip.probeClickTab(host.tabs[1].tabId, modifiers: [])
+                setGroupCollapsed(g, true)
+                strip.probeClickTab(a.tabId, modifiers: [])
+                strip.probeClickTab(c.tabId, modifiers: .command)
+                strip.layoutSubtreeIfNeeded()
+                guard let cFrame = strip.probeItemFrameInWindow(of: c.tabId),
+                      let label = strip.probeLabelCenterInWindow(g) else { throw ProbeFailure("no frames") }
+                _ = strip.probeDragTab(a.tabId, to: label, via: [NSPoint(x: cFrame.maxX - 2, y: cFrame.midY)])
+                let members = host.tabs.filter { $0.tabGroupId == g }.map(\.tabId)
+                print("UIPROBE-TABGROUP-FROZENDROP tail=\(members.suffix(2) == [a.tabId, c.tabId]) members=\(members.count)")
+                guard members.suffix(2) == [a.tabId, c.tabId], members.count == 4 else {
+                    throw ProbeFailure("a frozen multi-drag onto a collapsed label did not append in the frozen order")
+                }
+                for tab in host.tabs where tab.tabGroupId != nil { tab.tabGroupId = nil }
+                tabGroupsChanged(in: host)
+            }))
+        probe.addStateful(ProbeStep(
+            name: "tab-group-invalid-release-restores",
+            assert: { [self] in
+                guard let host = keyHost(), let bar = host.workspaceBar, !bar.isHidden else {
+                    probe.skipLine(step: "tab-group-invalid-release-restores", reason: "workspace_bar=false")
+                    return
+                }
+                let strip = host.tabStrip!
+                let previouslySelected = host.selectedTab
+                defer { if let previouslySelected, host.tabs.contains(where: { $0 === previouslySelected }) { host.select(previouslySelected, revealing: false) } }
+                let (a, c, d) = (host.tabs[0], host.tabs[2], host.tabs[3])
+                strip.probeClickTab(a.tabId, modifiers: [])
+                strip.probeClickTab(c.tabId, modifiers: .command)
+                guard let dFrame = strip.probeItemFrameInWindow(of: d.tabId), let own = bar.probeChipView(a.workspaceId) else {
+                    throw ProbeFailure("no frames")
+                }
+                let before = host.entries()
+                _ = strip.probeDragTab(a.tabId, to: own.convert(NSPoint(x: own.bounds.midX, y: own.bounds.midY), to: nil),
+                                       via: [NSPoint(x: dFrame.maxX - 2, y: dFrame.midY)])
+                let restored = host.entries() == before
+                print("UIPROBE-TABGROUP-INVALIDRELEASE restored=\(restored)")
+                guard restored else { throw ProbeFailure("an own-chip release kept the drag's preview reorder") }
+            }))
         // The selection clears when a group holding selected tabs collapses,
         // on Esc, and on a workspace switch; Esc with no selection still
         // reaches the terminal.
@@ -1003,6 +1081,8 @@ extension MemtermAppDelegate {
             assert: { [self] in
                 guard let host = keyHost(), let window = host.window else { throw ProbeFailure("no key host") }
                 let strip = host.tabStrip!
+                let previouslySelected = host.selectedTab
+                defer { if let previouslySelected, host.tabs.contains(where: { $0 === previouslySelected }) { host.select(previouslySelected, revealing: false) } }
                 let (b, d) = (host.tabs[1], host.tabs[3])
                 guard let g = createGroup(named: "Clears", from: [b]) else { throw ProbeFailure("no group") }
                 strip.probeClickTab(b.tabId, modifiers: [])
@@ -1021,20 +1101,12 @@ extension MemtermAppDelegate {
                 probeSendKey(window, keyCode: 53, characters: "\u{1b}")
                 let escReachedTerminal = (pane?.probeInputBytes ?? 0) > bytesBefore
                 pane?.send(txt: "\u{03}")   // leave the shell's line editor clean
-                strip.probeClickTab(host.tabs[0].tabId, modifiers: [])
-                strip.probeClickTab(d.tabId, modifiers: .command)
-                var clearedBySwitch = false
-                if let other = createWorkspace(named: "Selection Probe") {
-                    switchToWorkspace(other)
-                    switchToWorkspace(StateStore.defaultWorkspaceId)
-                    clearedBySwitch = keyHost()?.tabStrip.probeSelection.isEmpty == true
-                    forgetWorkspace(other)
-                }
                 for tab in host.tabs where tab.tabGroupId != nil { tab.tabGroupId = nil }
                 tabGroupsChanged(in: host)
-                print("UIPROBE-TABGROUP-CLEARS spanning=\(spanning) collapse=\(clearedByCollapse) esc=\(clearedByEsc) esc_swallowed=\(escSwallowed) esc_reached_terminal=\(escReachedTerminal) switch=\(clearedBySwitch)")
-                guard spanning, clearedByCollapse, clearedByEsc, escSwallowed, escReachedTerminal, clearedBySwitch else {
-                    throw ProbeFailure("the selection did not clear on collapse / Esc / switch, or Esc stopped reaching the terminal")
+                print("UIPROBE-TABGROUP-CLEARS spanning=\(spanning) collapse=\(clearedByCollapse) esc=\(clearedByEsc) esc_swallowed=\(escSwallowed) esc_reached_terminal=\(escReachedTerminal)")
+                // The workspace-switch clear is tab-group-switch-clears-secondary.
+                guard spanning, clearedByCollapse, clearedByEsc, escSwallowed, escReachedTerminal else {
+                    throw ProbeFailure("the selection did not clear on collapse / Esc, or Esc stopped reaching the terminal")
                 }
             }))
 
@@ -1048,10 +1120,14 @@ extension MemtermAppDelegate {
                 let strip = host.tabStrip!
                 for tab in host.tabs where tab.tabGroupId != nil { tab.tabGroupId = nil }
                 tabGroupsChanged(in: host)
-                tg7Closing = [tg7Tabs[4], tg7Tabs[5]]
-                strip.probeClickTab(tg7Tabs[4].tabId, modifiers: [])
-                strip.probeClickTab(tg7Tabs[5].tabId, modifiers: .command)
-                guard let menu = strip.probeContextMenu(for: tg7Tabs[5].tabId),
+                try? ensureTabs(4, in: host, label: "tab-group-menu-multi-close")
+                // Picked fresh from this window (earlier legs may re-pair
+                // windows): the last tab, made active, plus its neighbour.
+                let last = host.tabs[host.tabs.count - 1], neighbour = host.tabs[host.tabs.count - 2]
+                tg7Closing = [neighbour, last]
+                strip.probeClickTab(last.tabId, modifiers: [])
+                strip.probeClickTab(neighbour.tabId, modifiers: .command)
+                guard let menu = strip.probeContextMenu(for: last.tabId),
                       let close = menu.items.first(where: { $0.title == "Close 2 Tabs" }),
                       let action = close.action else { return }
                 NSApp.sendAction(action, to: close.target, from: close)
@@ -1085,6 +1161,56 @@ extension MemtermAppDelegate {
                     host.select(previous, revealing: false)
                 }
             }))
+
+        // A workspace switch clears an unpaired secondary window's selection.
+        probe.addStateful(ProbeStep(
+            name: "tab-group-switch-clears-secondary", timeout: 10,
+            assert: { [self] in
+                guard let host = keyHost(), !isDropdownMode else {
+                    probe.skipLine(step: "tab-group-switch-clears-secondary", reason: "drop-down mode keeps one window")
+                    return
+                }
+                try ensureTabs(6, in: host, label: "tab-group-switch-clears-secondary")
+                let previous = host.selectedTab
+                let moved = [host.tabs[4], host.tabs[5]]
+                let secondary = makeHost(frame: nil)
+                for tab in moved { host.detach(tab); secondary.attach(tab, select: true) }
+                secondary.showWindow(nil)
+                secondary.tabStrip.probeClickTab(moved[0].tabId, modifiers: [])
+                secondary.tabStrip.probeClickTab(moved[1].tabId, modifiers: .command)
+                let selectedBefore = secondary.tabStrip.probeSelection.count
+                var cleared = false
+                if let other = createWorkspace(named: "Two To One Probe") {
+                    switchToWorkspace(other)
+                    switchToWorkspace(tgHome)
+                    // The switch may re-pair windows: read every strip that
+                    // holds the moved tabs now.
+                    cleared = moved.allSatisfy { $0.host?.tabStrip.probeSelection.isEmpty ?? true }
+                    forgetWorkspace(other)
+                }
+                // Back into one window, wherever the switch left them.
+                if let main = keyHost() ?? hosts.first(where: { !$0.tabs.isEmpty }) {
+                    for tab in moved where tab.host !== main {
+                        tab.host?.detach(tab)
+                        main.attach(tab, select: false)
+                    }
+                    if let previous, main.tabs.contains(where: { $0 === previous }) {
+                        main.select(previous, revealing: false)
+                    }
+                }
+                print("UIPROBE-TABGROUP-SWITCH2 selected_before=\(selectedBefore) secondary_cleared=\(cleared)")
+                guard selectedBefore == 2, cleared else {
+                    throw ProbeFailure("an unpaired secondary window kept its selection across a workspace switch")
+                }
+            }))
+
+        probe.addStateful(ProbeStep(
+            name: "tab-group-teardown", timeout: 10,
+            action: { [self] in
+                switchToWorkspace(tgReturn)
+                if tgHome != StateStore.defaultWorkspaceId { forgetWorkspace(tgHome) }
+            },
+            condition: { [self] in activeWorkspaceId == tgReturn && keyHost()?.probeCrossfadeActive == false }))
 
         // ---------------------------------------------------------------
         // Per-tab activity: output on an unselected tab → active → decays to
@@ -3137,7 +3263,7 @@ extension MemtermAppDelegate {
             },
             onFailure: {
                 guard let pane else { return }
-                print("UIPROBE-STALE-MOUSE mode=\(pane.getTerminal().mouseMode)")
+                print("UIPROBE-STALE-MOUSE mode=\(pane.getTerminal().mouseMode) host_tabs=\(pane.window.map { _ in "y" } ?? "nowindow") screen=\(String(decoding: pane.visibleScreenBytes().bytes, as: UTF8.self).replacingOccurrences(of: "\u{1b}", with: "^[").suffix(600))")
             }))
         probe.add(ProbeStep(
             name: "mouse-reporting-flag-clears", timeout: 10,
@@ -4909,6 +5035,44 @@ extension MemtermAppDelegate {
                 guard lastReachable else { throw ProbeFailure("the last agent in a short Agents column could not be scrolled to and clicked") }
             },
             onFailure: { diagnostics("blocked-failed"); cleanUp() }))
+
+        // FR-61/67: a blocked agent in a COLLAPSED group keeps its needs-you
+        // signal: the label shows the orange badge and pulses (pinned here),
+        // the alert stands, and selecting the agent's tab (the path a
+        // notification click takes: reveal → host.select) expands the group.
+        probe.addStateful(ProbeStep(
+            name: "tab-group-agent-blocked-visible",
+            assert: { [self] in
+                guard let tab = state.agentTab, let host = tab.host, let pane = agentPane() else {
+                    throw ProbeFailure("agent fixture lost")
+                }
+                let strip = host.tabStrip!
+                let previous = host.selectedTab
+                let other = host.tabs.first { $0 !== tab }
+                guard let other, let g = createGroup(named: "Agents", color: "#0a84ff", from: [tab]) else {
+                    throw ProbeFailure("needs another tab and a group")
+                }
+                host.select(other, revealing: false)
+                setGroupCollapsed(g, true)
+                strip.layoutSubtreeIfNeeded()
+                let hidden = !strip.probeSegments().contains(.tab(tabId: tab.tabId))
+                guard let label = strip.probeGroupLabelView(g) else { throw ProbeFailure("no label") }
+                let badge = label.badge
+                let pulsing = label.probePulseRunning || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                label.probePinPulse(1)
+                let orange = probeLayerBitmap(label).map { probeCountPixels($0, where: isOrange) } ?? 0
+                let alertStands = sink()?.entries.contains { $0.alert == .blocked && $0.paneId == pane.paneId } == true
+                host.select(tab)
+                let expanded = tabGroups[g]?.collapsed == false
+                print("UIPROBE-TABGROUP-AGENT hidden=\(hidden) label_badge=\(badge.rawValue) pulsing=\(pulsing) orange_px=\(orange) alert_stands=\(alertStands) reveal_expands=\(expanded)")
+                tab.tabGroupId = nil
+                tabGroupsChanged(in: host)
+                if let previous { host.select(previous, revealing: false) }
+                guard hidden, badge == .blocked, pulsing, orange >= 8, alertStands, expanded else {
+                    throw ProbeFailure("a collapsed group hid its blocked agent's signal")
+                }
+            },
+            onFailure: { diagnostics("group-blocked-failed"); cleanUp() }))
 
         // Done while unseen: green, a done alert, still counted on the Dock.
         probe.addStateful(ProbeStep(

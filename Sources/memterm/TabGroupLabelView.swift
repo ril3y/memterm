@@ -8,8 +8,17 @@ final class TabGroupLabelView: NSView {
     let groupId: String
     private unowned let app: MemtermAppDelegate
     private let label = NSTextField(labelWithString: "")
+    /// FR-61 on a collapsed group: its members' strongest agent state.
+    private let indicator = TabActivityIndicatorView()
+    private var labelLeading: NSLayoutConstraint!
+    private var labelAfterIndicator: NSLayoutConstraint!
     private var pressed = false
     private(set) var group: TabGroup?
+    private(set) var badge: AgentBadge = .none
+    /// Blocked pulse: 0…1 drives the orange ring's alpha. A probe can pin it.
+    private(set) var pulsePhase: Double = 1
+    private var pulseTimer: Timer?
+    private var pulsePinned = false
 
     init(app: MemtermAppDelegate, groupId: String) {
         self.app = app
@@ -22,8 +31,17 @@ final class TabGroupLabelView: NSView {
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
+        indicator.translatesAutoresizingMaskIntoConstraints = false
+        indicator.isHidden = true
+        addSubview(indicator)
+        labelLeading = label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8)
+        labelAfterIndicator = label.leadingAnchor.constraint(equalTo: indicator.trailingAnchor, constant: 2)
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            indicator.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            indicator.centerYAnchor.constraint(equalTo: centerYAnchor),
+            indicator.widthAnchor.constraint(equalToConstant: 14),
+            indicator.heightAnchor.constraint(equalToConstant: 14),
+            labelLeading,
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
@@ -34,8 +52,18 @@ final class TabGroupLabelView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(group: TabGroup, memberCount: Int) {
+    deinit { pulseTimer?.invalidate() }
+
+    func configure(group: TabGroup, memberCount: Int, badge memberBadge: AgentBadge = .none) {
         self.group = group
+        // Expanded, the member tabs show their own states.
+        badge = group.collapsed ? memberBadge : .none
+        let showsIndicator = badge != .none
+        indicator.isHidden = !showsIndicator
+        indicator.apply(state: .idle, agent: badge)
+        labelLeading.isActive = !showsIndicator
+        labelAfterIndicator.isActive = showsIndicator
+        updatePulse()
         let text = group.collapsed ? "\(group.name) ▸ \(memberCount)" : group.name
         label.stringValue = text
         let fill = MemtermAppDelegate.nsColor(hex: group.color)
@@ -47,7 +75,50 @@ final class TabGroupLabelView: NSView {
     }
 
     /// The width the label would like (clamped by the layout).
-    var fittingWidth: CGFloat { label.intrinsicContentSize.width + 16 }
+    var fittingWidth: CGFloat {
+        label.intrinsicContentSize.width + 16 + (indicator.isHidden ? 0 : 16)
+    }
+
+    /// A blocked agent in a collapsed group: the pill pulses an orange ring
+    /// (a steady ring under Reduce Motion).
+    private func updatePulse() {
+        let blocked = badge == .blocked
+        if blocked, !pulsePinned, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            if pulseTimer == nil {
+                let start = Date()
+                let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+                    let t = Date().timeIntervalSince(start)
+                    self?.pulsePhase = 0.5 + 0.5 * sin(2 * .pi * t)
+                    self?.applyRing()
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                pulseTimer = timer
+            }
+        } else {
+            pulseTimer?.invalidate()
+            pulseTimer = nil
+            if !pulsePinned { pulsePhase = 1 }
+        }
+        applyRing()
+    }
+
+    private func applyRing() {
+        guard badge == .blocked else {
+            layer?.borderWidth = 0
+            return
+        }
+        layer?.borderWidth = 2
+        layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.25 + 0.75 * pulsePhase).cgColor
+    }
+
+    /// MEMTERM_UI_PROBE: freezes the pulse at `phase` for a pixel check.
+    func probePinPulse(_ phase: Double) {
+        pulsePinned = true
+        pulsePhase = phase
+        updatePulse()
+    }
+
+    var probePulseRunning: Bool { pulseTimer != nil }
 
     var text: String { label.stringValue }
 

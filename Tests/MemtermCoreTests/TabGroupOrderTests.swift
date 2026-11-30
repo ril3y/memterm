@@ -190,3 +190,20 @@ final class TabGroupMoveTests: XCTestCase {
         XCTAssertEqual(TabGroupOrder.nextColor(presets: presets, used: ["#a", "#b", "#c"]), "#a", "wraps when all used")
     }
 }
+
+/// Task 7 review: a frozen multi-drag dropped on a collapsed label appends
+/// in the frozen order, whatever the live preview did.
+final class TabGroupAppendTests: XCTestCase {
+    private func e(_ specs: String...) -> [TabGroupEntry] {
+        specs.map { spec in
+            let parts = spec.split(separator: ":").map(String.init)
+            return TabGroupEntry(tabId: parts[0], groupId: parts.count > 1 ? parts[1] : nil)
+        }
+    }
+    func testAppendingKeepsTheGivenOrder() {
+        // The live preview left C before A; the frozen order is [A, C].
+        let out = TabGroupOrder.appending(["a", "c"], to: "g", in: e("b", "c", "a", "x:g", "y:g"))
+        XCTAssertEqual(out.map(\.tabId), ["b", "x", "y", "a", "c"])
+        XCTAssertEqual(out.map(\.groupId), [nil, "g", "g", "g", "g"])
+    }
+}

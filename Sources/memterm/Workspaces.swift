@@ -54,6 +54,10 @@ extension MemtermAppDelegate {
             focusWindows(ofWorkspace: id)
             return
         }
+        // FR-67: a real switch clears every strip's multi-selection, paired
+        // or not (an outgoing window hidden whole must not come back
+        // selected).
+        for host in hosts { host.tabStrip.clearSelection() }
         // Capture the outgoing workspace while its tabs are still presented.
         engine.flushSync()
         if target.isParked {

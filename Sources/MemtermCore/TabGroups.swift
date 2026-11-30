@@ -119,6 +119,21 @@ public enum TabGroupOrder {
         return normalized(rest, known: groupIds(rest))
     }
 
+    /// Like `adding`, but the tabs land in the GIVEN order (a frozen
+    /// multi-drag dropped on a collapsed label), at the end of the group.
+    public static func appending(_ orderedIds: [String], to groupId: String,
+                                 in entries: [TabGroupEntry]) -> [TabGroupEntry] {
+        let moving = Set(orderedIds)
+        let present = Set(entries.map(\.tabId))
+        let movers = orderedIds.filter { present.contains($0) }
+            .map { TabGroupEntry(tabId: $0, groupId: groupId) }
+        guard !movers.isEmpty else { return entries }
+        var rest = entries.filter { !moving.contains($0.tabId) }
+        let insertAt = (rest.lastIndex { $0.groupId == groupId }).map { $0 + 1 } ?? rest.count
+        rest.insert(contentsOf: movers, at: insertAt)
+        return normalized(rest, known: groupIds(rest))
+    }
+
     /// Ungroups `tabIds`; each lands immediately after its former group's
     /// remaining run.
     public static func removing(_ tabIds: [String], in entries: [TabGroupEntry]) -> [TabGroupEntry] {
