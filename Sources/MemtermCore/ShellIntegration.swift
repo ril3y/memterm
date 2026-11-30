@@ -256,7 +256,10 @@ public enum ShellIntegration {
         add-zsh-hook -d precmd _memterm_seed
         [[ -s "$_memterm_hist_file" ]] && builtin fc -R "$_memterm_hist_file" 2>/dev/null
       }
-      _memterm_precmd() { printf '\\e]133;D\\a\\e]133;A\\a' }
+      # Mouse/focus reporting off before each prompt: a program that died
+      # with it on (an SSH drop mid-tmux) would otherwise have every mouse
+      # move typed into this shell. PromptModeReset (founder bug 2026-11-30).
+      _memterm_precmd() { printf '\\e]133;D\\a\(PromptModeReset.zshPrintfFormat)\\e]133;A\\a' }
       _memterm_report_cwd() { printf '\\e]7;file://%s%s\\a' "${HOST:-localhost}" "${PWD// /%20}" }
       add-zsh-hook preexec _memterm_preexec
       add-zsh-hook precmd _memterm_seed

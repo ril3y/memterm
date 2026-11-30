@@ -196,6 +196,23 @@ final class ShellIntegrationZshTests: XCTestCase {
         XCTAssertTrue(out.contains("\u{1b}]7;file://"), "OSC 7 missing")
     }
 
+    // MARK: stale mouse/focus reporting (founder bug 2026-11-30)
+
+    /// A program that dies with mouse reporting on (an SSH drop mid-tmux)
+    /// leaves every mouse move typed into the shell. memterm's own precmd
+    /// prints the reset in the shell's output stream, right before its 133;A,
+    /// so it is ordered with the output and comes only from this local shell.
+    func testPrecmdResetsMouseAndFocusReportingBeforeThePromptMark() throws {
+        try write(".zshrc", "PROMPT='%~ ❯ '\n")
+        let out = try runZsh(input: ": one\nexit\n")
+        XCTAssertTrue(out.contains(PromptModeReset.sequence + "\u{1b}]133;A"),
+                      "reset immediately precedes every prompt mark: \(out.debugDescription.prefix(400))")
+        let marks = out.components(separatedBy: "\u{1b}]133;A").count - 1
+        let resets = out.components(separatedBy: PromptModeReset.sequence).count - 1
+        XCTAssertGreaterThanOrEqual(marks, 2, "two prompts drawn")
+        XCTAssertEqual(resets, marks, "one reset per prompt")
+    }
+
     // MARK: /etc/zshrc HISTFILE hijack repair (wrapper v2)
 
     /// Whether this machine's /etc/zshrc applies the stock macOS default

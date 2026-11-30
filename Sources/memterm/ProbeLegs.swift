@@ -2514,10 +2514,18 @@ extension MemtermAppDelegate {
 
         // The derived-flag contract both ways: an app enabling mouse tracking
         // gets its events (allowMouseReporting flips on), and turning it off
-        // restores feed-time selection preservation.
+        // restores feed-time selection preservation. The `sleep` keeps a
+        // program in the foreground while this is checked: the shell's next
+        // prompt turns mouse reporting off (stale-mouse-mode-reset-at-prompt).
+        // The same output chunk carries the prompt reset, then an enable,
+        // then a foreign OSC 133;A: the later enable must win (byte order),
+        // and a 133;A printed by a program must not reset anything (only
+        // memterm's own precmd does).
         probe.add(ProbeStep(
             name: "mouse-reporting-flag-syncs", timeout: 10,
-            action: { pane?.send(txt: "printf '\\e[?1000h'; echo mr-on\r") },
+            action: {
+                pane?.send(txt: "printf '\(PromptModeReset.zshPrintfFormat)\\e[?1000h\\e]133;A\\a'; echo mr-on; sleep 2\r")
+            },
             condition: { [self] in
                 guard let pane else { return false }
                 return probeAbsoluteRow(of: "mr-on", in: pane) != nil
@@ -2531,9 +2539,38 @@ extension MemtermAppDelegate {
                     throw ProbeFailure("allowMouseReporting not restored for a mouse-tracking app")
                 }
             }))
+        // A program that turns on any-event SGR mouse and focus reporting,
+        // then exits without turning them off (an SSH session dropping
+        // mid-tmux). Once the prompt is back, a mouse move must not be typed
+        // into the shell as `35;210;1M`: the prompt resets those modes.
+        probe.add(ProbeStep(
+            name: "stale-mouse-mode-reset-at-prompt", timeout: 15,
+            action: { pane?.send(txt: "printf '\\e[?1003h\\e[?1006h\\e[?1004h'; echo stale-on\r") },
+            condition: { [self] in
+                guard let pane else { return false }
+                return probeAbsoluteRow(of: "stale-on", in: pane) != nil && pane.getTerminal().mouseMode == .off
+            },
+            assert: {
+                guard let pane else { throw ProbeFailure("pane lost") }
+                let t = pane.getTerminal()
+                // Focus reporting is internal to SwiftTerm: observe it. A
+                // focus change sends ESC[I to the shell only while 1004 is on.
+                let before = pane.probeInputBytes
+                t.setTerminalFocus(true)
+                let focusBytes = pane.probeInputBytes - before
+                print("UIPROBE-STALE-MOUSE mode_off=\(t.mouseMode == .off) focus_bytes=\(focusBytes) allow=\(pane.allowMouseReporting)")
+                guard focusBytes == 0 else { throw ProbeFailure("focus reporting left on after the prompt returned (\(focusBytes) bytes)") }
+                guard !pane.allowMouseReporting else {
+                    throw ProbeFailure("allowMouseReporting still on after the prompt reset mouse mode")
+                }
+            },
+            onFailure: {
+                guard let pane else { return }
+                print("UIPROBE-STALE-MOUSE mode=\(pane.getTerminal().mouseMode)")
+            }))
         probe.add(ProbeStep(
             name: "mouse-reporting-flag-clears", timeout: 10,
-            action: { pane?.send(txt: "printf '\\e[?1000l'; echo mr-off\r") },
+            action: { pane?.send(txt: "printf '\\e[?1000h\\e[?1000l'; echo mr-off\r") },
             condition: { [self] in
                 guard let pane else { return false }
                 return probeAbsoluteRow(of: "mr-off", in: pane) != nil
