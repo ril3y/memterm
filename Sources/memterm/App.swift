@@ -286,6 +286,7 @@ func runApp(mode: RunMode, smoke: SmokeRun? = nil) {
     // Quiet mode (TESTING.md §2.5): probes must be cheap to run on every
     // commit — screen-stealing is why gates get skipped. Accessory policy, no
     // dock bounce, no focus theft; MEMTERM_PROBE_VISIBLE=1 restores .regular.
+    if ProbeSupport.quiet { ProbeSupport.recordFrontmostAtLaunch() }
     app.setActivationPolicy(ProbeSupport.quiet ? .accessory : .regular)
     installAppIcon()
     let delegate: NSApplicationDelegate = mode == .interactive

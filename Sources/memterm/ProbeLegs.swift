@@ -6361,12 +6361,16 @@ extension MemtermAppDelegate {
     func addQuietDeactivateStep(_ probe: ProbeRunner, before name: String) {
         probe.add(ProbeStep(
             name: "\(name)-deactivate", timeout: 5,
-            action: { if ProbeSupport.quiet, NSApp.isActive { NSApp.deactivate() } },
-            condition: { !ProbeSupport.quiet || !NSApp.isActive },
+            action: { ProbeSupport.giveUpActivation() },
+            condition: {
+                guard ProbeSupport.quiet, NSApp.isActive else { return true }
+                ProbeSupport.giveUpActivation()   // retried, throttled to 0.5 s
+                return false
+            },
             assert: {},
             onFailure: {
                 let front = NSWorkspace.shared.frontmostApplication
-                print("UIPROBE-ACTIVATION self_pid=\(ProcessInfo.processInfo.processIdentifier) self_bundle=\(Bundle.main.bundleIdentifier ?? "nil") front_pid=\(front?.processIdentifier ?? -1) front_bundle=\(front?.bundleIdentifier ?? "nil") is_active=\(NSApp.isActive) key_window=\(NSApp.keyWindow != nil)")
+                print("UIPROBE-ACTIVATION launch_front=\(ProbeSupport.frontmostAtLaunch?.bundleIdentifier ?? "nil"):\(ProbeSupport.frontmostAtLaunch?.processIdentifier ?? -1) self_pid=\(ProcessInfo.processInfo.processIdentifier) self_bundle=\(Bundle.main.bundleIdentifier ?? "nil") front_pid=\(front?.processIdentifier ?? -1) front_bundle=\(front?.bundleIdentifier ?? "nil") is_active=\(NSApp.isActive) key_window=\(NSApp.keyWindow != nil)")
             }))
     }
 
@@ -6385,7 +6389,7 @@ extension MemtermAppDelegate {
         // Quiet runs must exercise the INACTIVE-window first click (the
         // founder's case). macOS can hand activation to this offscreen app
         // when another app closes; give it back before clicking.
-        if ProbeSupport.quiet, NSApp.isActive { NSApp.deactivate() }
+        ProbeSupport.giveUpActivation()
         let ids = strip.probeTabIds()
         let targets = ids.filter { $0 != host.selectedTab?.tabId }.prefix(2)
         guard targets.count == 2 else { throw ProbeFailure("\(label): needs 3+ tabs (have \(ids.count))") }

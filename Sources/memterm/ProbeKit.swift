@@ -69,6 +69,40 @@ enum ProbeSupport {
     /// windows. True for probe AND smoke unless MEMTERM_PROBE_VISIBLE=1.
     static var quiet: Bool { (isUIProbe || isSmoke) && !visible }
 
+    /// The app that was frontmost when this quiet run launched (whoever was
+    /// using the Mac), so focus can be handed back to it.
+    private(set) static var frontmostAtLaunch: NSRunningApplication?
+    private static var lastYield: Date?
+
+    static func recordFrontmostAtLaunch() {
+        let front = NSWorkspace.shared.frontmostApplication
+        if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier { frontmostAtLaunch = front }
+    }
+
+    /// macOS can hand activation to this offscreen accessory app (when
+    /// another app closes, for one). A bare `NSApp.deactivate()` only works
+    /// if the system picks a successor, and under macOS 14 cooperative
+    /// activation it often picks none, so the app stays active. Yield
+    /// explicitly to the app that was frontmost at launch (Finder when that
+    /// one is gone), then deactivate. At most every 0.5 s, so a condition
+    /// polled every 50 ms can retry without thrashing activation.
+    static func giveUpActivation() {
+        guard quiet, NSApp.isActive else { return }
+        if let last = lastYield, Date().timeIntervalSince(last) < 0.5 { return }
+        lastYield = Date()
+        let me = ProcessInfo.processInfo.processIdentifier
+        let candidates = [frontmostAtLaunch]
+            + [NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first]
+        if let target = candidates.compactMap({ $0 }).first(where: { !$0.isTerminated && $0.processIdentifier != me }) {
+            NSApp.yieldActivation(to: target)
+            target.activate()
+            print("UIPROBE-YIELD to=\(target.bundleIdentifier ?? "nil"):\(target.processIdentifier)")
+        } else {
+            print("UIPROBE-YIELD to=none")
+        }
+        NSApp.deactivate()
+    }
+
     /// Where failure screenshots / bitmaps land.
     static var outDir: URL {
         if let dir = ProcessInfo.processInfo.environment["MEMTERM_PROBE_OUT"],
