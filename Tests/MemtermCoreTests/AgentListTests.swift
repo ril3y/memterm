@@ -36,3 +36,15 @@ final class AgentListTests: XCTestCase {
                        "codex — tab x (ws0) · needs you")
     }
 }
+
+/// Codex review: with no agents, toggling agent status must still change
+/// what Window > Agents says, in both directions.
+final class AgentListPublishedStateTests: XCTestCase {
+    func testStatusToggleWithEmptyListRepublishes() {
+        let on = AgentList.Published(entries: [], statusOn: true)
+        let off = AgentList.Published(entries: [], statusOn: false)
+        XCTAssertNotEqual(on, off)
+        XCTAssertEqual(AgentList.emptyMenuTitle(statusOn: true), "No agents running")
+        XCTAssertEqual(AgentList.emptyMenuTitle(statusOn: false), "Agent status is off (Settings)")
+    }
+}

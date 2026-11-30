@@ -24,6 +24,22 @@ public struct AgentListEntry: Equatable, Sendable {
 }
 
 public enum AgentList {
+    /// What was last shown: the entries and whether agent status was on (the
+    /// empty menu's text depends on it), so a toggle with no agents still
+    /// republishes.
+    public struct Published: Equatable, Sendable {
+        public let entries: [AgentListEntry]
+        public let statusOn: Bool
+        public init(entries: [AgentListEntry], statusOn: Bool) {
+            self.entries = entries
+            self.statusOn = statusOn
+        }
+    }
+
+    public static func emptyMenuTitle(statusOn: Bool) -> String {
+        statusOn ? "No agents running" : "Agent status is off (Settings)"
+    }
+
     /// Needs you (blocked), then finished, then working, then idle; within a
     /// state, workspace order then tab order.
     public static func ordered(_ entries: [AgentListEntry]) -> [AgentListEntry] {

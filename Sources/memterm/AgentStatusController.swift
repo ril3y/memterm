@@ -296,7 +296,7 @@ final class AgentStatusController {
 
     // MARK: - Agents list (sidebar section + Window ▸ Agents)
 
-    private var shownList: [AgentListEntry]?
+    private var shownList: AgentList.Published?
 
     /// Every agent pane across workspaces, needs-you first.
     func listEntries() -> [AgentListEntry] {
@@ -329,20 +329,21 @@ final class AgentStatusController {
     }
 
     /// The list as last published (a new window starts from it).
-    var currentList: [AgentListEntry] { shownList ?? [] }
+    var currentList: [AgentListEntry] { shownList?.entries ?? [] }
 
     /// Pushes the list to every host and rebuilds Window ▸ Agents, only when
     /// it changed (agents start/stop, states move, tabs rename).
     func publishList() {
         let entries = listEntries()
-        guard entries != shownList else { return }
-        shownList = entries
+        let published = AgentList.Published(entries: entries, statusOn: app.config.agentsStatus)
+        guard published != shownList else { return }
+        shownList = published
         for host in app.hosts { host.refreshAgentList(entries) }
         let menu = app.agentsMenu
         menu.removeAllItems()
         if entries.isEmpty {
-            let none = NSMenuItem(title: app.config.agentsStatus ? "No agents running"
-                                    : "Agent status is off (Settings)", action: nil, keyEquivalent: "")
+            let none = NSMenuItem(title: AgentList.emptyMenuTitle(statusOn: published.statusOn),
+                                  action: nil, keyEquivalent: "")
             none.isEnabled = false
             menu.addItem(none)
         }
