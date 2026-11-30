@@ -99,3 +99,39 @@ final class TabGroupOrderTests: XCTestCase {
         }
     }
 }
+
+/// Task 5 review: one group id must never be drawn in two windows, and a tab
+/// can only belong to a group of its own workspace.
+final class TabGroupRepairTests: XCTestCase {
+    private func g(_ id: String, _ ws: String) -> (String, TabGroup) {
+        (id, TabGroup(id: id, workspaceId: ws, name: id, color: "#888888"))
+    }
+    private func w(_ ws: String, _ specs: String...) -> TabGroupWindow {
+        TabGroupWindow(workspaceId: ws, entries: specs.map { spec in
+            let parts = spec.split(separator: ":").map(String.init)
+            return TabGroupEntry(tabId: parts[0], groupId: parts.count > 1 ? parts[1] : nil)
+        })
+    }
+    private func ids(_ windows: [[TabGroupEntry]]) -> [[String]] {
+        windows.map { $0.map { e in e.groupId.map { "\(e.tabId):\($0)" } ?? e.tabId } }
+    }
+
+    func testTheFirstWindowOfTheOwningWorkspaceKeepsAGroupSeenTwice() {
+        let groups = Dictionary(uniqueKeysWithValues: [g("G", "A")])
+        let out = TabGroupOrder.repairedAcrossWindows([w("A", "a:G", "b:G"), w("A", "c:G")], groups: groups)
+        XCTAssertEqual(ids(out), [["a:G", "b:G"], ["c"]])
+    }
+
+    func testAWrongWorkspaceWindowFirstCannotStealTheGroup() {
+        // A's window comes first with a stale reference to B's G.
+        let groups = Dictionary(uniqueKeysWithValues: [g("G", "B")])
+        let out = TabGroupOrder.repairedAcrossWindows([w("A", "x:G"), w("B", "b1:G", "b2:G")], groups: groups)
+        XCTAssertEqual(ids(out), [["x"], ["b1:G", "b2:G"]], "B keeps its legitimate group")
+    }
+
+    func testUnknownGroupsAreUngroupedAndEachWindowIsContiguous() {
+        let groups = Dictionary(uniqueKeysWithValues: [g("G", "A")])
+        let out = TabGroupOrder.repairedAcrossWindows([w("A", "a:G", "b", "c:G", "d:gone")], groups: groups)
+        XCTAssertEqual(ids(out), [["a:G", "c:G", "b", "d"]])
+    }
+}

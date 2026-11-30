@@ -155,9 +155,13 @@ public struct TabRestore {
     public var color: String?
     /// FR-67: see TabSnap.groupId.
     public var groupId: String?
+    /// The tab's journaled id. Live tabs get fresh ids each launch; this maps
+    /// the window's saved focused tab onto the restored one.
+    public var id: String?
 
     public init(title: String, tree: SplitNode, panes: [String: PaneRestore],
-                color: String? = nil, groupId: String? = nil) {
+                color: String? = nil, groupId: String? = nil, id: String? = nil) {
+        self.id = id
         self.title = title
         self.tree = tree
         self.panes = panes
@@ -1384,7 +1388,7 @@ public final class StateStore {
                 tabsByWindow[windowId, default: []].append(
                     TabRestore(title: column(stmt, 2) ?? "", tree: tree,
                                panes: panesByTab[id] ?? [:], color: column(stmt, 4),
-                               groupId: column(stmt, 5)))
+                               groupId: column(stmt, 5), id: id))
             }
 
             var windows: [WindowRestore] = []

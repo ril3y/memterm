@@ -653,7 +653,9 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
                 let controller = TerminalWindowController(app: self, workspaceId: workspaceId,
                                                           restoredTab: tab)
                 controllers.append(controller)
-                let focus = controller.tabId == win.focusedTab
+                // Live tab ids are fresh each launch: the saved focus maps
+                // through the journaled id (FR-67 review; it never matched).
+                let focus = tab.id != nil && tab.id == win.focusedTab
                 host.attach(controller, select: focus)
                 if focus { focusedInHost = true }
             }
@@ -730,6 +732,9 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     func hostClosed(_ host: WindowHostController) {
         hosts.removeAll { $0 === host }
         if lastFocusedHost === host { lastFocusedHost = nil }
+        // FR-67: a traffic-light close tears every tab down without the
+        // per-tab close path; its emptied groups go after the batch.
+        pruneTabGroups()
     }
 
     func keyHost() -> WindowHostController? {
@@ -833,8 +838,15 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     /// prunes groups with no tab left anywhere, redraws and saves.
     func tabGroupsChanged(in host: WindowHostController?) {
         if let host {
-            host.applyGroupOrder(TabGroupOrder.normalized(host.entries(), known: Set(tabGroups.keys)))
+            // Only the host's own workspace's groups are valid there.
+            let known = Set(tabGroups.values.filter { $0.workspaceId == host.workspaceId }.map(\.id))
+            host.applyGroupOrder(TabGroupOrder.normalized(host.entries(), known: known))
         }
+        pruneTabGroups()
+    }
+
+    /// Drops groups with no live tab anywhere, redraws and saves.
+    func pruneTabGroups() {
         let live = Set(controllers.compactMap(\.tabGroupId))
         tabGroups = tabGroups.filter { live.contains($0.key) }
         for h in hosts { h.tabStrip.reload() }
@@ -853,18 +865,12 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     /// several hosts, the first host keeps it and the others' tabs are
     /// ungrouped (never one group drawn twice).
     func repairGroupsAcrossHosts() {
-        var owner: [String: ObjectIdentifier] = [:]
-        for host in hosts {
-            for tab in host.tabs {
-                guard let g = tab.tabGroupId else { continue }
-                if let first = owner[g], first != ObjectIdentifier(host) {
-                    tab.tabGroupId = nil
-                } else {
-                    owner[g] = ObjectIdentifier(host)
-                }
-            }
-        }
-        for host in hosts { tabGroupsChanged(in: host) }
+        let windows = hosts.filter { !$0.tabs.isEmpty }
+        let repaired = TabGroupOrder.repairedAcrossWindows(
+            windows.map { TabGroupWindow(workspaceId: $0.workspaceId ?? "", entries: $0.entries()) },
+            groups: tabGroups)
+        for (host, entries) in zip(windows, repaired) { host.applyGroupOrder(entries) }
+        pruneTabGroups()
     }
 
     @objc func moveTabToNewWindowAction(_ sender: Any?) {

@@ -573,6 +573,91 @@ extension MemtermAppDelegate {
                 }
             }))
 
+        // Task 5 review: the restore pipeline brings back a collapsed group
+        // with its NON-first member selected and still showing.
+        var focusWorkspace: String?
+        probe.addStateful(ProbeStep(
+            name: "tab-group-restore-focus", timeout: 15,
+            action: { [self] in
+                guard let engine = memory, let id = createWorkspace(named: "Group Focus Probe") else { return }
+                focusWorkspace = id
+                let wid = "tgf-\(UUID().uuidString.prefix(8))"
+                func tab(_ t: String, group: String?) -> TabSnap {
+                    TabSnap(id: "\(wid)-\(t)", title: "tg-\(t)", tree: .pane("\(wid)-\(t)-p"),
+                            panes: [PaneSnap(id: "\(wid)-\(t)-p", shell: nil, cwd: NSTemporaryDirectory(), cwdSource: nil)],
+                            groupId: group)
+                }
+                let groupId = "\(wid)-g"
+                engine.store.saveTopology(
+                    [WindowSnap(id: wid, frame: "100,100,900,600", focusedTab: "\(wid)-c",
+                                tabs: [tab("a", group: nil), tab("b", group: groupId), tab("c", group: groupId)],
+                                workspaceId: id)],
+                    groups: [TabGroup(id: groupId, workspaceId: id, name: "Focus", color: "#ff9f0a", collapsed: true)],
+                    forWorkspaces: [id])
+                engine.store.barrier()
+                switchToWorkspace(id)
+            },
+            condition: { [self] in
+                guard let id = focusWorkspace else { return false }
+                return activeWorkspaceId == id && hosts.contains { $0.workspaceId == id && $0.tabs.count == 3 }
+            },
+            assert: { [self] in
+                guard let id = focusWorkspace, let host = hosts.first(where: { $0.workspaceId == id }) else {
+                    throw ProbeFailure("focus workspace lost")
+                }
+                let selected = host.selectedTab?.displayTitle ?? "nil"
+                let group = host.tabs.compactMap(\.tabGroupId).first.flatMap { tabGroups[$0] }
+                let bHidden = host.isHidden(host.tabs[1])
+                let cHidden = host.isHidden(host.tabs[2])
+                print("UIPROBE-TABGROUP-FOCUS selected=\(selected) collapsed=\(group?.collapsed == true) b_hidden=\(bHidden) c_hidden=\(cHidden)")
+                switchToWorkspace(StateStore.defaultWorkspaceId)
+                forgetWorkspace(id)
+                guard selected == "tg-c", group?.collapsed == true, bHidden, !cHidden else {
+                    throw ProbeFailure("restore lost the selected member of a collapsed group (selected \(selected))")
+                }
+            }))
+        // Task 5 review: closing a whole window (traffic light) prunes its
+        // groups and leaves the other window's groups and the journal's
+        // other-workspace rows alone.
+        probe.addStateful(ProbeStep(
+            name: "tab-group-window-close-prunes", timeout: 10,
+            assert: { [self] in
+                guard let host = keyHost(), let engine = memory else { throw ProbeFailure("no key host") }
+                try ensureTabs(3, in: host, label: "tab-group-window-close-prunes")
+                let ws = host.tabs[0].workspaceId
+                engine.flushSync()
+                let otherRowsBefore = engine.store.loadTabGroups().filter { $0.workspaceId != ws }
+                let keep = "probe-keep-\(UUID().uuidString.prefix(8))"
+                let gone = "probe-gone-\(UUID().uuidString.prefix(8))"
+                let moved = host.tabs.last!
+                host.detach(moved)
+                let fresh = makeHost(frame: nil)
+                fresh.attach(moved, select: true)
+                // Groups are created after the move: a detach prunes groups
+                // with no live tab, which would drop a group made earlier.
+                tabGroups[keep] = TabGroup(id: keep, workspaceId: ws, name: "Keep", color: "#30d158")
+                tabGroups[gone] = TabGroup(id: gone, workspaceId: ws, name: "Gone", color: "#ff453a")
+                host.applyGroupOrder(TabGroupOrder.adding([host.tabs[0].tabId], to: keep, in: host.entries()))
+                moved.tabGroupId = gone
+                tabGroupsChanged(in: fresh)
+                let groupedBeforeClose = tabGroups[gone] != nil && moved.tabGroupId == gone
+                let window = fresh.window
+                window?.close()
+                let closed = window != nil && !hosts.contains { $0 === fresh }
+                engine.flushSync()
+                let savedIds = Set(engine.store.loadTabGroups().map(\.id))
+                let otherRowsAfter = engine.store.loadTabGroups().filter { $0.workspaceId != ws }
+                let pruned = tabGroups[gone] == nil && !savedIds.contains(gone)
+                let kept = tabGroups[keep] != nil && savedIds.contains(keep)
+                let othersIntact = otherRowsAfter == otherRowsBefore
+                print("UIPROBE-TABGROUP-WINCLOSE grouped_before=\(groupedBeforeClose) closed=\(closed) pruned=\(pruned) kept=\(kept) other_workspace_rows_intact=\(othersIntact)")
+                for tab in host.tabs where tab.tabGroupId == keep { tab.tabGroupId = nil }
+                tabGroupsChanged(in: host)
+                guard groupedBeforeClose, closed, pruned, kept, othersIntact else {
+                    throw ProbeFailure("closing a grouped window did not prune its group (or touched another group)")
+                }
+            }))
+
         // ---------------------------------------------------------------
         // Per-tab activity: output on an unselected tab → active → decays to
         // unseen → clears on select. Condition-driven now (the old fixed

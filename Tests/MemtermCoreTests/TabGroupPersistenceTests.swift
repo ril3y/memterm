@@ -158,3 +158,18 @@ final class TabGroupPersistenceTests: XCTestCase {
         XCTAssertEqual(StateStore(url: dbURL).loadTabGroups(), [])
     }
 }
+
+extension TabGroupPersistenceTests {
+    /// Task 5 review: the restore pipeline maps the saved focused tab by its
+    /// saved id, so TabRestore must carry it.
+    func testRestoredTabsCarryTheirSavedIds() {
+        let store = StateStore(url: dbURL)
+        store.saveTopology([WindowSnap(id: "w1", frame: "0,0,800,600", focusedTab: "c",
+                                       tabs: [tab("a"), tab("b", group: "g1"), tab("c", group: "g1")])],
+                           groups: [group("g1", collapsed: true)], forWorkspaces: nil)
+        store.barrier()
+        let win = store.loadState()[0]
+        XCTAssertEqual(win.tabs.map(\.id), ["a", "b", "c"])
+        XCTAssertEqual(win.focusedTab, "c")
+    }
+}

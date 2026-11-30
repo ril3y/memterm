@@ -31,7 +31,46 @@ public struct TabGroupEntry: Equatable, Sendable {
     }
 }
 
+/// One window's tabs, for the cross-window repair.
+public struct TabGroupWindow: Equatable, Sendable {
+    public var workspaceId: String
+    public var entries: [TabGroupEntry]
+
+    public init(workspaceId: String, entries: [TabGroupEntry]) {
+        self.workspaceId = workspaceId
+        self.entries = entries
+    }
+}
+
 public enum TabGroupOrder {
+    /// Restore / merge repair across windows: a tab keeps a group only if
+    /// the group exists and belongs to the tab's own workspace; then the
+    /// first window holding a group keeps it and later windows' tabs are
+    /// ungrouped (one group is never drawn twice). Each window comes back
+    /// contiguous.
+    public static func repairedAcrossWindows(_ windows: [TabGroupWindow],
+                                             groups: [String: TabGroup]) -> [[TabGroupEntry]] {
+        var owner: [String: Int] = [:]
+        return windows.enumerated().map { index, window in
+            let known = Set(groups.values.filter { $0.workspaceId == window.workspaceId }.map(\.id))
+            var entries = window.entries.map { entry -> TabGroupEntry in
+                guard let g = entry.groupId, known.contains(g) else {
+                    return TabGroupEntry(tabId: entry.tabId, groupId: nil)
+                }
+                return entry
+            }
+            for i in entries.indices {
+                guard let g = entries[i].groupId else { continue }
+                if let first = owner[g], first != index {
+                    entries[i].groupId = nil
+                } else {
+                    owner[g] = index
+                }
+            }
+            return normalized(entries, known: known)
+        }
+    }
+
     /// Ungroups any tab whose group is not in `known`, then gathers each
     /// group's members to the position of its first member (relative order
     /// kept). The repair applied on restore and after every mutation.
