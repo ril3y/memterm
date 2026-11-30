@@ -667,6 +667,118 @@ extension MemtermAppDelegate {
                 }
             }))
 
+        // FR-67 strip: a workspace with no groups lays out exactly as before.
+        probe.add(ProbeStep(
+            name: "tab-group-no-groups-parity",
+            assert: { [self] in
+                guard let host = keyHost() else { throw ProbeFailure("no key host") }
+                try ensureTabs(3, in: host, label: "tab-group-no-groups-parity")
+                guard host.tabs.allSatisfy({ $0.tabGroupId == nil }) else {
+                    throw ProbeFailure("parity leg needs a strip with no groups")
+                }
+                let strip = host.tabStrip!
+                strip.layoutSubtreeIfNeeded()
+                let old = TabStripLayout(available: Double(strip.probeAvailableWidth), count: host.tabs.count)
+                var worst = 0.0
+                for (i, tab) in host.tabs.enumerated() {
+                    guard let frame = strip.probeItemFrame(of: tab.tabId) else { throw ProbeFailure("tab \(i) has no frame") }
+                    worst = max(worst, abs(Double(frame.minX) - old.xOrigin(of: i)), abs(Double(frame.width) - old.tabWidth))
+                }
+                print("UIPROBE-TABGROUP-PARITY tabs=\(host.tabs.count) worst_delta=\(worst) labels=\(strip.probeSegments().filter { if case .label = $0 { return true } else { return false } }.count)")
+                guard worst < 0.5 else { throw ProbeFailure("no-groups strip moved by \(worst)pt") }
+            }))
+        // Click a label to collapse/expand; hidden tabs keep their processes;
+        // the pill is drawn in the group color.
+        probe.addStateful(ProbeStep(
+            name: "tab-group-collapse-click",
+            assert: { [self] in
+                guard let host = keyHost() else { throw ProbeFailure("no key host") }
+                try ensureTabs(4, in: host, label: "tab-group-collapse-click")
+                let strip = host.tabStrip!
+                let previouslySelected = host.selectedTab
+                defer { if let previouslySelected { host.select(previouslySelected, revealing: false) } }
+                host.select(host.tabs[0], revealing: false)
+                let members = [host.tabs[1], host.tabs[2]]
+                let pidsBefore = members.flatMap { $0.allPanes().map { $0.process.shellPid } }
+                let id = "probe-click-\(UUID().uuidString.prefix(8))"
+                tabGroups[id] = TabGroup(id: id, workspaceId: host.tabs[0].workspaceId,
+                                         name: "Click", color: "#ff9f0a", collapsed: false)
+                host.applyGroupOrder(TabGroupOrder.adding(members.map(\.tabId), to: id, in: host.entries()))
+                tabGroupsChanged(in: host)
+                strip.layoutSubtreeIfNeeded()
+                strip.probeClickLabel(id)
+                strip.layoutSubtreeIfNeeded()
+                let segs = strip.probeSegments()
+                let hiddenGone = members.allSatisfy { m in !segs.contains(.tab(tabId: m.tabId)) }
+                let text = strip.probeGroupLabelText(of: id) ?? ""
+                let pidsAfter = members.flatMap { $0.allPanes().map { $0.process.shellPid } }
+                var orange = 0
+                var sample = "none"
+                if let frame = strip.probeGroupLabelFrame(of: id), let rep = probeBitmap(strip) {
+                    let scale = CGFloat(rep.pixelsWide) / max(strip.bounds.width, 1)
+                    // Rows near the pill's top and bottom edges (clear of
+                    // the label text); bitmap rows run top-down.
+                    for fy in [frame.minY + 3, frame.maxY - 3] {
+                        let y = Int((strip.bounds.height - fy) * scale)
+                        for dx in stride(from: frame.minX + 6, to: frame.maxX - 6, by: 2) {
+                            guard let c = rep.colorAt(x: Int(dx * scale), y: y)?.usingColorSpace(.sRGB) else { continue }
+                            if sample == "none" {
+                                sample = String(format: "%.2f,%.2f,%.2f", c.redComponent, c.greenComponent, c.blueComponent)
+                            }
+                            // Orange hue (the chrome blends the fill a little
+                            // lighter: #ff9f0a renders near 0.91,0.71,0.31).
+                            if c.redComponent > 0.75, c.redComponent - c.blueComponent > 0.35,
+                               c.greenComponent > c.blueComponent, c.redComponent > c.greenComponent {
+                                orange += 1
+                            }
+                        }
+                    }
+                }
+                let collapsed = tabGroups[id]?.collapsed == true
+                strip.probeClickLabel(id)
+                let expandedAgain = tabGroups[id]?.collapsed == false
+                    && members.allSatisfy { m in strip.probeSegments().contains(.tab(tabId: m.tabId)) }
+                print("UIPROBE-TABGROUP-CLICK collapsed=\(collapsed) hidden_gone=\(hiddenGone) label=\(text.debugDescription) pids_kept=\(pidsBefore == pidsAfter) orange_px=\(orange) sample=\(sample) expanded_again=\(expandedAgain)")
+                for tab in host.tabs where tab.tabGroupId == id { tab.tabGroupId = nil }
+                tabGroupsChanged(in: host)
+                guard collapsed, hiddenGone, text.contains("▸ 2"), pidsBefore == pidsAfter, orange > 0, expandedAgain else {
+                    throw ProbeFailure("label click did not collapse/expand the group cleanly")
+                }
+            }))
+        // ⌘-number to a hidden tab expands its group; ⌃Tab skips hidden
+        // tabs; the selected tab never folds away.
+        probe.addStateful(ProbeStep(
+            name: "tab-group-reveal-cycle-active",
+            assert: { [self] in
+                guard let host = keyHost() else { throw ProbeFailure("no key host") }
+                try ensureTabs(4, in: host, label: "tab-group-reveal-cycle-active")
+                let strip = host.tabStrip!
+                let previouslySelected = host.selectedTab
+                defer { if let previouslySelected { host.select(previouslySelected, revealing: false) } }
+                let (t0, t1, t2, t3) = (host.tabs[0], host.tabs[1], host.tabs[2], host.tabs[3])
+                let id = "probe-reveal-\(UUID().uuidString.prefix(8))"
+                tabGroups[id] = TabGroup(id: id, workspaceId: t0.workspaceId, name: "Reveal", color: "#64d2ff", collapsed: true)
+                host.applyGroupOrder(TabGroupOrder.adding([t1.tabId, t2.tabId], to: id, in: host.entries()))
+                tabGroupsChanged(in: host)
+                host.select(t0, revealing: false)
+                host.selectNextTab()
+                let cycledPastHidden = host.selectedTab === t3
+                host.select(t0, revealing: false)
+                host.selectTab(at: host.tabs.firstIndex { $0 === t2 }!)   // the ⌘-number path
+                let revealed = tabGroups[id]?.collapsed == false
+                setGroupCollapsed(id, true)
+                let activeStays = strip.probeSegments().contains(.tab(tabId: t2.tabId))
+                    && !strip.probeSegments().contains(.tab(tabId: t1.tabId))
+                host.select(t0)
+                let foldsWhenLeft = !strip.probeSegments().contains(.tab(tabId: t2.tabId))
+                print("UIPROBE-TABGROUP-REVEAL cycled_past_hidden=\(cycledPastHidden) revealed=\(revealed) active_stays=\(activeStays) folds_when_left=\(foldsWhenLeft)")
+                for tab in host.tabs where tab.tabGroupId == id { tab.tabGroupId = nil }
+                tabGroupsChanged(in: host)
+                guard cycledPastHidden, revealed, activeStays, foldsWhenLeft else {
+                    throw ProbeFailure("reveal / ⌃Tab skip / active-tab rule broke")
+                }
+            }))
+
         // ---------------------------------------------------------------
         // Per-tab activity: output on an unselected tab → active → decays to
         // unseen → clears on select. Condition-driven now (the old fixed

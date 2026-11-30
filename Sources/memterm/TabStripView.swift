@@ -28,7 +28,12 @@ final class TabStripView: NSVisualEffectView {
     private let gearButton = ChipButton()
     private let separator = NSView()
     private var items: [TabItemView] = []
-    private var layoutModel = TabStripLayout(available: 0, count: 0)
+    /// FR-67: labels + visible tabs. With no groups this is exactly
+    /// TabStripLayout.
+    private var layoutModel = TabStripSegments(entries: [], groups: [:], activeTabId: nil,
+                                               labelWidth: { _ in 0 }, available: 0)
+    private var groupLabels: [String: TabGroupLabelView] = [:]
+    private var groupUnderlines: [String: NSView] = [:]
 
     /// Set by the host: the top visible chrome row clears the traffic lights.
     var leadingInset: CGFloat = 8 {
@@ -133,8 +138,34 @@ final class TabStripView: NSVisualEffectView {
         }
         for orphan in byTab.values { orphan.removeFromSuperview() }
         items = next
+        syncGroupLabels()
         needsLayout = true
         layoutItems()
+    }
+
+    /// One label (and underline) per group present in this strip.
+    private func syncGroupLabels() {
+        guard let host else { return }
+        var counts: [String: Int] = [:]
+        for tab in host.tabs { if let g = tab.tabGroupId, app.tabGroups[g] != nil { counts[g, default: 0] += 1 } }
+        for (id, view) in groupLabels where counts[id] == nil {
+            view.removeFromSuperview()
+            groupLabels[id] = nil
+            groupUnderlines[id]?.removeFromSuperview()
+            groupUnderlines[id] = nil
+        }
+        for (id, count) in counts {
+            guard let group = app.tabGroups[id] else { continue }
+            let view = groupLabels[id] ?? TabGroupLabelView(app: app, groupId: id)
+            if view.superview !== content { content.addSubview(view) }
+            view.configure(group: group, memberCount: count)
+            groupLabels[id] = view
+            let line = groupUnderlines[id] ?? NSView()
+            line.wantsLayer = true
+            line.layer?.backgroundColor = MemtermAppDelegate.nsColor(hex: group.color).cgColor
+            if line.superview !== content { content.addSubview(line) }
+            groupUnderlines[id] = line
+        }
     }
 
     /// Reorders the item array to match host.tabs without rebuilding views
@@ -180,23 +211,48 @@ final class TabStripView: NSVisualEffectView {
     }
 
     private func layoutItems(except floating: TabItemView? = nil) {
-        layoutModel = TabStripLayout(available: Double(scrollView.frame.width),
-                                     count: items.count)
+        let labels = groupLabels
+        layoutModel = TabStripSegments(entries: host?.entries() ?? [], groups: app.tabGroups,
+                                       activeTabId: host?.selectedTab?.tabId,
+                                       labelWidth: { Double(labels[$0]?.fittingWidth ?? 0) },
+                                       available: Double(scrollView.frame.width))
         let contentWidth = max(CGFloat(layoutModel.contentWidth), scrollView.frame.width)
         content.frame = NSRect(x: 0, y: 0, width: contentWidth,
                                height: scrollView.frame.height)
-        for (index, item) in items.enumerated() where item !== floating {
-            item.frame = frameForItem(at: index)
-        }
-    }
-
-    private func frameForItem(at index: Int) -> NSRect {
         // Reference: 3pt above/below the pill inside the 29pt band (the
         // strip minus its 1pt hairline) → scale the inset with the chrome.
         let inset = (3 * CGFloat(app.chromeMetrics.scale)).rounded()
-        return NSRect(x: CGFloat(layoutModel.xOrigin(of: index)), y: inset,
-                      width: CGFloat(layoutModel.tabWidth),
-                      height: max(0, content.frame.height - 2 * inset - 1))
+        let height = max(0, content.frame.height - 2 * inset - 1)
+        var visible = Set<String>()
+        var labelIndex: [String: Int] = [:]
+        var lastMember: [String: Int] = [:]
+        for (index, segment) in layoutModel.segments.enumerated() {
+            let frame = NSRect(x: CGFloat(layoutModel.xOrigin(of: index)), y: inset,
+                               width: CGFloat(layoutModel.width(of: index)), height: height)
+            switch segment {
+            case .label(let id):
+                groupLabels[id]?.frame = frame
+                labelIndex[id] = index
+            case .tab(let id):
+                visible.insert(id)
+                if let g = host?.tabs.first(where: { $0.tabId == id })?.tabGroupId { lastMember[g] = index }
+                if let item = items.first(where: { $0.tab?.tabId == id }), item !== floating { item.frame = frame }
+            }
+        }
+        // Hidden tabs keep their views (and processes); they just aren't
+        // drawn or hit-tested.
+        for item in items { item.isHidden = !visible.contains(item.tab?.tabId ?? "") }
+        // A thin line in the group color under an expanded group's tabs.
+        for (id, line) in groupUnderlines {
+            guard let start = labelIndex[id], let end = lastMember[id], app.tabGroups[id]?.collapsed == false else {
+                line.isHidden = true
+                continue
+            }
+            line.isHidden = false
+            let x0 = CGFloat(layoutModel.xOrigin(of: start))
+            let x1 = CGFloat(layoutModel.xOrigin(of: end) + layoutModel.width(of: end))
+            line.frame = NSRect(x: x0, y: max(0, inset - 2), width: x1 - x0, height: 2)
+        }
     }
 
     // MARK: - Interaction (called by TabItemView)
@@ -242,8 +298,8 @@ final class TabStripView: NSVisualEffectView {
         // Autoscroll while dragging near the clipped edges.
         item.autoscroll(with: event)
         guard let fromIndex = items.firstIndex(where: { $0 === item }) else { return }
-        let target = layoutModel.dropIndex(forDragCenterX: Double(item.frame.midX))
-        if target != fromIndex {
+        if case .reorder(let target) = layoutModel.dropTarget(forDragCenterX: Double(item.frame.midX)),
+           target != fromIndex {
             host.reorderTab(from: fromIndex, to: target)
         }
     }
@@ -314,8 +370,8 @@ final class TabStripView: NSVisualEffectView {
     /// background/gap space.
     func probeTabId(atContentX x: CGFloat) -> String? {
         guard let index = layoutModel.hitTest(x: Double(x)),
-              items.indices.contains(index) else { return nil }
-        return items[index].tab?.tabId
+              case .tab(let id) = layoutModel.segments[index] else { return nil }
+        return id
     }
 
     /// MEMTERM_UI_PROBE: drags a tab to a window point through the real
@@ -392,6 +448,28 @@ final class TabStripView: NSVisualEffectView {
     func probeItemFrameInWindow(of tabId: String) -> NSRect? {
         guard let item = items.first(where: { $0.tab?.tabId == tabId }) else { return nil }
         return item.convert(item.bounds, to: nil)
+    }
+
+    // FR-67 probe helpers.
+    func probeSegments() -> [TabStripSegment] { layoutModel.segments }
+    var probeAvailableWidth: CGFloat { scrollView.frame.width }
+    func probeGroupLabelText(of groupId: String) -> String? { groupLabels[groupId]?.text }
+    /// A group label's frame in this strip's coordinates.
+    func probeGroupLabelFrame(of groupId: String) -> NSRect? {
+        guard let view = groupLabels[groupId], !view.isHidden else { return nil }
+        return view.convert(view.bounds, to: self)
+    }
+    /// Clicks a group label through its real mouseDown / mouseUp.
+    func probeClickLabel(_ groupId: String) {
+        guard let view = groupLabels[groupId], let window else { return }
+        let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil,
+                                                 eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
+            if type == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
+        }
     }
 
     func probeTabIds() -> [String] {
