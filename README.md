@@ -47,7 +47,7 @@ Tabs running Claude Code, Codex, or Gemini CLI show what the agent is doing:
 
 The **Agents** list (under the workspace chips when the bar is a sidebar, and in Window ▸ Agents) shows every agent with its state, needs-you first; click one to jump to it.
 
-**Agents can message each other** (off by default; Settings ▸ Agents ▸ "Let agents message each other"). In a shell started while it's on, an agent can run `memterm agent list`, `memterm agent send <handle> <message>` and `memterm agent inbox --wait 60`. Messages wait in the recipient's inbox, shown as ✉ on its tab; memterm never types them into anyone's terminal. Scope is one workspace, with size and rate limits, and turning it off drops every queue.
+**Agents can message each other** (off by default; Settings ▸ Agents ▸ "Let agents message each other"). In a shell started while it's on, an agent can run `"$MEMTERM_CLI" agent list`, `"$MEMTERM_CLI" agent send <handle> <message>` and `"$MEMTERM_CLI" agent inbox --wait 60` (`MEMTERM_CLI` is set in those shells). Messages wait in the recipient's inbox, shown as ✉ on its tab and workspace chip; memterm never types them into anyone's terminal. Window ▸ Agents can pause messaging or open a new tab with it. Scope is one workspace, with size and rate limits, and turning it off drops every queue.
 
 Settings ▸ Agents turns each part on or off and picks an alert sound. Detection rules are ported from [herdr](https://github.com/herdrdev/herdr) (Apache-2.0).
 

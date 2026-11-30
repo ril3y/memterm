@@ -375,6 +375,15 @@ class PaneView: LocalProcessTerminalView {
     /// Remote keystrokes. Same path the local keyboard takes
     /// (`TerminalView.send(data:)`), so a remote client is exactly as
     /// privileged as someone at the machine — no more.
+    /// UI probe (FR-66): every byte this pane sends to its pty, so a leg can
+    /// assert that agent mail never writes into a terminal.
+    private(set) var probeInputBytes = 0
+
+    override func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        probeInputBytes += data.count
+        super.send(source: source, data: data)
+    }
+
     func remoteInput(_ bytes: Data) {
         guard !bytes.isEmpty else { return }
         send(data: ArraySlice(bytes))

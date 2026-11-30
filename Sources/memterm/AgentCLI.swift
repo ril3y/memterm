@@ -51,7 +51,10 @@ enum AgentCLI {
             request.to = rest[0]
             request.body = rest.dropFirst().joined(separator: " ")
         case .inbox:
-            request.wait = takeFlag("--wait").flatMap(Double.init)
+            if let raw = takeFlag("--wait") {
+                guard let wait = Double(raw), wait.isFinite, wait >= 0 else { print(usage); return 2 }
+                request.wait = min(wait, AgentWire.maxWaitSeconds)
+            }
             request.peek = takeSwitch("--peek")
         case .status, .cancel:
             guard let id = rest.first else { print(usage); return 2 }
@@ -91,28 +94,53 @@ enum AgentCLI {
     }
 
     /// One request line out, one reply line back.
-    static func exchange(socketPath: String, request: Data, timeout: Double) -> Data? {
+    /// True when something accepts connections on the socket (start-up
+    /// check: never replace a live listener).
+    static func isListening(socketPath: String) -> Bool {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else { return false }
         defer { close(fd) }
+        return connectSocket(fd, socketPath)
+    }
+
+    private static func connectSocket(_ fd: Int32, _ socketPath: String) -> Bool {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = Array(socketPath.utf8)
-        guard pathBytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+        guard pathBytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return false }
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
             raw.copyBytes(from: pathBytes)
             raw[pathBytes.count] = 0
         }
-        let connected = withUnsafePointer(to: &addr) {
+        return withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
-        }
-        guard connected == 0 else { return nil }
-        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        } == 0
+    }
+
+    static func exchange(socketPath: String, request: Data, timeout: Double) -> Data? {
+        signal(SIGPIPE, SIG_IGN)
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        guard connectSocket(fd, socketPath) else { return nil }
+        let seconds = min(max(timeout, 1), AgentWire.maxWaitSeconds + 60)
+        var tv = timeval(tv_sec: Int(seconds), tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        let sent = request.withUnsafeBytes { write(fd, $0.baseAddress, request.count) }
-        guard sent == request.count else { return nil }
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var offset = 0
+        while offset < request.count {
+            let n = request.withUnsafeBytes { write(fd, $0.baseAddress! + offset, request.count - offset) }
+            guard n > 0 else { return nil }
+            offset += n
+        }
+        return readReply(fd)
+    }
+
+    private static func readReply(_ fd: Int32) -> Data? {
         var reply = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         while reply.count < 1 << 20 {

@@ -715,15 +715,13 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         }
         // FR-66: while agent messaging is on, a newly spawned shell enrolls
         // its pane (credential in the environment only, never argv).
+        // Mailbox variables are never inherited: fresh ones or none.
+        if let env = environment { environment = AgentMailServer.strippingMailEnvironment(env) }
         if let mail = app.agentMail.enrollmentEnvironment(
             paneId: pane.paneId, workspaceId: workspaceId,
             label: cwd.map { ($0 as NSString).lastPathComponent } ?? "shell") {
-            var base = environment ?? Terminal.getEnvironmentVariables(termName: "xterm-256color")
-            if let dir = Bundle.main.executableURL?.deletingLastPathComponent().path,
-               let index = base.firstIndex(where: { $0.hasPrefix("PATH=") }) {
-                base[index] += ":\(dir)"   // appended: never shadows the user's own commands
-            }
-            environment = base + mail
+            let base = environment ?? Terminal.getEnvironmentVariables(termName: "xterm-256color")
+            environment = AgentMailServer.strippingMailEnvironment(base) + mail
         }
         pane.startProcess(executable: shell, environment: environment,
                           execName: "-\(shellName)", currentDirectory: cwd)
@@ -1154,13 +1152,21 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             displayTitle = "memterm"
         }
         // FR-66: unread agent mail for any pane in this tab.
-        let unread = allPanes().reduce(0) { $0 + app.agentMail.mailbox.unreadCount(paneId: $1.paneId) }
-        if unread > 0 { displayTitle += " ✉\(unread)" }
+        titleWithoutMail = displayTitle
+        if unreadMail > 0 { displayTitle += " ✉\(unreadMail)" }
         host?.tabChanged(self)
     }
 
     /// FR-66: mail arrived or was read somewhere; repaint this tab's title.
     func agentMailChanged() { refreshTitle() }
+
+    /// FR-66: the tab title before the unread-mail suffix (what `memterm
+    /// agent list` and the chip use).
+    private(set) var titleWithoutMail = "memterm"
+
+    var unreadMail: Int {
+        allPanes().reduce(0) { $0 + app.agentMail.mailbox.unreadCount(paneId: $1.paneId) }
+    }
 
     @objc func ctxSetTabColor(_ sender: NSMenuItem) {
         let hex = sender.representedObject as? String

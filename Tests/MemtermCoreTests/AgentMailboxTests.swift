@@ -11,8 +11,8 @@ final class AgentMailboxTests: XCTestCase {
 
     func testSendQueuesAndRecipientReadsOnce() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "alpha")
-        let b = box.enroll(paneId: "B", workspaceId: "w", label: "beta")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "alpha")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "beta")!
         guard case .queued(let id) = box.send(token: a, to: "B", body: "hi", requestId: nil) else {
             return XCTFail("not queued")
         }
@@ -26,8 +26,8 @@ final class AgentMailboxTests: XCTestCase {
 
     func testPeekDoesNotConsume() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")
-        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
         _ = box.send(token: a, to: "B", body: "x", requestId: nil)
         XCTAssertEqual(box.inbox(token: b, peek: true)?.count, 1)
         XCTAssertEqual(box.inbox(token: b, peek: false)?.count, 1)
@@ -42,7 +42,7 @@ final class AgentMailboxTests: XCTestCase {
 
     func testOtherWorkspaceIsOutOfScope() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w1", label: "a")
+        let a = box.enroll(paneId: "A", workspaceId: "w1", label: "a")!
         _ = box.enroll(paneId: "B", workspaceId: "w2", label: "b")
         XCTAssertEqual(box.send(token: a, to: "B", body: "x", requestId: nil), .refused(.outOfScope))
         XCTAssertEqual(box.list(token: a)?.map(\.handle), ["A"])
@@ -50,12 +50,12 @@ final class AgentMailboxTests: XCTestCase {
 
     func testReEnrollRevokesOldTokenAndCancelsItsQueue() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")
-        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
         guard case .queued(let toB) = box.send(token: a, to: "B", body: "for old B", requestId: nil) else {
             return XCTFail()
         }
-        let b2 = box.enroll(paneId: "B", workspaceId: "w", label: "b")  // shell replaced
+        let b2 = box.enroll(paneId: "B", workspaceId: "w", label: "b")!  // shell replaced
         XCTAssertNotEqual(b, b2)
         XCTAssertNil(box.inbox(token: b, peek: false))            // old token refused
         XCTAssertEqual(box.inbox(token: b2, peek: false)?.count, 0) // old generation's mail cancelled
@@ -64,8 +64,8 @@ final class AgentMailboxTests: XCTestCase {
 
     func testSenderRevokedBeforeDequeueDropsMessage() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")
-        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
         _ = box.send(token: a, to: "B", body: "x", requestId: nil)
         box.revoke(paneId: "A")
         XCTAssertEqual(box.inbox(token: b, peek: false)?.count, 0)
@@ -73,8 +73,8 @@ final class AgentMailboxTests: XCTestCase {
 
     func testRecipientMovedWorkspaceIsUnenrolled() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")
-        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
         _ = box.send(token: a, to: "B", body: "x", requestId: nil)
         box.revoke(paneId: "B")   // a workspace move revokes; a new spawn re-enrolls
         XCTAssertNil(box.inbox(token: b, peek: false))
@@ -83,7 +83,7 @@ final class AgentMailboxTests: XCTestCase {
 
     func testCopiedTokenActsAsItsIssuingPane() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
         _ = box.enroll(paneId: "B", workspaceId: "w", label: "b")
         let copied = a  // e.g. inherited by a child process
         XCTAssertEqual(box.send(token: copied, to: "B", body: "x", requestId: nil).isQueued, true)
@@ -93,8 +93,8 @@ final class AgentMailboxTests: XCTestCase {
 
     func testBodyIsSanitizedAndCapped() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")
-        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
         XCTAssertEqual(box.send(token: a, to: "B", body: String(repeating: "x", count: 4097), requestId: nil),
                        .refused(.tooLarge))
         _ = box.send(token: a, to: "B", body: "ok\u{1b}[31m\tline\nnext\u{07}", requestId: nil)
@@ -103,7 +103,7 @@ final class AgentMailboxTests: XCTestCase {
 
     func testPairRateLimit() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
         _ = box.enroll(paneId: "B", workspaceId: "w", label: "b")
         XCTAssertTrue(box.send(token: a, to: "B", body: "1", requestId: nil).isQueued)
         XCTAssertEqual(box.send(token: a, to: "B", body: "2", requestId: nil), .refused(.rateLimited))
@@ -113,7 +113,7 @@ final class AgentMailboxTests: XCTestCase {
 
     func testUnreadCap() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
         _ = box.enroll(paneId: "B", workspaceId: "w", label: "b")
         for i in 0..<32 { now += 6; XCTAssertTrue(box.send(token: a, to: "B", body: "\(i)", requestId: nil).isQueued) }
         now += 6
@@ -122,7 +122,7 @@ final class AgentMailboxTests: XCTestCase {
 
     func testDedupeReturnsOriginalBeforeQuotaAndRefusesConflictingReuse() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
         _ = box.enroll(paneId: "B", workspaceId: "w", label: "b")
         let first = box.send(token: a, to: "B", body: "x", requestId: "r1")
         // Within the pair interval: a retry is not charged and returns the original.
@@ -133,8 +133,8 @@ final class AgentMailboxTests: XCTestCase {
 
     func testExpiryAndCancel() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")
-        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
         guard case .queued(let id1) = box.send(token: a, to: "B", body: "old", requestId: nil) else { return XCTFail() }
         now += 6
         guard case .queued(let id2) = box.send(token: a, to: "B", body: "cancel me", requestId: nil) else { return XCTFail() }
@@ -148,8 +148,8 @@ final class AgentMailboxTests: XCTestCase {
 
     func testPauseDropsEverything() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")
-        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
         _ = box.send(token: a, to: "B", body: "x", requestId: nil)
         box.pause()
         XCTAssertNil(box.inbox(token: b, peek: false))
@@ -158,17 +158,109 @@ final class AgentMailboxTests: XCTestCase {
 
     func testUnreadCountForBadges() {
         let box = mailbox()
-        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
         _ = box.enroll(paneId: "B", workspaceId: "w", label: "b")
         _ = box.send(token: a, to: "B", body: "x", requestId: nil)
         XCTAssertEqual(box.unreadCount(paneId: "B"), 1)
         XCTAssertEqual(box.unreadCount(paneId: "A"), 0)
     }
 
+    // Codex review 4bd64fb: delivery is reserved until the reply is written.
+    func testReleasedReservationReturnsMessagesInOrder() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let c = box.enroll(paneId: "C", workspaceId: "w", label: "c")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
+        _ = box.send(token: a, to: "B", body: "one", requestId: nil)
+        _ = box.send(token: c, to: "B", body: "two", requestId: nil)
+        guard let r = box.reserveInbox(token: b, peek: false) else { return XCTFail() }
+        XCTAssertEqual(r.messages.map(\.body), ["one", "two"])
+        XCTAssertEqual(box.reserveInbox(token: b, peek: false)?.messages.count, 0)  // reserved: not double-claimed
+        box.release(r.id)                                                           // the reply never arrived
+        XCTAssertEqual(box.inbox(token: b, peek: false)?.map(\.body), ["one", "two"])
+    }
+
+    func testCommittedPeekDoesNotConsume() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
+        _ = box.send(token: a, to: "B", body: "x", requestId: nil)
+        guard let peek = box.reserveInbox(token: b, peek: true) else { return XCTFail() }
+        box.commit(peek.id)
+        XCTAssertEqual(box.inbox(token: b, peek: false)?.count, 1)
+    }
+
+    func testDedupedRetryIsNotNewlyQueued() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        _ = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        XCTAssertTrue(box.sendDetailed(token: a, to: "B", body: "x", requestId: "r").newlyQueued)
+        XCTAssertFalse(box.sendDetailed(token: a, to: "B", body: "x", requestId: "r").newlyQueued)
+    }
+
+    func testStatusAndCancelBelongToTheSendingGeneration() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        _ = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        guard case .queued(let id) = box.send(token: a, to: "B", body: "x", requestId: nil) else { return XCTFail() }
+        let a2 = box.enroll(paneId: "A", workspaceId: "w", label: "a")!  // A's shell respawned
+        XCTAssertEqual(box.status(token: a2, id: id), .unknown)
+        XCTAssertFalse(box.cancel(token: a2, id: id))
+    }
+
+    func testSenderRevocationRemovesItsOutgoingMail() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        _ = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        _ = box.send(token: a, to: "B", body: "x", requestId: nil)
+        XCTAssertEqual(box.unreadCount(paneId: "B"), 1)
+        box.revoke(paneId: "A")
+        XCTAssertEqual(box.unreadCount(paneId: "B"), 0)
+    }
+
+    func testRefusalDedupeIsBoundedAndIdsAreLengthChecked() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        for i in 0..<2000 { _ = box.send(token: a, to: "nobody", body: "x", requestId: "id-\(i)") }
+        XCTAssertLessThanOrEqual(box.dedupeRecordCount, AgentMailbox.maxRefusalRecords)
+        XCTAssertEqual(box.send(token: a, to: "nobody", body: "x", requestId: String(repeating: "i", count: 200)),
+                       .refused(.badRequestId))
+    }
+
+    func testExpireNowReportsChangeForBadges() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        _ = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        _ = box.send(token: a, to: "B", body: "x", requestId: nil)
+        XCTAssertFalse(box.expireNow())
+        now += 3601
+        XCTAssertTrue(box.expireNow())
+        XCTAssertEqual(box.unreadCount(paneId: "B"), 0)
+    }
+
+    func testActivityLogHasMetadataOnly() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
+        _ = box.send(token: a, to: "B", body: "secret body", requestId: nil)
+        _ = box.inbox(token: b, peek: false)
+        let log = box.activity.map { "\($0)" }.joined()
+        XCTAssertTrue(box.activity.contains { $0.event == "queued" && $0.bytes == 11 })
+        XCTAssertTrue(box.activity.contains { $0.event == "read" })
+        XCTAssertFalse(log.contains("secret"))
+        XCTAssertFalse(log.contains(a))
+    }
+
+    func testEnrollmentFailsClosedWithoutSecureRandom() {
+        let box = AgentMailbox(random: { _ in false })
+        XCTAssertNil(box.enroll(paneId: "A", workspaceId: "w", label: "a"))
+        XCTAssertFalse(box.isEnrolled(paneId: "A"))
+    }
+
     func testTokensAreLongRandomAndDistinct() {
         let box = mailbox()
-        let t1 = box.enroll(paneId: "A", workspaceId: "w", label: "a")
-        let t2 = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        let t1 = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let t2 = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
         XCTAssertNotEqual(t1, t2)
         XCTAssertGreaterThanOrEqual(t1.count, 32)
     }

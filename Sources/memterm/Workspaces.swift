@@ -800,6 +800,12 @@ extension MemtermAppDelegate {
             host.updateWorkspaceBar(workspaces: barRows, activeId: activeWorkspaceId,
                                     activity: activity)
         }
+        // FR-66: rebuilt chips get their unread-mail counts back.
+        if agentMail.isRunning {
+            var perWorkspace: [String: Int] = [:]
+            for controller in controllers { perWorkspace[controller.workspaceId, default: 0] += controller.unreadMail }
+            for host in hosts { host.workspaceBar?.showMailCounts(perWorkspace) }
+        }
         // Remote attach: this runs on every topology change the local chrome
         // reacts to (new tab, park, switch, rename, and — since final-review
         // Important 1 — close, via TerminalWindowController.close(pane:) and

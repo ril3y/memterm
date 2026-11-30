@@ -30,9 +30,12 @@ public enum AgentList {
     public struct Published: Equatable, Sendable {
         public let entries: [AgentListEntry]
         public let statusOn: Bool
-        public init(entries: [AgentListEntry], statusOn: Bool) {
+        /// FR-66: the menu's Pause / New Tab items depend on it.
+        public let messagingOn: Bool
+        public init(entries: [AgentListEntry], statusOn: Bool, messagingOn: Bool = false) {
             self.entries = entries
             self.statusOn = statusOn
+            self.messagingOn = messagingOn
         }
     }
 

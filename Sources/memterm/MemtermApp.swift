@@ -87,7 +87,19 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     /// the Agents list.
     func agentMailChanged() {
         for controller in controllers { controller.agentMailChanged() }
+        // Workspace chips carry the unread count of their workspace's panes.
+        var perWorkspace: [String: Int] = [:]
+        for controller in controllers { perWorkspace[controller.workspaceId, default: 0] += controller.unreadMail }
+        for host in hosts { host.workspaceBar?.showMailCounts(perWorkspace) }
         agentStatus.publishList()
+    }
+
+    /// Window ▸ Agents: Pause / Turn On Agent Messaging (saved to config).
+    @objc func toggleAgentMessaging(_ sender: Any?) {
+        var c = config
+        c.agentsMessaging.toggle()
+        c.save()
+        applyConfigLive(c)
     }
 
     @objc func revealAgentItem(_ sender: NSMenuItem) {

@@ -6549,117 +6549,256 @@ extension MemtermAppDelegate {
                 }))
         }
         // FR-66 agent mailbox, end to end through the real CLI, socket and
-        // pane environments: two panes spawned while messaging is on exchange
-        // a message; the recipient's terminal receives ZERO bytes until it
-        // asks (its scrollback never shows the body before `inbox`); a shell
-        // spawned before messaging was on is refused; pausing cancels a
-        // pending wait and removes the socket.
+        // pane environments (Codex review of 4bd64fb: measure the recipient's
+        // actual pty input; FIFO waiters; a waiter gone before the send
+        // consumes nothing; a deduped retry wakes nobody; multi-message
+        // replies; pause/re-enable with a half-sent request).
         final class MailState {
-            var a: TerminalWindowController?
-            var b: TerminalWindowController?
-            var legacy: TerminalWindowController?
+            var tabs: [String: TerminalWindowController] = [:]   // a b c d legacy e
+            var raw: [String: Int32] = [:]
+            var replies: [String: Data] = [:]
+            var inputBaseline = 0
             var paused = false
+            var deadline = Date.distantFuture
             var results: [String: Bool] = [:]
         }
         let mail = MailState()
-        func mailText(_ c: TerminalWindowController?) -> String {
-            c?.allPanes().first?.scrollbackText(maxLines: 400) ?? ""
+        func mailPane(_ key: String) -> PaneView? { mail.tabs[key]?.allPanes().first }
+        func mailText(_ key: String) -> String { mailPane(key)?.scrollbackText(maxLines: 400) ?? "" }
+        func mailType(_ key: String, _ line: String) { mailPane(key)?.send(txt: line + "\r") }
+        func cli(_ args: String) -> String { "\"$MEMTERM_CLI\" agent \(args)" }
+        func occurrences(_ needle: String, in haystack: String) -> Int {
+            haystack.components(separatedBy: needle).count - 1
         }
-        func mailType(_ c: TerminalWindowController?, _ line: String) {
-            c?.allPanes().first?.send(txt: line + "\r")
+        /// A raw nonblocking client connection holding a request (the probe
+        /// runs on main, where the server handles requests: never block).
+        func rawOpen(_ name: String, _ request: AgentWire.Request?, partial: Bool = false) {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { return }
+            var one: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let bytes = Array(agentMail.socketURL.path.utf8)
+            withUnsafeMutableBytes(of: &addr.sun_path) { raw in raw.copyBytes(from: bytes); raw[bytes.count] = 0 }
+            let ok = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard ok == 0 else { close(fd); return }
+            _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+            var data = request.map(AgentWire.encode) ?? Data(#"{"op":"list","tok"#.utf8)
+            if partial { data = Data(#"{"op":"list","tok"#.utf8) }
+            _ = data.withUnsafeBytes { write(fd, $0.baseAddress, data.count) }
+            mail.raw[name] = fd
+        }
+        /// Reads whatever arrived; true once the peer closed (reply complete).
+        func rawPoll(_ name: String) -> Bool {
+            guard let fd = mail.raw[name] else { return true }
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = read(fd, &buffer, buffer.count)
+                if n > 0 { mail.replies[name, default: Data()].append(buffer, count: n); continue }
+                if n == 0 { return true }
+                return !(errno == EAGAIN || errno == EWOULDBLOCK)
+            }
+        }
+        func rawClose(_ name: String) {
+            if let fd = mail.raw.removeValue(forKey: name) { close(fd) }
+        }
+        func waitRequest(_ key: String, peek: Bool) -> AgentWire.Request? {
+            guard let pane = mailPane(key), let token = agentMail.mailbox.tokenForProbe(paneId: pane.paneId) else {
+                return nil
+            }
+            return AgentWire.Request(op: .inbox, token: token, peek: peek, wait: 20)
+        }
+        func setMessaging(_ on: Bool) {
+            var c = config
+            c.agentsMessaging = on
+            applyConfigLive(c)
         }
         func mailCleanUp() {
-            var off = config
-            off.agentsMessaging = false
-            applyConfigLive(off)
-            for c in [mail.a, mail.b, mail.legacy] { c?.close() }
+            for name in Array(mail.raw.keys) { rawClose(name) }
+            setMessaging(false)
+            for c in mail.tabs.values { c.close() }
+            mail.tabs.removeAll()
+        }
+        func newMailTab(_ key: String) {
+            guard let host = keyHost() else { return }
+            host.focusWindow()
+            newWindowForTab(nil)
+            mail.tabs[key] = host.tabs.last
         }
         probe.add(ProbeStep(
             name: "agent-mail-setup", timeout: 20,
             action: { [self] in
-                guard let host = keyHost() else { return }
-                host.focusWindow()
-                newWindowForTab(nil)
-                mail.legacy = host.tabs.last          // spawned before messaging is on
-                var on = config
-                on.agentsMessaging = true
-                applyConfigLive(on)
-                newWindowForTab(nil)
-                mail.a = host.tabs.last
-                newWindowForTab(nil)
-                mail.b = host.tabs.last
+                newMailTab("legacy")                 // spawned before messaging is on
+                setMessaging(true)
+                for key in ["a", "b", "c", "d"] { newMailTab(key) }
+                _ = self
             },
             condition: {
-                [mail.a, mail.b, mail.legacy].allSatisfy { $0?.allPanes().first?.process?.running == true }
+                ["a", "b", "c", "d", "legacy"].allSatisfy { mailPane($0)?.process?.running == true }
             },
             assert: { [self] in
-                guard let a = mail.a?.allPanes().first, let b = mail.b?.allPanes().first,
-                      let legacy = mail.legacy?.allPanes().first else {
+                guard let a = mailPane("a"), let b = mailPane("b"), let legacy = mailPane("legacy") else {
                     throw ProbeFailure("mail fixture tabs missing")
                 }
                 let socketThere = FileManager.default.fileExists(atPath: agentMail.socketURL.path)
                 guard agentMail.isRunning, socketThere,
-                      agentMail.mailbox.isEnrolled(paneId: a.paneId),
-                      agentMail.mailbox.isEnrolled(paneId: b.paneId),
+                      ["a", "b", "c", "d"].allSatisfy({ mailPane($0).map { agentMail.mailbox.isEnrolled(paneId: $0.paneId) } ?? false }),
                       !agentMail.mailbox.isEnrolled(paneId: legacy.paneId) else {
-                    throw ProbeFailure("enrollment wrong: running=\(agentMail.isRunning) socket=\(socketThere) a=\(agentMail.mailbox.isEnrolled(paneId: a.paneId)) b=\(agentMail.mailbox.isEnrolled(paneId: b.paneId)) legacy=\(agentMail.mailbox.isEnrolled(paneId: legacy.paneId))")
+                    throw ProbeFailure("enrollment wrong (running=\(agentMail.isRunning) socket=\(socketThere))")
                 }
                 let attrs = try? FileManager.default.attributesOfItem(atPath: agentMail.socketURL.path)
-                let mode = (attrs?[.posixPermissions] as? NSNumber)?.intValue ?? -1
-                mail.results["socket_0600"] = mode == 0o600
-                mailType(mail.a, "\"$MEMTERM_CLI\" agent send \(b.paneId) hello-from-A --id probe-1")
+                mail.results["socket_0600"] = (attrs?[.posixPermissions] as? NSNumber)?.intValue == 0o600
+                mail.inputBaseline = b.probeInputBytes
+                mailType("a", cli("send \(b.paneId) hello-from-A --id probe-1"))
+                _ = a
             },
             onFailure: { mailCleanUp() }))
         probe.add(ProbeStep(
             name: "agent-mail-send", timeout: 15,
-            condition: { mailText(mail.a).contains("queued m") },
+            condition: { mailText("a").contains("queued m") },
             assert: {
-                // The recipient's terminal got nothing: the body is not in it.
-                mail.results["recipient_pty_clean"] = !mailText(mail.b).contains("hello-from-A")
-                mail.results["badge"] = mail.b?.displayTitle.contains("✉1") == true
-                mailType(mail.b, "\"$MEMTERM_CLI\" agent inbox")
+                // Zero bytes reached B's pty between the send and its own read.
+                mail.results["recipient_zero_input"] = mailPane("b")?.probeInputBytes == mail.inputBaseline
+                mail.results["badge"] = mail.tabs["b"]?.displayTitle.contains("✉1") == true
+                mailType("b", cli("inbox"))
             },
             onFailure: { mailCleanUp() }))
         probe.add(ProbeStep(
             name: "agent-mail-inbox", timeout: 15,
-            condition: { mailText(mail.b).contains("hello-from-A") },
-            assert: { [self] in
+            condition: { mailText("b").contains("hello-from-A") },
+            assert: {
                 mail.results["read"] = true
-                mail.results["badge_cleared"] = mail.b?.displayTitle.contains("✉") == false
+                mail.results["badge_cleared"] = mail.tabs["b"]?.displayTitle.contains("✉") == false
+                // Waiters on B, oldest first: one that leaves before the send,
+                // a peeker, a consumer.
+                rawOpen("gone", waitRequest("b", peek: false))
+                rawOpen("peek", waitRequest("b", peek: true))
+                rawOpen("take", waitRequest("b", peek: false))
+            },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-waiters-registered", timeout: 10,
+            condition: { [self] in agentMail.probeWaiterCount == 3 },
+            assert: { rawClose("gone") },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-gone-waiter-dropped", timeout: 10,
+            condition: { [self] in agentMail.probeWaiterCount == 2 },
+            assert: {
+                guard let b = mailPane("b") else { return }
+                mailType("c", cli("send \(b.paneId) m-one"))
+            },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-fifo-waiters", timeout: 15,
+            condition: { [self] in
+                rawPoll("peek") && rawPoll("take") && agentMail.mailbox.unreadCount(paneId: mailPane("b")?.paneId ?? "") == 0
+            },
+            assert: {
+                let peek = String(decoding: mail.replies["peek"] ?? Data(), as: UTF8.self)
+                let take = String(decoding: mail.replies["take"] ?? Data(), as: UTF8.self)
+                mail.results["fifo_peek_and_take"] = peek.contains("m-one") && take.contains("m-one")
+                rawClose("peek"); rawClose("take")
+                rawOpen("retry", waitRequest("b", peek: false))
+            },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-retry-registered", timeout: 10,
+            condition: { [self] in agentMail.probeWaiterCount == 1 },
+            assert: {
+                guard let b = mailPane("b") else { return }
+                // The identical retry of A's first send: deduped, queues nothing.
+                mailType("a", cli("send \(b.paneId) hello-from-A --id probe-1"))
+            },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-retry-wakes-nobody", timeout: 15,
+            condition: { occurrences("queued m", in: mailText("a")) >= 2 },
+            assert: { [self] in
+                let stillWaiting = agentMail.probeWaiterCount == 1 && !rawPoll("retry")
+                mail.results["retry_wakes_nobody"] = stillWaiting && (mail.replies["retry"]?.isEmpty ?? true)
+                rawClose("retry")
+                guard let b = mailPane("b") else { return }
+                mailType("d", cli("send \(b.paneId) m-two"))
+                mailType("c", cli("send \(b.paneId) m-three --id late"))   // C's pair interval may refuse; D's won't
+                mail.deadline = Date().addingTimeInterval(1.5)
+            },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-multi-message", timeout: 20,
+            condition: {
+                guard Date() >= mail.deadline else { return false }
+                if !mailText("b").contains("m-two") && mail.deadline != .distantPast {
+                    mail.deadline = .distantPast
+                    mailType("b", cli("inbox"))
+                }
+                return mailText("b").contains("m-two")
+            },
+            assert: {
+                let text = mailText("b")
+                // m-three arrives too unless C was rate limited (it sent m-one moments ago).
+                let cRefused = mailText("c").contains("refused: rate limit")
+                mail.results["multi_message"] = text.contains("m-two") && (text.contains("m-three") || cRefused)
                 let cli = Bundle.main.executablePath ?? "memterm"
-                mailType(mail.legacy, "'\(cli)' agent list")
+                mailType("legacy", "'\(cli)' agent list")
             },
             onFailure: { mailCleanUp() }))
         probe.add(ProbeStep(
             name: "agent-mail-unenrolled-refused", timeout: 15,
-            condition: { mailText(mail.legacy).contains("not inside an enrolled memterm pane") },
+            condition: { mailText("legacy").contains("not inside an enrolled memterm pane") },
             assert: {
                 mail.results["legacy_refused"] = true
-                mailType(mail.b, "\"$MEMTERM_CLI\" agent inbox --wait 30")
+                mailType("b", cli("inbox --wait 30"))
             },
             onFailure: { mailCleanUp() }))
         probe.add(ProbeStep(
             name: "agent-mail-pause-cancels-wait", timeout: 20,
             condition: { [self] in
                 if !mail.paused, agentMail.probeWaiterCount == 1 {
+                    rawOpen("half", nil, partial: true)         // a request that never finishes
                     mail.paused = true
-                    var off = config
-                    off.agentsMessaging = false
-                    applyConfigLive(off)
+                    setMessaging(false)
                 }
-                return mailText(mail.b).contains("cancelled: messaging paused")
+                return mailText("b").contains("cancelled: messaging paused")
             },
             assert: { [self] in
                 mail.results["pause_cancelled_wait"] = true
-                mail.results["socket_gone"] = !FileManager.default.fileExists(atPath: agentMail.socketURL.path)
+                mail.results["socket_gone_on_pause"] = !FileManager.default.fileExists(atPath: agentMail.socketURL.path)
                     && !agentMail.isRunning
+                // Re-enable: a fresh shell works; the half-sent request's
+                // connection was closed by the pause.
+                setMessaging(true)
+                newMailTab("e")
+            },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-reenable-healthy", timeout: 20,
+            condition: { mailPane("e")?.process?.running == true },
+            assert: {
+                mail.results["half_request_closed"] = rawPoll("half")
+                rawClose("half")
+                mailType("e", cli("list"))
+            },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-summary", timeout: 15,
+            condition: { mailPane("e").map { mailText("e").contains($0.paneId) } ?? false },
+            assert: {
+                mail.results["reenabled_healthy_client"] = true
                 let r = mail.results
-                print("UIPROBE-AGENT-MAIL socket_0600=\(r["socket_0600"] == true) recipient_pty_clean=\(r["recipient_pty_clean"] == true) badge=\(r["badge"] == true) read=\(r["read"] == true) badge_cleared=\(r["badge_cleared"] == true) legacy_refused=\(r["legacy_refused"] == true) pause_cancelled_wait=\(r["pause_cancelled_wait"] == true) socket_gone=\(r["socket_gone"] == true)")
+                let keys = ["socket_0600", "recipient_zero_input", "badge", "read", "badge_cleared",
+                            "fifo_peek_and_take", "retry_wakes_nobody", "multi_message", "legacy_refused",
+                            "pause_cancelled_wait", "socket_gone_on_pause", "half_request_closed",
+                            "reenabled_healthy_client"]
+                print("UIPROBE-AGENT-MAIL " + keys.map { "\($0)=\(r[$0] == true)" }.joined(separator: " "))
                 mailCleanUp()
-                let failed = r.filter { !$0.value }.map(\.key)
-                guard failed.isEmpty, r.count == 8 else {
-                    throw ProbeFailure("agent mailbox checks failed: \(failed.sorted())")
-                }
+                let failed = keys.filter { r[$0] != true }
+                guard failed.isEmpty else { throw ProbeFailure("agent mailbox checks failed: \(failed)") }
             },
             onFailure: { mailCleanUp() }))
         // Founder ask: drag a tab onto a workspace chip to move it there. Runs

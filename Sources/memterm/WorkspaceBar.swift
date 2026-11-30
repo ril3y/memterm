@@ -240,6 +240,11 @@ final class WorkspaceBarView: NSVisualEffectView {
         for chip in chipsById.values { chip.refreshAgentBadge() }
     }
 
+    /// FR-66: unread agent mail per workspace, shown on its chip.
+    func showMailCounts(_ counts: [String: Int]) {
+        for (id, chip) in chipsById { chip.mailCount = counts[id] ?? 0 }
+    }
+
     func update(workspaces: [WorkspaceRow], activeId: String,
                 activity: [String: TabActivityState] = [:]) {
         let metrics = app.chromeMetrics
@@ -867,6 +872,11 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
         label.attributedStringValue = title(for: displayMode)
     }
 
+    /// FR-66: unread agent mail in this workspace's panes.
+    var mailCount = 0 {
+        didSet { if oldValue != mailCount { refreshTitle() } }
+    }
+
     /// The label text for a display mode; a dot chip has none.
     private func title(for mode: WorkspaceChipMode) -> NSAttributedString {
         let dimmed = isParked && !isActive
@@ -883,6 +893,12 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
                             : NSColor.secondaryLabelColor,
                          .font: NSFont.systemFont(ofSize: CGFloat(metrics.chipFontSize),
                                                   weight: isActive ? .medium : .regular)])
+        if mailCount > 0, mode != .dot {
+            title.append(NSAttributedString(
+                string: " ✉\(mailCount)",
+                attributes: [.foregroundColor: NSColor.controlAccentColor,
+                             .font: NSFont.systemFont(ofSize: CGFloat(metrics.chipSuffixFontSize))]))
+        }
         if isParked, mode == .full {
             title.append(NSAttributedString(
                 string: "  (parked)",

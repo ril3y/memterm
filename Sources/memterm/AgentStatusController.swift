@@ -335,7 +335,8 @@ final class AgentStatusController {
     /// it changed (agents start/stop, states move, tabs rename).
     func publishList() {
         let entries = listEntries()
-        let published = AgentList.Published(entries: entries, statusOn: app.config.agentsStatus)
+        let published = AgentList.Published(entries: entries, statusOn: app.config.agentsStatus,
+                                            messagingOn: app.agentMail.isRunning)
         guard published != shownList else { return }
         shownList = published
         for host in app.hosts { host.refreshAgentList(entries) }
@@ -354,6 +355,24 @@ final class AgentStatusController {
             item.target = app
             item.representedObject = entry.paneId
             menu.addItem(item)
+        }
+        // FR-66: messaging controls. A running shell is never enrolled in
+        // place; a new tab is the way to get one that is.
+        menu.addItem(.separator())
+        if published.messagingOn {
+            let newTab = NSMenuItem(title: "New Tab with Messaging",
+                                    action: #selector(MemtermAppDelegate.newWindowForTab(_:)), keyEquivalent: "")
+            newTab.target = app
+            menu.addItem(newTab)
+            let pause = NSMenuItem(title: "Pause Agent Messaging",
+                                   action: #selector(MemtermAppDelegate.toggleAgentMessaging(_:)), keyEquivalent: "")
+            pause.target = app
+            menu.addItem(pause)
+        } else {
+            let on = NSMenuItem(title: "Turn On Agent Messaging",
+                                action: #selector(MemtermAppDelegate.toggleAgentMessaging(_:)), keyEquivalent: "")
+            on.target = app
+            menu.addItem(on)
         }
     }
 
