@@ -5,14 +5,17 @@ import MemtermCore
 /// 0600, in the state dir) that exists only while `[agents] messaging` is on.
 /// Never writes into any terminal.
 ///
-/// Ownership: every descriptor belongs to the io queue. Connections are
-/// nonblocking, each with absolute deadlines (5 s to send a request, 5 s to
-/// take a reply), so one slow client never holds the queue. Requests are
-/// size-capped before parsing and handled on the main thread, where the
-/// mailbox lives. Inbox replies carry a mailbox reservation that is committed
-/// only once the reply was fully written, and released otherwise. Pausing
-/// bumps the server generation, closes the listener in its source's cancel
-/// handler and closes every connection of the old generation.
+/// Ownership: descriptors belong to the io queue. Each connection has a
+/// never-reused id (AgentConnectionTable); every request, waiter, timer and
+/// reply carries that id, so a late reply can only reach its own connection.
+/// Connections are nonblocking with absolute deadlines (5 s to send a request,
+/// 5 s to take a reply). A descriptor is closed only after the last dispatch
+/// source on it has finished cancelling. Requests are size-capped before
+/// parsing and handled on the main thread, where the mailbox lives. A
+/// consuming inbox reply carries a reservation that is committed once the
+/// reply was fully written, released (and the pane's waiters re-served)
+/// otherwise. Pausing bumps the server generation, closes the listener in its
+/// source's cancel handler and closes every connection.
 final class AgentMailServer {
     private unowned let app: MemtermAppDelegate
     let mailbox = AgentMailbox()
@@ -21,23 +24,28 @@ final class AgentMailServer {
     static let maxWaiters = 16
     static let ioDeadline: TimeInterval = 5
 
-    // io queue state
+    // MARK: io queue state
+
     private final class Connection {
+        let id: UInt64
         let fd: Int32
         let generation: Int
         var buffer = Data()
         var source: DispatchSourceProtocol?
         var deadline: DispatchSourceTimer?
         var closed = false
-        init(fd: Int32, generation: Int) { self.fd = fd; self.generation = generation }
+        var retiring = 0
+        init(id: UInt64, fd: Int32, generation: Int) { self.id = id; self.fd = fd; self.generation = generation }
     }
-    private var connections: [Int32: Connection] = [:]
+    private var table = AgentConnectionTable()
+    private var connections: [UInt64: Connection] = [:]
     private var listenSource: DispatchSourceRead?
     private var ioGeneration = 0
 
-    // main state
+    // MARK: main state
+
     private struct Waiter {
-        let fd: Int32
+        let conn: UInt64
         let generation: Int
         let token: String
         let paneId: String
@@ -45,9 +53,11 @@ final class AgentMailServer {
         let timer: DispatchSourceTimer
     }
     private var waiters: [Waiter] = []
+    private var inFlight: [Int: UInt64] = [:]        // consuming reservation -> connection
     private var generation = 0
     private var socketInode: ino_t?
     private var expiryTimer: Timer?
+    private var lastExpiredCount = 0
     private(set) var isRunning = false
     var probeWaiterCount: Int { waiters.count }
 
@@ -69,7 +79,7 @@ final class AgentMailServer {
             NSLog("memterm: agent messaging socket path too long: \(path)")
             return
         }
-        // Never remove something that isn't a stale socket of ours.
+        // Never remove something that isn't a stale socket.
         var st = stat()
         if lstat(path, &st) == 0 {
             guard (st.st_mode & S_IFMT) == S_IFSOCK else {
@@ -98,15 +108,15 @@ final class AgentMailServer {
             }
         }
         umask(oldMask)
-        guard bound == 0 else { close(fd); return }     // we created nothing: nothing to unlink
+        guard bound == 0 else { close(fd); return }      // nothing created: nothing to unlink
         guard chmod(path, 0o600) == 0, listen(fd, 16) == 0,
               fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
             close(fd)
             unlink(path)
             return
         }
-        var bound_st = stat()
-        socketInode = lstat(path, &bound_st) == 0 ? bound_st.st_ino : nil
+        var boundStat = stat()
+        socketInode = lstat(path, &boundStat) == 0 ? boundStat.st_ino : nil
         generation += 1
         let gen = generation
         io.async { [self] in
@@ -118,9 +128,9 @@ final class AgentMailServer {
             listenSource = source
         }
         isRunning = true
+        lastExpiredCount = mailbox.expiredCount
         expiryTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            guard let self, self.mailbox.expireNow() else { return }
-            self.app.agentMailChanged()
+            self?.checkExpiry()
         }
     }
 
@@ -130,9 +140,9 @@ final class AgentMailServer {
         expiryTimer?.invalidate()
         expiryTimer = nil
         for waiter in waiters { waiter.timer.cancel() }
-        let gone = waiters
+        let goneWaiters = waiters.map(\.conn)
         waiters.removeAll()
-        // Unlink only the socket we bound.
+        inFlight.removeAll()
         var st = stat()
         let path = socketURL.path
         if let inode = socketInode, lstat(path, &st) == 0, st.st_ino == inode { unlink(path) }
@@ -141,8 +151,8 @@ final class AgentMailServer {
             ioGeneration = -1
             listenSource?.cancel()          // its cancel handler closes the listener
             listenSource = nil
-            for waiter in gone { sendLocked(waiter.fd, AgentWire.error("cancelled: messaging paused"), done: nil) }
-            for connection in Array(connections.values) where !gone.contains(where: { $0.fd == connection.fd }) {
+            for conn in goneWaiters { sendLocked(conn, AgentWire.error("cancelled: messaging paused"), done: nil) }
+            for connection in Array(connections.values) where !goneWaiters.contains(connection.id) {
                 closeLocked(connection)
             }
         }
@@ -150,12 +160,21 @@ final class AgentMailServer {
         app.agentMailChanged()
     }
 
+    /// Repaints badges when any mail expired since the last look, whoever
+    /// expired it.
+    private func checkExpiry() {
+        mailbox.expireNow()
+        guard mailbox.expiredCount != lastExpiredCount else { return }
+        lastExpiredCount = mailbox.expiredCount
+        app.agentMailChanged()
+    }
+
     // MARK: Enrollment (called when a pane's shell is spawned)
 
     /// Environment entries for a freshly spawned shell, enrolling the pane in
     /// a new generation (the previous one is revoked through the server, so
-    /// its waits end too). Nil while messaging is off or no secure token can
-    /// be made: the pane stays unenrolled until a new spawn.
+    /// its waits and deliveries end too). Nil while messaging is off or no
+    /// secure token can be made.
     func enrollmentEnvironment(paneId: String, workspaceId: String, label: String) -> [String]? {
         guard isRunning else { return nil }
         revoke(paneId: paneId)
@@ -175,14 +194,19 @@ final class AgentMailServer {
     }
 
     /// The pane's shell exited, the pane closed, it moved workspace, or it is
-    /// about to re-enroll.
+    /// about to re-enroll: its waits end and deliveries in flight to it are
+    /// aborted (the mailbox cancels their mail).
     func revoke(paneId: String) {
-        let hadWaiters = waiters.contains { $0.paneId == paneId }
-        guard mailbox.isEnrolled(paneId: paneId) || hadWaiters else { return }
-        mailbox.revoke(paneId: paneId)
-        for waiter in waiters where waiter.paneId == paneId {
+        let paneWaiters = waiters.filter { $0.paneId == paneId }
+        guard mailbox.isEnrolled(paneId: paneId) || !paneWaiters.isEmpty else { return }
+        for reservation in mailbox.revoke(paneId: paneId) {
+            if let conn = inFlight.removeValue(forKey: reservation) {
+                io.async { [self] in if let c = connections[conn] { closeLocked(c) } }
+            }
+        }
+        for waiter in paneWaiters {
             waiter.timer.cancel()
-            reply(waiter.fd, waiter.generation, AgentWire.error("cancelled: pane no longer enrolled"))
+            reply(waiter.conn, waiter.generation, AgentWire.error("cancelled: pane no longer enrolled"))
         }
         waiters.removeAll { $0.paneId == paneId }
         app.agentMailChanged()
@@ -198,9 +222,9 @@ final class AgentMailServer {
             _ = fcntl(fd, F_SETFL, O_NONBLOCK)
             var one: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            let connection = Connection(fd: fd, generation: gen)
-            connections[fd] = connection
-            armDeadline(connection)
+            let connection = Connection(id: table.open(fd: fd), fd: fd, generation: gen)
+            connections[connection.id] = connection
+            armDeadline(connection, onExpire: nil)
             let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: io)
             source.setEventHandler { [weak self] in self?.readAvailable(connection) }
             connection.source = source
@@ -208,11 +232,14 @@ final class AgentMailServer {
         }
     }
 
-    private func armDeadline(_ connection: Connection) {
+    private func armDeadline(_ connection: Connection, onExpire: (() -> Void)?) {
         connection.deadline?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: io)
         timer.schedule(deadline: .now() + Self.ioDeadline)
-        timer.setEventHandler { [weak self] in self?.closeLocked(connection) }
+        timer.setEventHandler { [weak self] in
+            self?.closeLocked(connection)
+            onExpire?()
+        }
         timer.resume()
         connection.deadline = timer
     }
@@ -225,7 +252,7 @@ final class AgentMailServer {
             if n > 0 {
                 connection.buffer.append(chunk, count: n)
                 if connection.buffer.count > AgentWire.maxRequestBytes {
-                    sendLocked(connection.fd, AgentWire.error("request too large"), done: nil)
+                    sendLocked(connection.id, AgentWire.error("request too large"), done: nil)
                     return
                 }
                 if connection.buffer.contains(0x0A) { break }
@@ -243,15 +270,15 @@ final class AgentMailServer {
         var line = connection.buffer
         if let newline = line.firstIndex(of: 0x0A) { line = line.prefix(upTo: newline) }
         connection.buffer.removeAll()
-        let fd = connection.fd, gen = connection.generation
+        let conn = connection.id, gen = connection.generation
         (connection.source as? DispatchSourceRead)?.setEventHandler { [weak self] in
             self?.watchForHangUp(connection)
         }
         switch AgentWire.decodeRequest(Data(line)) {
         case .failure(let error):
-            sendLocked(fd, AgentWire.error(error == .tooLarge ? "request too large" : "malformed request"), done: nil)
+            sendLocked(conn, AgentWire.error(error == .tooLarge ? "request too large" : "malformed request"), done: nil)
         case .success(let request):
-            DispatchQueue.main.async { [weak self] in self?.handle(request, fd: fd, generation: gen) }
+            DispatchQueue.main.async { [weak self] in self?.handle(request, conn: conn, generation: gen) }
         }
     }
 
@@ -259,20 +286,22 @@ final class AgentMailServer {
         var byte: UInt8 = 0
         let n = read(connection.fd, &byte, 1)
         if n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-            let fd = connection.fd
+            let conn = connection.id
             closeLocked(connection)
-            DispatchQueue.main.async { [weak self] in self?.clientWentAway(fd: fd) }
+            DispatchQueue.main.async { [weak self] in self?.clientWentAway(conn: conn) }
         }
     }
 
-    /// Writes the whole reply (nonblocking, with a deadline) then closes;
-    /// `done` learns whether every byte was written.
-    private func sendLocked(_ fd: Int32, _ data: Data, done: ((Bool) -> Void)?) {
-        guard let connection = connections[fd], !connection.closed else { done?(false); return }
-        connection.source?.cancel()
-        connection.source = nil
-        armDeadline(connection)
+    /// Writes the whole reply to exactly that connection (nonblocking, with a
+    /// deadline), then closes it; `done` learns whether every byte was written.
+    private func sendLocked(_ conn: UInt64, _ data: Data, done: ((Bool) -> Void)?) {
+        guard let connection = connections[conn], !connection.closed, table.fd(for: conn) == connection.fd else {
+            done?(false)
+            return
+        }
+        retireSource(connection)
         var offset = 0
+        let fd = connection.fd
         func pump() -> Bool? {    // true done, false failed, nil would block
             while offset < data.count {
                 let n = data.withUnsafeBytes { write(fd, $0.baseAddress! + offset, data.count - offset) }
@@ -287,19 +316,31 @@ final class AgentMailServer {
             done?(finished)
             return
         }
+        var reported = false
+        func report(_ ok: Bool) { guard !reported else { return }; reported = true; done?(ok) }
+        armDeadline(connection) { report(false) }       // a deadline close is a failed write
         let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: io)
         source.setEventHandler { [weak self] in
             guard let finished = pump() else { return }
             self?.closeLocked(connection)
-            done?(finished)
+            report(finished)
         }
         connection.source = source
-        // A deadline close before completion counts as a failed write.
-        connection.deadline?.setEventHandler { [weak self] in
-            self?.closeLocked(connection)
-            done?(false)
-        }
         source.resume()
+    }
+
+    /// Cancels the connection's current source; the fd stays open until every
+    /// cancelled source has finished cancelling (see closeLocked).
+    private func retireSource(_ connection: Connection) {
+        guard let source = connection.source else { return }
+        connection.source = nil
+        connection.retiring += 1
+        let fd = connection.fd
+        source.setCancelHandler {   // strong: the fd must close even after the table drops it
+            connection.retiring -= 1
+            if connection.closed, connection.retiring == 0 { close(fd) }
+        }
+        source.cancel()
     }
 
     private func closeLocked(_ connection: Connection) {
@@ -307,142 +348,153 @@ final class AgentMailServer {
         connection.closed = true
         connection.deadline?.cancel()
         connection.deadline = nil
-        connections[connection.fd] = nil
-        let fd = connection.fd
-        if let source = connection.source {
-            source.setCancelHandler { close(fd) }     // the fd outlives its last source
-            source.cancel()
-            connection.source = nil
-        } else {
-            close(fd)
-        }
+        connections[connection.id] = nil
+        table.close(connection.id)
+        retireSource(connection)
+        if connection.retiring == 0 { close(connection.fd) }
     }
 
     // MARK: Requests (main thread)
 
-    private func reply(_ fd: Int32, _ gen: Int, _ data: Data, reservation: Int? = nil) {
+    private func reply(_ conn: UInt64, _ gen: Int, _ data: Data, reservation: Int? = nil) {
         io.async { [weak self] in
             guard let self else { return }
             guard gen == self.ioGeneration else {
-                if let reservation { DispatchQueue.main.async { self.mailbox.release(reservation) } }
+                if let reservation { DispatchQueue.main.async { self.settle(reservation, written: false) } }
                 return
             }
-            self.sendLocked(fd, data) { written in
+            self.sendLocked(conn, data) { written in
                 guard let reservation else { return }
-                DispatchQueue.main.async {
-                    if written { self.mailbox.commit(reservation) } else { self.mailbox.release(reservation) }
-                    self.app.agentMailChanged()
-                }
+                DispatchQueue.main.async { self.settle(reservation, written: written) }
             }
         }
     }
 
-    private func clientWentAway(fd: Int32) {
-        guard let index = waiters.firstIndex(where: { $0.fd == fd }) else { return }
+    /// A consuming delivery finished: commit (then serve mail that arrived
+    /// meanwhile) or put the mail back and serve the pane's next waiter.
+    private func settle(_ reservation: Int, written: Bool) {
+        guard inFlight.removeValue(forKey: reservation) != nil else { return }  // aborted by revoke/pause
+        let pane = written ? mailbox.commit(reservation) : mailbox.release(reservation)
+        if let pane { serveWaiters(paneId: pane) }
+        app.agentMailChanged()
+    }
+
+    private func clientWentAway(conn: UInt64) {
+        guard let index = waiters.firstIndex(where: { $0.conn == conn }) else { return }
         waiters[index].timer.cancel()
         waiters.remove(at: index)
     }
 
-    private func handle(_ request: AgentWire.Request, fd: Int32, generation gen: Int) {
+    private func handle(_ request: AgentWire.Request, conn: UInt64, generation gen: Int) {
         guard isRunning, gen == generation else { return }
         let token = request.token
         switch request.op {
         case .list:
             guard let peers = mailbox.list(token: token) else {
-                reply(fd, gen, AgentWire.error(AgentMailbox.Refusal.notEnrolled.rawValue)); return
+                reply(conn, gen, AgentWire.error(AgentMailbox.Refusal.notEnrolled.rawValue)); return
             }
-            reply(fd, gen, AgentWire.ok(["peers": peers.map { describe($0) }]))
+            reply(conn, gen, AgentWire.ok(["peers": peers.map { describe($0) }]))
         case .send:
             let (result, newlyQueued) = mailbox.sendDetailed(token: token, to: request.to ?? "",
                                                              body: request.body ?? "", requestId: request.id)
             switch result {
             case .queued(let id):
-                reply(fd, gen, AgentWire.ok(["id": id]))
+                reply(conn, gen, AgentWire.ok(["id": id]))
                 if newlyQueued, let to = request.to {
                     serveWaiters(paneId: to)
                     app.agentMailChanged()
                 }
             case .refused(let reason):
-                reply(fd, gen, AgentWire.error(reason.rawValue))
+                reply(conn, gen, AgentWire.error(reason.rawValue))
             }
         case .inbox:
             guard let paneId = mailbox.paneId(forToken: token) else {
-                reply(fd, gen, AgentWire.error(AgentMailbox.Refusal.notEnrolled.rawValue)); return
+                reply(conn, gen, AgentWire.error(AgentMailbox.Refusal.notEnrolled.rawValue)); return
             }
-            if mailbox.unreadCount(paneId: paneId) == 0, let wait = request.wait, wait > 0 {
+            // Wait while nothing is takeable right now (mail in flight to
+            // another read of this pane is not takeable).
+            if mailbox.deliverableCount(paneId: paneId) == 0, let wait = request.wait, wait > 0 {
                 guard waiters.count < Self.maxWaiters else {
-                    reply(fd, gen, AgentWire.error("too many waiters")); return
+                    reply(conn, gen, AgentWire.error("too many waiters")); return
                 }
                 let timer = DispatchSource.makeTimerSource(queue: .main)
                 timer.schedule(deadline: .now() + wait)
-                timer.setEventHandler { [weak self] in self?.timeOut(fd: fd) }
-                waiters.append(Waiter(fd: fd, generation: gen, token: token, paneId: paneId,
+                timer.setEventHandler { [weak self] in self?.timeOut(conn: conn) }
+                waiters.append(Waiter(conn: conn, generation: gen, token: token, paneId: paneId,
                                       peek: request.peek, timer: timer))
                 timer.resume()
                 return
             }
-            deliver(fd: fd, generation: gen, token: token, peek: request.peek)
+            deliver(conn: conn, generation: gen, token: token, peek: request.peek)
         case .status:
-            reply(fd, gen, AgentWire.ok(["status": mailbox.status(token: token, id: request.id ?? "").rawValue]))
+            reply(conn, gen, AgentWire.ok(["status": mailbox.status(token: token, id: request.id ?? "").rawValue]))
         case .cancel:
             if mailbox.cancel(token: token, id: request.id ?? "") {
-                reply(fd, gen, AgentWire.ok())
+                reply(conn, gen, AgentWire.ok())
                 app.agentMailChanged()
             } else {
-                reply(fd, gen, AgentWire.error("not cancellable"))
+                reply(conn, gen, AgentWire.error("not cancellable"))
             }
         }
     }
 
-    /// Current tab label, agent kind and state for a peer (not the spawn-time label).
+    /// Current tab label (sanitized), agent kind and state for a peer.
     private func describe(_ peer: AgentMailbox.Peer) -> [String: Any] {
         var info: [String: Any] = ["handle": peer.handle, "label": peer.label]
         for controller in app.controllers {
             guard let pane = controller.allPanes().first(where: { $0.paneId == peer.handle }) else { continue }
-            info["label"] = controller.titleWithoutMail
+            info["label"] = AgentMailbox.sanitizedLabel(controller.titleWithoutMail)
             if let kind = pane.agentKind {
                 info["kind"] = kind.rawValue
-                info["state"] = AgentList.stateLabel(app.agentStatus.badge(forPane: pane.paneId))
+                info["state"] = app.config.agentsStatus
+                    ? AgentList.stateLabel(app.agentStatus.badge(forPane: pane.paneId)) : "untracked"
             }
         }
         return info
     }
 
-    private func deliver(fd: Int32, generation gen: Int, token: String, peek: Bool) {
+    private func deliver(conn: UInt64, generation gen: Int, token: String, peek: Bool) {
+        func encode(_ messages: [AgentMailbox.Message]) -> Data {
+            AgentWire.ok(["messages": messages.map {
+                ["id": $0.id, "from": $0.senderHandle, "label": $0.senderLabel, "body": $0.body]
+            }])
+        }
         if peek {
             // A peek takes nothing, so it needs no reservation.
             guard let messages = mailbox.inbox(token: token, peek: true) else {
-                reply(fd, gen, AgentWire.error(AgentMailbox.Refusal.notEnrolled.rawValue)); return
+                reply(conn, gen, AgentWire.error(AgentMailbox.Refusal.notEnrolled.rawValue)); return
             }
-            reply(fd, gen, AgentWire.ok(["messages": messages.map {
-                ["id": $0.id, "from": $0.senderHandle, "label": $0.senderLabel, "body": $0.body]
-            }]))
+            reply(conn, gen, encode(messages))
             return
         }
         guard let reservation = mailbox.reserveInbox(token: token, peek: false) else {
-            reply(fd, gen, AgentWire.error(AgentMailbox.Refusal.notEnrolled.rawValue)); return
+            reply(conn, gen, AgentWire.error(AgentMailbox.Refusal.notEnrolled.rawValue)); return
         }
-        reply(fd, gen, AgentWire.ok(["messages": reservation.messages.map {
-            ["id": $0.id, "from": $0.senderHandle, "label": $0.senderLabel, "body": $0.body]
-        }]), reservation: reservation.id)
+        if reservation.messages.isEmpty {
+            reply(conn, gen, encode([]))
+            return
+        }
+        inFlight[reservation.id] = conn
+        reply(conn, gen, encode(reservation.messages), reservation: reservation.id)
     }
 
-    /// New mail for a pane: waiters are served oldest first. A peeking waiter
-    /// sees it without taking it, so the next waiter is served too; the first
-    /// consuming waiter takes it (main thread: never two takers).
+    /// Mail is takeable for a pane: waiters are served oldest first. A peeking
+    /// waiter sees it without taking it, so the next waiter is served too; the
+    /// first consuming waiter takes it. Nothing is served while a consuming
+    /// delivery to the pane is in flight (it re-serves when it settles).
     private func serveWaiters(paneId: String) {
         while let index = waiters.firstIndex(where: { $0.paneId == paneId }),
-              mailbox.unreadCount(paneId: paneId) > 0 {
+              mailbox.deliverableCount(paneId: paneId) > 0 {
             let waiter = waiters.remove(at: index)
             waiter.timer.cancel()
-            deliver(fd: waiter.fd, generation: waiter.generation, token: waiter.token, peek: waiter.peek)
+            deliver(conn: waiter.conn, generation: waiter.generation, token: waiter.token, peek: waiter.peek)
             if !waiter.peek { break }
         }
     }
 
-    private func timeOut(fd: Int32) {
-        guard let index = waiters.firstIndex(where: { $0.fd == fd }) else { return }
+    private func timeOut(conn: UInt64) {
+        guard let index = waiters.firstIndex(where: { $0.conn == conn }) else { return }
         let waiter = waiters.remove(at: index)
-        reply(waiter.fd, waiter.generation, AgentWire.ok(["messages": [[String: Any]]()]))
+        reply(waiter.conn, waiter.generation, AgentWire.ok(["messages": [[String: Any]]()]))
     }
 }

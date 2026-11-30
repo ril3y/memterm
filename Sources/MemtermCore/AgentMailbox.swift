@@ -129,6 +129,9 @@ public final class AgentMailbox {
     private var nextReservation = 0
     private var lastExpiry = Date.distantPast
     public private(set) var activity: [ActivityRecord] = []
+    /// Monotonic count of expired messages, whoever expired them; the server
+    /// repaints badges when it moves.
+    public private(set) var expiredCount = 0
 
     public init(limits: Limits = Limits(), now: @escaping () -> Date = Date.init,
                 random: @escaping (inout [UInt8]) -> Bool = AgentMailbox.systemRandom) {
@@ -159,8 +162,9 @@ public final class AgentMailbox {
 
     /// Revokes a pane's current generation: its token stops working, mail to
     /// it and mail it sent that is still queued are cancelled.
-    public func revoke(paneId: String) {
-        guard let token = tokenByPane.removeValue(forKey: paneId) else { return }
+    @discardableResult
+    public func revoke(paneId: String) -> [Int] {
+        guard let token = tokenByPane.removeValue(forKey: paneId) else { return [] }
         byToken[token] = nil
         for queued in queues.removeValue(forKey: paneId) ?? [] {
             setStatus(queued.message.id, .cancelled)
@@ -172,14 +176,23 @@ public final class AgentMailbox {
                 for queued in drop { setStatus(queued.message.id, .cancelled) }
             }
         }
+        // Deliveries in flight to this pane are aborted: their mail is
+        // cancelled, and the caller (the server) drops those replies.
+        var aborted: [Int] = []
         for (id, reservation) in reservations where reservation.paneId == paneId {
             reservations[id] = nil
+            aborted.append(id)
+            for queued in reservation.items { setStatus(queued.message.id, .cancelled) }
         }
+        return aborted.sorted()
     }
 
     /// Kill switch: everything goes, nothing is enrolled.
     public func pause() {
         for paneId in Array(tokenByPane.keys) { revoke(paneId: paneId) }
+        for (_, reservation) in reservations {
+            for queued in reservation.items { setStatus(queued.message.id, .cancelled) }
+        }
         queues.removeAll()
         reservations.removeAll()
         accepted.removeAll()
@@ -283,6 +296,12 @@ public final class AgentMailbox {
     public func reserveInbox(token: String, peek: Bool) -> Reservation? {
         guard let me = byToken[token] else { return nil }
         expireIfDue()
+        // One consuming delivery per pane at a time, so a rollback can put
+        // its messages back in front without reordering anything.
+        if !peek, hasConsumingReservation(paneId: me.paneId) {
+            nextReservation += 1
+            return Reservation(id: nextReservation, messages: [], consuming: true)
+        }
         var deliverable: [Queued] = []
         for queued in queues[me.paneId] ?? [] {
             let senderOK = tokenByPane[queued.senderPaneId].flatMap { byToken[$0] }
@@ -300,9 +319,11 @@ public final class AgentMailbox {
         return Reservation(id: nextReservation, messages: deliverable.map(\.message), consuming: !peek)
     }
 
-    /// The reply carrying a reservation was fully written.
-    public func commit(_ id: Int) {
-        guard let reservation = reservations.removeValue(forKey: id) else { return }
+    /// The reply carrying a reservation was fully written. Returns the pane,
+    /// so the server can serve mail that arrived meanwhile.
+    @discardableResult
+    public func commit(_ id: Int) -> String? {
+        guard let reservation = reservations.removeValue(forKey: id) else { return nil }
         if reservation.consuming {
             for queued in reservation.items {
                 setStatus(queued.message.id, .read)
@@ -312,12 +333,26 @@ public final class AgentMailbox {
         } else {
             putBack(reservation.items, for: reservation.paneId)
         }
+        return reservation.paneId
     }
 
-    /// The reply never arrived: the messages go back, in order, ahead of newer mail.
-    public func release(_ id: Int) {
-        guard let reservation = reservations.removeValue(forKey: id) else { return }
+    /// The reply never arrived: the messages go back, in order, ahead of newer
+    /// mail. Returns the pane, so the server can wake its other waiters.
+    @discardableResult
+    public func release(_ id: Int) -> String? {
+        guard let reservation = reservations.removeValue(forKey: id) else { return nil }
         putBack(reservation.items, for: reservation.paneId)
+        return reservation.paneId
+    }
+
+    public func hasConsumingReservation(paneId: String) -> Bool {
+        reservations.values.contains { $0.paneId == paneId && $0.consuming }
+    }
+
+    /// Mail a reader could take right now (excludes deliveries in flight):
+    /// the inbox wait predicate. `unreadCount` is for badges and capacity.
+    public func deliverableCount(paneId: String) -> Int {
+        hasConsumingReservation(paneId: paneId) ? 0 : (queues[paneId]?.count ?? 0)
     }
 
     private func putBack(_ items: [Queued], for paneId: String) {
@@ -386,6 +421,7 @@ public final class AgentMailbox {
             if !old.isEmpty {
                 queues[pane] = keep
                 changed = true
+                expiredCount += old.count
                 for queued in old {
                     setStatus(queued.message.id, .expired)
                     log("expired", sender: queued.senderPaneId, recipient: pane, bytes: 0)
@@ -431,7 +467,7 @@ public final class AgentMailbox {
         }))
     }
 
-    static func sanitizedLabel(_ label: String) -> String {
+    public static func sanitizedLabel(_ label: String) -> String {
         String(sanitizedBody(label).replacingOccurrences(of: "\n", with: " ").prefix(64))
     }
 
@@ -449,4 +485,21 @@ private extension Array {
         for element in self { if keep(element) { k.append(element) } else { d.append(element) } }
         return (k, d)
     }
+}
+
+/// FR-66: connections are named by a never-reused id, not by their file
+/// descriptor (which the system reuses), so a late reply can only reach the
+/// connection it was meant for.
+public struct AgentConnectionTable {
+    private var fds: [UInt64: Int32] = [:]
+    private var next: UInt64 = 0
+    public init() {}
+    public mutating func open(fd: Int32) -> UInt64 {
+        next += 1
+        fds[next] = fd
+        return next
+    }
+    public func fd(for id: UInt64) -> Int32? { fds[id] }
+    public mutating func close(_ id: UInt64) { fds[id] = nil }
+    public var count: Int { fds.count }
 }

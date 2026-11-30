@@ -73,8 +73,12 @@ enum AgentCLI {
         }
         switch op {
         case .list:
+            // handle, current tab label, agent kind and state ("-" when the
+            // pane runs no agent).
             for peer in response["peers"] as? [[String: Any]] ?? [] {
-                print("\(peer["handle"] as? String ?? "")\t\(peer["label"] as? String ?? "")")
+                let fields = [peer["handle"] as? String ?? "", peer["label"] as? String ?? "",
+                              peer["kind"] as? String ?? "-", peer["state"] as? String ?? "-"]
+                print(fields.joined(separator: "\t"))
             }
         case .send:
             print("queued \(response["id"] as? String ?? "")")

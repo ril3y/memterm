@@ -275,3 +275,68 @@ final class AgentMessagingConfigTests: XCTestCase {
         XCTAssertTrue(parsed.agentsMessaging)
     }
 }
+
+/// Codex review of 61f0f15: reservation transitions and connection identity.
+final class AgentMailboxReservationTests: XCTestCase {
+    private var now = Date(timeIntervalSince1970: 1_000_000)
+    private func mailbox() -> AgentMailbox { AgentMailbox(now: { [unowned self] in self.now }) }
+
+    func testReserveWaitReleaseRestoresDeliverableMail() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
+        _ = box.send(token: a, to: "B", body: "x", requestId: nil)
+        guard let r = box.reserveInbox(token: b, peek: false) else { return XCTFail() }
+        XCTAssertEqual(box.deliverableCount(paneId: "B"), 0)     // a waiter must wait, not return empty
+        XCTAssertEqual(box.unreadCount(paneId: "B"), 1)          // badges still count it
+        XCTAssertTrue(box.hasConsumingReservation(paneId: "B"))
+        XCTAssertEqual(box.release(r.id), "B")                   // the server wakes B's waiters
+        XCTAssertEqual(box.deliverableCount(paneId: "B"), 1)
+    }
+
+    func testConsumingReservationsAreSerializedPerPane() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let c = box.enroll(paneId: "C", workspaceId: "w", label: "c")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
+        _ = box.send(token: a, to: "B", body: "one", requestId: nil)
+        guard let first = box.reserveInbox(token: b, peek: false) else { return XCTFail() }
+        _ = box.send(token: c, to: "B", body: "two", requestId: nil)
+        XCTAssertEqual(box.reserveInbox(token: b, peek: false)?.messages.count, 0)  // one taker at a time
+        box.release(first.id)
+        XCTAssertEqual(box.inbox(token: b, peek: false)?.map(\.body), ["one", "two"])  // order kept
+    }
+
+    func testRecipientRevokedMidDeliveryCancelsSenderStatus() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
+        guard case .queued(let id) = box.send(token: a, to: "B", body: "x", requestId: nil),
+              let r = box.reserveInbox(token: b, peek: false) else { return XCTFail() }
+        let revoked = box.revoke(paneId: "B")
+        XCTAssertEqual(revoked, [r.id])                          // the server aborts that delivery
+        XCTAssertEqual(box.status(token: a, id: id), .cancelled)
+    }
+
+    func testExpiryIsNoticedWhoeverExpiresFirst() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        _ = box.enroll(paneId: "B", workspaceId: "w", label: "b")
+        _ = box.send(token: a, to: "B", body: "x", requestId: nil)
+        let before = box.expiredCount
+        now += 3601
+        _ = box.status(token: a, id: "anything")                 // some other call expires it first
+        XCTAssertEqual(box.expiredCount, before + 1)
+        XCTAssertFalse(box.expireNow())                          // nothing left, but the counter moved
+    }
+
+    func testConnectionTableNeverHandsAnOldReplyToAReusedDescriptor() {
+        var table = AgentConnectionTable()
+        let old = table.open(fd: 7)
+        table.close(old)
+        let reused = table.open(fd: 7)
+        XCTAssertNotEqual(old, reused)
+        XCTAssertNil(table.fd(for: old))                         // the old reply finds no connection
+        XCTAssertEqual(table.fd(for: reused), 7)
+    }
+}
