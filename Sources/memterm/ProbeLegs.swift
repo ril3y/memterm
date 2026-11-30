@@ -824,26 +824,51 @@ extension MemtermAppDelegate {
                     throw ProbeFailure("⌘-click / ⇧-click / plain click selection rules broke")
                 }
             }))
-        // Right-click ▸ Add to Group ▸ New Group…: one sheet; an empty name
-        // falls back to "Group N".
+        // The group sheet offers the color presets; picking a color and
+        // cancelling creates nothing.
+        func openNewGroupSheet() {
+            guard let host = keyHost(), tg7Tabs.count == 6 else { return }
+            let strip = host.tabStrip!
+            strip.probeClickTab(tg7Tabs[1].tabId, modifiers: [])
+            strip.probeClickTab(tg7Tabs[2].tabId, modifiers: .command)
+            guard let menu = strip.probeContextMenu(for: tg7Tabs[1].tabId),
+                  let add = menu.items.first(where: { $0.title == "Add to Group" })?.submenu,
+                  let item = add.items.first(where: { $0.title == "New Group…" }),
+                  let action = item.action else { return }
+            NSApp.sendAction(action, to: item.target, from: item)
+        }
         probe.addStateful(ProbeStep(
-            name: "tab-group-menu-new-group", timeout: 5,
-            action: { [self] in
-                guard let host = keyHost(), tg7Tabs.count == 6 else { return }
-                let strip = host.tabStrip!
-                strip.probeClickTab(tg7Tabs[1].tabId, modifiers: [])
-                strip.probeClickTab(tg7Tabs[2].tabId, modifiers: .command)
-                guard let menu = strip.probeContextMenu(for: tg7Tabs[1].tabId),
-                      let add = menu.items.first(where: { $0.title == "Add to Group" })?.submenu,
-                      let item = add.items.first(where: { $0.title == "New Group…" }),
-                      let action = item.action else { return }
-                NSApp.sendAction(action, to: item.target, from: item)
-            },
+            name: "tab-group-sheet-cancel", timeout: 5,
+            action: { openNewGroupSheet() },
             condition: { [self] in keyHost()?.window?.attachedSheet != nil },
             assert: { [self] in
                 guard let sheet = keyHost()?.window?.attachedSheet, let root = sheet.contentView,
-                      let field = probeFindField(root) else { throw ProbeFailure("New Group did not open a sheet") }
+                      let popup = probeFindPopUp(root), popup.numberOfItems > 3 else {
+                    throw ProbeFailure("the group sheet has no color presets")
+                }
+                popup.selectItem(at: 3)
+                probeSendKey(sheet, keyCode: 53, characters: "\u{1b}")
+            }))
+        probe.addStateful(ProbeStep(
+            name: "tab-group-sheet-cancelled", timeout: 5,
+            condition: { [self] in keyHost()?.window?.attachedSheet == nil },
+            assert: { [self] in
+                print("UIPROBE-TABGROUP-SHEET cancelled_created_nothing=\(tg7Tabs[1].tabGroupId == nil)")
+                guard tg7Tabs[1].tabGroupId == nil else { throw ProbeFailure("a cancelled group sheet created a group") }
+            }))
+        // Right-click ▸ Add to Group ▸ New Group…: one sheet; an empty name
+        // falls back to "Group N"; the chosen color sticks.
+        probe.addStateful(ProbeStep(
+            name: "tab-group-menu-new-group", timeout: 5,
+            action: { openNewGroupSheet() },
+            condition: { [self] in keyHost()?.window?.attachedSheet != nil },
+            assert: { [self] in
+                guard let sheet = keyHost()?.window?.attachedSheet, let root = sheet.contentView,
+                      let field = probeFindField(root), let popup = probeFindPopUp(root) else {
+                    throw ProbeFailure("New Group did not open a sheet")
+                }
                 field.stringValue = ""
+                popup.selectItem(at: 3)
                 guard probePressReturn(in: sheet, expectedTitle: "Create") else {
                     throw ProbeFailure("Return is not the sheet's Create")
                 }
@@ -859,9 +884,10 @@ extension MemtermAppDelegate {
                 let members = host.tabs.filter { $0.tabGroupId == id }.map(\.tabId)
                 let contiguous = TabGroupOrder.isContiguous(host.entries())
                 let label = host.tabStrip.probeGroupLabelText(of: id) ?? ""
-                print("UIPROBE-TABGROUP-NEW name=\(group.name.debugDescription) members=\(members.count) contiguous=\(contiguous) label=\(label.debugDescription) selection_cleared=\(host.tabStrip.probeSelection.isEmpty)")
+                let pickedColor = group.color == Self.workspaceColorPresets[3].hex
+                print("UIPROBE-TABGROUP-NEW name=\(group.name.debugDescription) members=\(members.count) contiguous=\(contiguous) label=\(label.debugDescription) picked_color=\(pickedColor) selection_cleared=\(host.tabStrip.probeSelection.isEmpty)")
                 guard group.name.hasPrefix("Group "), members == [tg7Tabs[1].tabId, tg7Tabs[2].tabId],
-                      contiguous, label == group.name else {
+                      contiguous, label == group.name, pickedColor else {
                     throw ProbeFailure("New Group did not group the selection under a default name")
                 }
             }))
@@ -928,6 +954,90 @@ extension MemtermAppDelegate {
                     throw ProbeFailure("Collapse/Expand All did not apply to every group in the window")
                 }
             }))
+        // Codex Task 7 review: a dragged selection keeps its order even when
+        // the drag crosses another selected tab; a release over the tab's own
+        // workspace chip changes nothing.
+        probe.addStateful(ProbeStep(
+            name: "tab-group-multi-drag-order",
+            assert: { [self] in
+                guard let host = keyHost() else { throw ProbeFailure("no key host") }
+                let strip = host.tabStrip!
+                for tab in host.tabs where tab.tabGroupId != nil { tab.tabGroupId = nil }
+                tabGroupsChanged(in: host)
+                let (a, c, d) = (host.tabs[0], host.tabs[2], host.tabs[3])
+                strip.probeClickTab(a.tabId, modifiers: [])
+                strip.probeClickTab(c.tabId, modifiers: .command)
+                guard let dFrame = strip.probeItemFrameInWindow(of: d.tabId) else { throw ProbeFailure("no frame for d") }
+                _ = strip.probeDragTab(a.tabId, to: NSPoint(x: dFrame.maxX - 2, y: dFrame.midY))
+                let ids = host.tabs.map(\.tabId)
+                let ia = ids.firstIndex(of: a.tabId) ?? -1, ic = ids.firstIndex(of: c.tabId) ?? -1
+                let id_ = ids.firstIndex(of: d.tabId) ?? -1
+                print("UIPROBE-TABGROUP-MULTIDRAG a=\(ia) c=\(ic) d=\(id_) block_in_order=\(ic == ia + 1) after_d=\(ia > id_)")
+                guard ic == ia + 1, ia > id_ else {
+                    throw ProbeFailure("a dragged selection lost its order (or did not land past d)")
+                }
+            }))
+        probe.addStateful(ProbeStep(
+            name: "tab-group-own-chip-noop",
+            assert: { [self] in
+                guard let host = keyHost(), let bar = host.workspaceBar, !bar.isHidden else {
+                    probe.skipLine(step: "tab-group-own-chip-noop", reason: "workspace_bar=false")
+                    return
+                }
+                let strip = host.tabStrip!
+                let (a, c) = (host.tabs[0], host.tabs[2])
+                strip.probeClickTab(a.tabId, modifiers: [])
+                strip.probeClickTab(c.tabId, modifiers: .command)
+                guard let own = bar.probeChipView(a.workspaceId) else { throw ProbeFailure("no own chip") }
+                let before = host.tabs.map(\.tabId)
+                _ = strip.probeDragTab(a.tabId, to: own.convert(NSPoint(x: own.bounds.midX, y: own.bounds.midY), to: nil))
+                let after = host.tabs.map(\.tabId)
+                print("UIPROBE-TABGROUP-OWNCHIP unchanged=\(before == after) same_workspace=\(a.workspaceId == c.workspaceId)")
+                guard before == after else { throw ProbeFailure("a release over the tab's own chip gathered or moved tabs") }
+            }))
+        // The selection clears when a group holding selected tabs collapses,
+        // on Esc, and on a workspace switch; Esc with no selection still
+        // reaches the terminal.
+        probe.addStateful(ProbeStep(
+            name: "tab-group-selection-clears", timeout: 10,
+            assert: { [self] in
+                guard let host = keyHost(), let window = host.window else { throw ProbeFailure("no key host") }
+                let strip = host.tabStrip!
+                let (b, d) = (host.tabs[1], host.tabs[3])
+                guard let g = createGroup(named: "Clears", from: [b]) else { throw ProbeFailure("no group") }
+                strip.probeClickTab(b.tabId, modifiers: [])
+                strip.probeClickTab(d.tabId, modifiers: .command)
+                let spanning = strip.probeSelection.count == 2
+                setGroupCollapsed(g, true)
+                let clearedByCollapse = strip.probeSelection.isEmpty
+                setGroupCollapsed(g, false)
+                strip.probeClickTab(host.tabs[0].tabId, modifiers: [])
+                strip.probeClickTab(d.tabId, modifiers: .command)
+                let pane = host.selectedTab?.currentPane()
+                let bytesBefore = pane?.probeInputBytes ?? 0
+                probeSendKey(window, keyCode: 53, characters: "\u{1b}")
+                let clearedByEsc = strip.probeSelection.isEmpty
+                let escSwallowed = (pane?.probeInputBytes ?? 0) == bytesBefore
+                probeSendKey(window, keyCode: 53, characters: "\u{1b}")
+                let escReachedTerminal = (pane?.probeInputBytes ?? 0) > bytesBefore
+                pane?.send(txt: "\u{03}")   // leave the shell's line editor clean
+                strip.probeClickTab(host.tabs[0].tabId, modifiers: [])
+                strip.probeClickTab(d.tabId, modifiers: .command)
+                var clearedBySwitch = false
+                if let other = createWorkspace(named: "Selection Probe") {
+                    switchToWorkspace(other)
+                    switchToWorkspace(StateStore.defaultWorkspaceId)
+                    clearedBySwitch = keyHost()?.tabStrip.probeSelection.isEmpty == true
+                    forgetWorkspace(other)
+                }
+                for tab in host.tabs where tab.tabGroupId != nil { tab.tabGroupId = nil }
+                tabGroupsChanged(in: host)
+                print("UIPROBE-TABGROUP-CLEARS spanning=\(spanning) collapse=\(clearedByCollapse) esc=\(clearedByEsc) esc_swallowed=\(escSwallowed) esc_reached_terminal=\(escReachedTerminal) switch=\(clearedBySwitch)")
+                guard spanning, clearedByCollapse, clearedByEsc, escSwallowed, escReachedTerminal, clearedBySwitch else {
+                    throw ProbeFailure("the selection did not clear on collapse / Esc / switch, or Esc stopped reaching the terminal")
+                }
+            }))
+
         // Close a multi-selection that includes the selected tab: one confirm
         // (when confirm_close_tab is on), every target closed (review focus #5).
         var tg7Closing: [TerminalWindowController] = []
@@ -7819,6 +7929,12 @@ extension MemtermAppDelegate {
 // MARK: - Sheet-inspection helpers (council #1 legs)
 
 /// First editable text field in a view tree (an NSAlert accessory field).
+func probeFindPopUp(_ view: NSView) -> NSPopUpButton? {
+    if let popup = view as? NSPopUpButton { return popup }
+    for sub in view.subviews { if let found = probeFindPopUp(sub) { return found } }
+    return nil
+}
+
 func probeFindField(_ view: NSView) -> NSTextField? {
     if let field = view as? NSTextField, field.isEditable { return field }
     for sub in view.subviews {

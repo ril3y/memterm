@@ -677,13 +677,20 @@ extension MemtermAppDelegate {
     /// Asks for a name, creates the workspace and moves the tab into it (the
     /// tab menu item, and a tab dropped on the bare workspace bar).
     func newWorkspace(fromTab controller: TerminalWindowController) {
+        newWorkspace(fromTabs: [controller])
+    }
+
+    /// FR-67: a multi-tab drag onto empty bar space moves every dragged tab
+    /// into the new workspace behind one prompt.
+    func newWorkspace(fromTabs tabs: [TerminalWindowController]) {
+        guard !tabs.isEmpty else { return }
         let count = memory?.store.listWorkspaces().count ?? 0
-        promptForText(title: "New Workspace from Tab",
+        let title = tabs.count == 1 ? "New Workspace from Tab" : "New Workspace from \(tabs.count) Tabs"
+        promptForText(title: title,
                       message: "Name the new workspace:",
-                      initial: "Workspace \(count + 1)", verb: "Create") { [weak self, weak controller] name in
-            guard let self, let controller,
-                  let id = self.createWorkspace(named: name) else { return }
-            self.moveTab(controller, toWorkspace: id)
+                      initial: "Workspace \(count + 1)", verb: "Create") { [weak self] name in
+            guard let self, let id = self.createWorkspace(named: name) else { return }
+            for tab in tabs { self.moveTab(tab, toWorkspace: id) }
         }
     }
 
@@ -847,10 +854,8 @@ extension MemtermAppDelegate {
     /// ("Create" / "Rename", never "OK"); Enter commits, Esc cancels — both
     /// native NSAlert key equivalents. `then` runs only on commit with a
     /// non-empty trimmed name.
-    /// `emptyFallback` (FR-67 New Group): an empty name commits this instead
-    /// of doing nothing.
     func promptForText(title: String, message: String, initial: String,
-                       verb: String, emptyFallback: String? = nil, then: @escaping (String) -> Void) {
+                       verb: String, then: @escaping (String) -> Void) {
         guard let window = keyHost()?.window else { return }
         let alert = NSAlert()
         alert.messageText = title
@@ -864,10 +869,7 @@ extension MemtermAppDelegate {
         alert.beginSheetModal(for: window) { response in
             guard response == .alertFirstButtonReturn else { return }
             let name = field.stringValue.trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else {
-                if let emptyFallback { then(emptyFallback) }
-                return
-            }
+            guard !name.isEmpty else { return }
             then(name)
         }
         alert.window.makeFirstResponder(field)

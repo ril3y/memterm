@@ -168,18 +168,55 @@ extension MemtermAppDelegate {
         guard let first = tabs.first, first.host != nil else { return }
         let inWorkspace = tabGroups.values.filter { $0.workspaceId == first.workspaceId }
         let name = TabGroupOrder.defaultName(existing: inWorkspace.map(\.name))
-        promptForText(title: "New Tab Group", message: "Name the group:", initial: name,
-                      verb: "Create", emptyFallback: name) { [weak self] chosen in
-            self?.createGroup(named: chosen, from: tabs)
+        let color = TabGroupOrder.nextColor(presets: Self.workspaceColorPresets.map(\.hex),
+                                            used: Set(inWorkspace.map(\.color)))
+        promptGroupSheet(title: "New Tab Group", name: name, color: color, verb: "Create") { [weak self] chosen, hex in
+            self?.createGroup(named: chosen, color: hex, from: tabs)
         }
     }
 
+    /// The group sheet: a name field (an empty name keeps `name`) and the
+    /// color presets, defaulting to `color`.
+    func promptGroupSheet(title: String, name: String, color: String, verb: String,
+                          then: @escaping (String, String) -> Void) {
+        guard let window = keyHost()?.window else { return }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = "Name and color:"
+        alert.addButton(withTitle: verb)
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 30, width: 240, height: 24))
+        field.stringValue = name
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 240, height: 26), pullsDown: false)
+        for preset in Self.workspaceColorPresets {
+            popup.addItem(withTitle: preset.name)
+            popup.lastItem?.image = Self.chipImage(hex: preset.hex)
+            popup.lastItem?.representedObject = preset.hex
+        }
+        if let index = Self.workspaceColorPresets.firstIndex(where: { $0.hex == color }) {
+            popup.selectItem(at: index)
+        }
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 54))
+        box.addSubview(field)
+        box.addSubview(popup)
+        alert.accessoryView = box
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { response in
+            guard response == .alertFirstButtonReturn else { return }
+            let typed = field.stringValue.trimmingCharacters(in: .whitespaces)
+            let hex = popup.selectedItem?.representedObject as? String ?? color
+            then(typed.isEmpty ? name : String(typed.prefix(TabGroup.nameLimit)), hex)
+        }
+        alert.window.makeFirstResponder(field)
+        field.currentEditor()?.selectAll(nil)
+    }
+
     @discardableResult
-    func createGroup(named name: String, from tabs: [TerminalWindowController]) -> String? {
-        guard let first = tabs.first, let host = first.host else { return nil }
+    func createGroup(named name: String, color: String? = nil, from tabs: [TerminalWindowController]) -> String? {
+        guard let first = tabs.first, first.host != nil else { return nil }
         let inWorkspace = tabGroups.values.filter { $0.workspaceId == first.workspaceId }
-        let color = TabGroupOrder.nextColor(presets: Self.workspaceColorPresets.map(\.hex),
-                                            used: Set(inWorkspace.map(\.color)))
+        let color = color ?? TabGroupOrder.nextColor(presets: Self.workspaceColorPresets.map(\.hex),
+                                                     used: Set(inWorkspace.map(\.color)))
         let id = UUID().uuidString
         tabGroups[id] = TabGroup(id: id, workspaceId: first.workspaceId, name: name, color: color)
         addTabs(tabs, toGroup: id)
@@ -202,9 +239,11 @@ extension MemtermAppDelegate {
     }
 
     func setAllGroupsCollapsed(_ collapsed: Bool, in host: WindowHostController) {
-        for group in groupsInStripOrder(host) where group.collapsed != collapsed {
+        let groups = groupsInStripOrder(host)
+        for group in groups where group.collapsed != collapsed {
             tabGroups[group.id]?.collapsed = collapsed
         }
+        if collapsed { host.tabStrip.clearSelection(ifItIncludesGroups: Set(groups.map(\.id))) }
         host.tabStrip.reload()
         memory?.scheduleTopologySave()
     }
@@ -283,11 +322,12 @@ extension MemtermAppDelegate {
     @objc func ctxRenameGroup(_ sender: NSMenuItem) {
         guard let id = (sender.representedObject as? TabGroupMenuRequest)?.groupId,
               let group = tabGroups[id] else { return }
-        promptForText(title: "Rename Tab Group", message: "Name the group:", initial: group.name,
-                      verb: "Rename") { [weak self] name in
-            guard let self, var renamed = self.tabGroups[id] else { return }
-            renamed.name = String(name.prefix(TabGroup.nameLimit))
-            self.tabGroups[id] = renamed
+        promptGroupSheet(title: "Edit Tab Group", name: group.name, color: group.color,
+                         verb: "Save") { [weak self] name, hex in
+            guard let self, var edited = self.tabGroups[id] else { return }
+            edited.name = name
+            edited.color = hex
+            self.tabGroups[id] = edited
             self.pruneTabGroups()
         }
     }

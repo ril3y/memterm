@@ -530,6 +530,7 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         }
         selectedTab = nil
         for tab in tabs where tab.host === self { tab.host = nil }
+        tabStrip.clearSelection()   // FR-67: a workspace switch clears it
         tabs = newTabs
         for tab in tabs { tab.host = self }
         updateChromeVisibility()
@@ -959,4 +960,15 @@ final class HostWindow: NSWindow {
     // take keyboard focus.
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    /// FR-67: Esc clears the tab strip's multi-selection when there is one;
+    /// otherwise it reaches the terminal as always.
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil,
+           let host = windowController as? WindowHostController, host.tabStrip.hasSelection {
+            host.tabStrip.clearSelection()
+            return
+        }
+        super.sendEvent(event)
+    }
 }

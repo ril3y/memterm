@@ -41,6 +41,9 @@ final class TabStripView: NSVisualEffectView {
     private var clearOnMouseUp = false
     /// Visible tab ids in strip order, from the last layout pass.
     private var visibleOrder: [String] = []
+    /// The tabs a drag carries, frozen in order when the drag starts (live
+    /// reorder re-sorts the selection mid-drag).
+    private var dragTargets: [TerminalWindowController] = []
 
     /// Set by the host: the top visible chrome row clears the traffic lights.
     var leadingInset: CGFloat = 8 {
@@ -297,8 +300,20 @@ final class TabStripView: NSVisualEffectView {
     }
 
     func clearSelection() {
+        guard !selection.ids.isEmpty else { return }
         selection.clear()
         layoutItems()
+    }
+
+    var hasSelection: Bool { !selection.ids.isEmpty }
+
+    /// Collapsing a group that holds selected tabs clears the selection.
+    func clearSelection(ifItIncludesGroups groupIds: Set<String>) {
+        guard let host, !selection.ids.isEmpty else { return }
+        let selected = Set(selection.ids)
+        if host.tabs.contains(where: { selected.contains($0.tabId) && ($0.tabGroupId.map(groupIds.contains) ?? false) }) {
+            clearSelection()
+        }
     }
 
     /// The tabs the menu or a drag acts on for `item` (Finder's rule).
@@ -331,6 +346,7 @@ final class TabStripView: NSVisualEffectView {
 
     func itemDragged(_ item: TabItemView, event: NSEvent) {
         guard item === pressedItem, let host else { return }
+        if !dragActive { dragTargets = targets(for: item) }
         dragActive = true
         if trackBarDrop(item, event: event) || items.count < 2 { return }
         let inContent = content.convert(event.locationInWindow, from: nil)
@@ -354,24 +370,33 @@ final class TabStripView: NSVisualEffectView {
     func itemMouseUp(_ item: TabItemView, event: NSEvent) {
         guard item === pressedItem else { return }
         pressedItem = nil
-        let moving = targets(for: item)
+        let moving = dragActive ? dragTargets : targets(for: item)
+        dragTargets = []
         // The drop is resolved again where the button came up, against the
         // bar as it is now (it may have moved, reflowed or gone since the
         // last drag event); the hover highlight is only a preview.
         var drop: WorkspaceBarDrop.Target?
+        var overBar = false
         if dragActive, let bar = host?.workspaceBar, let tab = item.tab {
             drop = bar.tabDropTarget(atWindowPoint: event.locationInWindow,
                                      ownWorkspaceId: tab.workspaceId)
+            overBar = !bar.isHidden && bar.bounds.contains(bar.convert(event.locationInWindow, from: nil))
         }
+        let overStrip = bounds.contains(convert(event.locationInWindow, from: nil))
         // FR-67: where the dragged tab sits in the strip (before snapping).
         let stripDrop = dragActive ? layoutModel.dropTarget(forDragCenterX: Double(item.frame.midX)) : nil
         clearBarDrop()
         if dragActive {
             dragActive = false
-            if case .outside? = drop, let host, let tab = item.tab, let stripDrop {
-                applyStripDrop(stripDrop, dragged: tab, moving: moving, in: host)
-            } else if drop == nil, let host, let tab = item.tab, let stripDrop {
-                applyStripDrop(stripDrop, dragged: tab, moving: moving, in: host)
+            // Only a release over the strip applies the strip's drop rules.
+            // Over the bar (its own chip, a control) or outside both surfaces
+            // the selection is not gathered; the order is only repaired.
+            if let host, let tab = item.tab {
+                if overStrip, !overBar, let stripDrop {
+                    applyStripDrop(stripDrop, dragged: tab, moving: moving, in: host)
+                } else {
+                    app.tabGroupsChanged(in: host)
+                }
             }
             layoutItems()  // snap the dragged tab into its slot
             host?.reorderCommitted()
@@ -383,7 +408,7 @@ final class TabStripView: NSVisualEffectView {
         guard let drop else { return }
         switch drop {
         case .workspace(let id): for tab in moving { app.moveTab(tab, toWorkspace: id) }
-        case .newWorkspace: if let tab = item.tab { app.newWorkspace(fromTab: tab) }
+        case .newWorkspace: app.newWorkspace(fromTabs: moving)
         case .outside: break
         }
     }

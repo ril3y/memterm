@@ -787,6 +787,9 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         guard var group = tabGroups[id], group.collapsed != collapsed else { return }
         group.collapsed = collapsed
         tabGroups[id] = group
+        if collapsed {
+            for h in hosts { h.tabStrip.clearSelection(ifItIncludesGroups: [id]) }
+        }
         for h in hosts where h.tabs.contains(where: { $0.tabGroupId == id }) { h.tabStrip.reload() }
         memory?.scheduleTopologySave()
     }
