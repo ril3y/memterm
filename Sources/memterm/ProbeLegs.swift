@@ -6653,9 +6653,19 @@ extension MemtermAppDelegate {
                 }
                 let attrs = try? FileManager.default.attributesOfItem(atPath: agentMail.socketURL.path)
                 mail.results["socket_0600"] = (attrs?[.posixPermissions] as? NSNumber)?.intValue == 0o600
+                // Codex review of b0a9d0f: an empty read first must not block
+                // the pane's later reads.
+                mailType("b", cli("inbox"))
+                _ = a
+            },
+            onFailure: { mailCleanUp() }))
+        probe.add(ProbeStep(
+            name: "agent-mail-empty-inbox", timeout: 15,
+            condition: { mailText("b").contains("(no messages)") },
+            assert: {
+                guard let b = mailPane("b") else { return }
                 mail.inputBaseline = b.probeInputBytes
                 mailType("a", cli("send \(b.paneId) hello-from-A --id probe-1"))
-                _ = a
             },
             onFailure: { mailCleanUp() }))
         probe.add(ProbeStep(
@@ -6674,6 +6684,11 @@ extension MemtermAppDelegate {
             assert: {
                 mail.results["read"] = true
                 mail.results["badge_cleared"] = mail.tabs["b"]?.displayTitle.contains("✉") == false
+                // The sender sees "read" for that message.
+                if let range = mailText("a").range(of: #"queued (m[0-9]+-[0-9a-f]+)"#, options: .regularExpression) {
+                    let id = String(mailText("a")[range].dropFirst("queued ".count))
+                    mailType("a", cli("status \(id)"))
+                }
                 // Waiters on B, oldest first: one that leaves before the send,
                 // a peeker, a consumer.
                 rawOpen("gone", waitRequest("b", peek: false))
@@ -6683,8 +6698,11 @@ extension MemtermAppDelegate {
             onFailure: { mailCleanUp() }))
         probe.add(ProbeStep(
             name: "agent-mail-waiters-registered", timeout: 10,
-            condition: { [self] in agentMail.probeWaiterCount == 3 },
-            assert: { rawClose("gone") },
+            condition: { [self] in agentMail.probeWaiterCount == 3 && mailText("a").contains("\nread") },
+            assert: {
+                mail.results["sender_status_read"] = true
+                rawClose("gone")
+            },
             onFailure: { mailCleanUp() }))
         probe.add(ProbeStep(
             name: "agent-mail-gone-waiter-dropped", timeout: 10,
@@ -6791,7 +6809,7 @@ extension MemtermAppDelegate {
             assert: {
                 mail.results["reenabled_healthy_client"] = true
                 let r = mail.results
-                let keys = ["socket_0600", "recipient_zero_input", "badge", "read", "badge_cleared",
+                let keys = ["socket_0600", "recipient_zero_input", "badge", "read", "badge_cleared", "sender_status_read",
                             "fifo_peek_and_take", "retry_wakes_nobody", "multi_message", "legacy_refused",
                             "pause_cancelled_wait", "socket_gone_on_pause", "half_request_closed",
                             "reenabled_healthy_client"]

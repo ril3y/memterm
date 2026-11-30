@@ -315,7 +315,10 @@ public final class AgentMailbox {
         }
         queues[me.paneId] = nil
         nextReservation += 1
-        reservations[nextReservation] = (me.paneId, deliverable, !peek)
+        // An empty read holds nothing: storing it would block later reads.
+        if !deliverable.isEmpty {
+            reservations[nextReservation] = (me.paneId, deliverable, !peek)
+        }
         return Reservation(id: nextReservation, messages: deliverable.map(\.message), consuming: !peek)
     }
 
@@ -468,7 +471,8 @@ public final class AgentMailbox {
     }
 
     public static func sanitizedLabel(_ label: String) -> String {
-        String(sanitizedBody(label).replacingOccurrences(of: "\n", with: " ").prefix(64))
+        String(sanitizedBody(label).replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ").prefix(64))
     }
 
     private static func digest(_ handle: String, _ body: String) -> Int {

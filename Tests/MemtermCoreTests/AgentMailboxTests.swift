@@ -330,6 +330,23 @@ final class AgentMailboxReservationTests: XCTestCase {
         XCTAssertFalse(box.expireNow())                          // nothing left, but the counter moved
     }
 
+    // Codex review of b0a9d0f: an empty read must not leave a reservation
+    // behind that blocks every later read.
+    func testEmptyInboxLeavesNoReservation() {
+        let box = mailbox()
+        let a = box.enroll(paneId: "A", workspaceId: "w", label: "a")!
+        let b = box.enroll(paneId: "B", workspaceId: "w", label: "b")!
+        XCTAssertEqual(box.reserveInbox(token: b, peek: false)?.messages.count, 0)
+        XCTAssertFalse(box.hasConsumingReservation(paneId: "B"))
+        guard case .queued(let id) = box.send(token: a, to: "B", body: "x", requestId: nil) else { return XCTFail() }
+        XCTAssertEqual(box.inbox(token: b, peek: false)?.map(\.body), ["x"])
+        XCTAssertEqual(box.status(token: a, id: id), .read)
+    }
+
+    func testLabelsHaveNoTabs() {
+        XCTAssertEqual(AgentMailbox.sanitizedLabel("a\tb\nc"), "a b c")
+    }
+
     func testConnectionTableNeverHandsAnOldReplyToAReusedDescriptor() {
         var table = AgentConnectionTable()
         let old = table.open(fd: 7)
