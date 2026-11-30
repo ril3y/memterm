@@ -8,6 +8,15 @@ public enum TabStripSegment: Equatable, Sendable {
     case tab(tabId: String)
 }
 
+/// Where a dragged tab lands: an ordinary reorder to an index in the
+/// pre-move entries (`TabReorder.move` semantics, followed by
+/// `TabGroupOrder.afterDrop`), or onto a collapsed group's label, which adds
+/// it to the end of that group.
+public enum TabStripDrop: Equatable, Sendable {
+    case reorder(to: Int)
+    case appendToGroup(String)
+}
+
 public struct TabStripSegments: Equatable {
     public static let labelMaxWidth: Double = 160
     public static let labelMinWidth: Double = 28
@@ -21,10 +30,6 @@ public struct TabStripSegments: Equatable {
     private let groups: [String: TabGroup]
     private let origins: [Double]
     private let widths: [Double]
-
-    public static func == (a: TabStripSegments, b: TabStripSegments) -> Bool {
-        a.segments == b.segments && a.origins == b.origins && a.widths == b.widths
-    }
 
     public static func isHidden(_ entry: TabGroupEntry, groups: [String: TabGroup], activeTabId: String?) -> Bool {
         guard let g = entry.groupId, let group = groups[g] else { return false }
@@ -100,24 +105,20 @@ public struct TabStripSegments: Equatable {
         return nil
     }
 
-    /// Drag-reorder: the index into `entries` a dragged tab should occupy
-    /// while its center sits at `x`. Over an expanded label: the group's
-    /// first member; over a collapsed one: just after its last member.
-    public func dropEntryIndex(forDragCenterX x: Double) -> Int {
-        guard !entries.isEmpty, !segments.isEmpty, x >= origins[0] else { return 0 }
+    /// Drag-reorder target while the dragged tab's center sits at `x`. Over
+    /// a tab: that tab's index. Over an expanded label: the group's first
+    /// member. Over a collapsed label: append to that group. Left of the
+    /// strip clamps to 0. With no groups this is `TabStripLayout.dropIndex`.
+    public func dropTarget(forDragCenterX x: Double) -> TabStripDrop {
+        guard !entries.isEmpty, !segments.isEmpty, x >= origins[0] else { return .reorder(to: 0) }
         var slot = 0
         for i in origins.indices where origins[i] <= x { slot = i }
-        let index: Int
         switch segments[slot] {
         case .tab(let id):
-            index = entries.firstIndex { $0.tabId == id } ?? 0
+            return .reorder(to: entries.firstIndex { $0.tabId == id } ?? 0)
         case .label(let g):
-            if groups[g]?.collapsed == true {
-                index = (entries.lastIndex { $0.groupId == g } ?? 0) + 1
-            } else {
-                index = entries.firstIndex { $0.groupId == g } ?? 0
-            }
+            if groups[g]?.collapsed == true { return .appendToGroup(g) }
+            return .reorder(to: entries.firstIndex { $0.groupId == g } ?? 0)
         }
-        return min(max(index, 0), entries.count - 1)
     }
 }

@@ -83,15 +83,65 @@ final class TabStripSegmentsTests: XCTestCase {
         XCTAssertNil(seg.hitTest(x: seg.contentWidth + 10), "trailing space")
     }
 
-    func testDropIndexMapsBackToEntriesSkippingHiddenTabs() {
+    /// Applies a drop the way the strip will: a reorder then the drop rule,
+    /// or an append to a collapsed group.
+    private func apply(_ drop: TabStripDrop, moving id: String, in entries: [TabGroupEntry]) -> [String] {
+        let result: [TabGroupEntry]
+        switch drop {
+        case .appendToGroup(let g):
+            result = TabGroupOrder.adding([id], to: g, in: entries)
+        case .reorder(let to):
+            let from = entries.firstIndex { $0.tabId == id }!
+            result = TabGroupOrder.afterDrop([id], in: TabReorder.move(entries, from: from, to: to))
+        }
+        return result.map { entry in entry.groupId.map { "\(entry.tabId):\($0)" } ?? entry.tabId }
+    }
+
+    func testDropOnACollapsedLabelAppendsToThatGroupFromEitherSide() {
+        let g = group("g1", collapsed: true)
+        let fromLeft = e("x", "a:g1", "b:g1", "c")
+        let left = layout(fromLeft, g, active: "x")
+        XCTAssertEqual(left.segments, [.tab(tabId: "x"), .label(groupId: "g1"), .tab(tabId: "c")])
+        let overLabel = left.dropTarget(forDragCenterX: left.xOrigin(of: 1) + 5)
+        XCTAssertEqual(overLabel, .appendToGroup("g1"))
+        XCTAssertEqual(apply(overLabel, moving: "x", in: fromLeft), ["a:g1", "b:g1", "x:g1", "c"])
+
+        let fromRight = e("a:g1", "b:g1", "c", "x")
+        let right = layout(fromRight, g, active: "x")
+        let overLabel2 = right.dropTarget(forDragCenterX: 5)
+        XCTAssertEqual(apply(overLabel2, moving: "x", in: fromRight), ["a:g1", "b:g1", "x:g1", "c"])
+
+        let trailing = e("x", "a:g1", "b:g1")
+        let t = layout(trailing, g, active: "x")
+        let overLabel3 = t.dropTarget(forDragCenterX: t.xOrigin(of: 1) + 5)
+        XCTAssertEqual(apply(overLabel3, moving: "x", in: trailing), ["a:g1", "b:g1", "x:g1"])
+    }
+
+    func testOrdinaryDropsStillReorderAndSkipHiddenTabs() {
         let entries = e("a:g1", "b:g1", "c", "d")
         let seg = layout(entries, group("g1", collapsed: true), active: "d")
         XCTAssertEqual(seg.segments, [.label(groupId: "g1"), .tab(tabId: "c"), .tab(tabId: "d")])
-        XCTAssertEqual(seg.dropEntryIndex(forDragCenterX: 5), 2, "over a collapsed label: just after its last member")
-        XCTAssertEqual(seg.dropEntryIndex(forDragCenterX: seg.xOrigin(of: 2) + 5), 3, "over tab d")
-        XCTAssertEqual(seg.dropEntryIndex(forDragCenterX: -50), 0, "clamped")
+        XCTAssertEqual(seg.dropTarget(forDragCenterX: seg.xOrigin(of: 1) + 5), .reorder(to: 2), "over c")
+        XCTAssertEqual(apply(seg.dropTarget(forDragCenterX: seg.xOrigin(of: 1) + 5), moving: "d", in: entries),
+                       ["a:g1", "b:g1", "d", "c"])
+        XCTAssertEqual(seg.dropTarget(forDragCenterX: -50), .reorder(to: 0), "clamped")
         let open = layout(entries, group("g1"), active: "d")
-        XCTAssertEqual(open.dropEntryIndex(forDragCenterX: 5), 0, "over an expanded label: its first member")
+        XCTAssertEqual(open.dropTarget(forDragCenterX: 5), .reorder(to: 0), "over an expanded label: its first member")
+        // No groups: identical to TabStripLayout.dropIndex.
+        let plain = (0..<6).map { TabGroupEntry(tabId: "t\($0)", groupId: nil) }
+        let p = layout(plain)
+        let old = TabStripLayout(available: 1200, count: 6)
+        for x in stride(from: 0.0, through: p.contentWidth, by: 37) {
+            XCTAssertEqual(p.dropTarget(forDragCenterX: x), .reorder(to: old.dropIndex(forDragCenterX: x)), "x=\(x)")
+        }
+    }
+
+    func testEqualityCoversHiddenMembers() {
+        let g = group("g1", collapsed: true)
+        let one = layout(e("a:g1", "x"), g, active: "x")
+        let two = layout(e("a:g1", "b:g1", "x"), g, active: "x")
+        XCTAssertEqual(one.segments, two.segments, "same visible strip")
+        XCTAssertNotEqual(one, two, "different hidden members are different layouts")
     }
 
     func testCollapsedBadgeIsStrongest() {
