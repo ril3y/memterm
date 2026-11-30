@@ -5840,18 +5840,25 @@ extension MemtermAppDelegate {
 
         // Founder bug 2026-11-23: tab clicks in the drop-down only sometimes
         // landed. With the bar on top, then in a sidebar (strip = top row).
+        // The click leg is about an INACTIVE panel's first click, not focus
+        // loss: handing focus away from a key panel with hide_on_focus_loss
+        // on slides it off screen (gate 406dc91: "hits NSThemeFrame").
+        probe.add(ProbeStep(
+            name: "dropdown-tab-clicks-keep-panel",
+            action: { [self] in applyConfigLive(dropdownConfig(hideOnFocusLoss: false)) },
+            condition: { [self] in !config.dropdownHideOnFocusLoss }))
         addQuietDeactivateStep(probe, before: "dropdown-tab-clicks")
         probe.add(ProbeStep(
             name: "dropdown-tab-clicks",
             assert: { [self] in
+                defer { applyConfigLive(dropdownConfig()) }
                 guard let host = dropdown.panelHost else { throw ProbeFailure("no panel") }
                 try ensureTabs(3, in: host, label: "dropdown")
                 try assertTabStripClicks(host, label: "dropdown-top-bar")
                 guard originalConfig.workspaceBar else { return }
-                var side = dropdownConfig()
+                var side = dropdownConfig(hideOnFocusLoss: false)
                 side.workspaceBarPosition = .left
                 applyConfigLive(side)
-                defer { applyConfigLive(dropdownConfig()) }
                 try assertTabStripClicks(host, label: "dropdown-sidebar")
             }))
 
@@ -6370,7 +6377,7 @@ extension MemtermAppDelegate {
             assert: {},
             onFailure: {
                 let front = NSWorkspace.shared.frontmostApplication
-                print("UIPROBE-ACTIVATION launch_front=\(ProbeSupport.frontmostAtLaunch?.bundleIdentifier ?? "nil"):\(ProbeSupport.frontmostAtLaunch?.processIdentifier ?? -1) self_pid=\(ProcessInfo.processInfo.processIdentifier) self_bundle=\(Bundle.main.bundleIdentifier ?? "nil") front_pid=\(front?.processIdentifier ?? -1) front_bundle=\(front?.bundleIdentifier ?? "nil") is_active=\(NSApp.isActive) key_window=\(NSApp.keyWindow != nil)")
+                print("UIPROBE-ACTIVATION last_other=\(ProbeSupport.lastOtherActiveApp?.bundleIdentifier ?? "nil"):\(ProbeSupport.lastOtherActiveApp?.processIdentifier ?? -1) self_pid=\(ProcessInfo.processInfo.processIdentifier) self_bundle=\(Bundle.main.bundleIdentifier ?? "nil") front_pid=\(front?.processIdentifier ?? -1) front_bundle=\(front?.bundleIdentifier ?? "nil") is_active=\(NSApp.isActive) key_window=\(NSApp.keyWindow != nil)")
             }))
     }
 
@@ -6389,7 +6396,7 @@ extension MemtermAppDelegate {
         // Quiet runs must exercise the INACTIVE-window first click (the
         // founder's case). macOS can hand activation to this offscreen app
         // when another app closes; give it back before clicking.
-        ProbeSupport.giveUpActivation()
+        if ProbeSupport.quiet, NSApp.isActive { NSApp.deactivate() }
         let ids = strip.probeTabIds()
         let targets = ids.filter { $0 != host.selectedTab?.tabId }.prefix(2)
         guard targets.count == 2 else { throw ProbeFailure("\(label): needs 3+ tabs (have \(ids.count))") }

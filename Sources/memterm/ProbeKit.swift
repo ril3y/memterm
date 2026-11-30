@@ -69,31 +69,45 @@ enum ProbeSupport {
     /// windows. True for probe AND smoke unless MEMTERM_PROBE_VISIBLE=1.
     static var quiet: Bool { (isUIProbe || isSmoke) && !visible }
 
-    /// The app that was frontmost when this quiet run launched (whoever was
-    /// using the Mac), so focus can be handed back to it.
-    private(set) static var frontmostAtLaunch: NSRunningApplication?
+    /// The most recently activated app other than this one during a quiet
+    /// run: seeded at launch, kept current from workspace activation
+    /// notifications, so focus goes back to whoever the user was actually
+    /// using, not to whoever was in front when the run started.
+    private(set) static var lastOtherActiveApp: NSRunningApplication?
     private static var lastYield: Date?
+    private static var activationObserver: NSObjectProtocol?
 
-    static func recordFrontmostAtLaunch() {
-        let front = NSWorkspace.shared.frontmostApplication
-        if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier { frontmostAtLaunch = front }
+    static func trackOtherActiveApps() {
+        let me = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != me {
+            lastOtherActiveApp = front
+        }
+        guard activationObserver == nil else { return }
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != me else { return }
+            lastOtherActiveApp = app
+        }
     }
 
     /// macOS can hand activation to this offscreen accessory app (when
     /// another app closes, for one). A bare `NSApp.deactivate()` only works
     /// if the system picks a successor, and under macOS 14 cooperative
-    /// activation it often picks none, so the app stays active. Yield
-    /// explicitly to the app that was frontmost at launch (Finder when that
-    /// one is gone), then deactivate. At most every 0.5 s, so a condition
+    /// activation it often picks none. So when this app is both active AND
+    /// the frontmost process, yield explicitly to the last app the user had
+    /// active, then deactivate. If another app is already frontmost it is
+    /// left alone; if the last app has quit, only a plain deactivate is tried
+    /// (no guessing at a successor). At most every 0.5 s, so a condition
     /// polled every 50 ms can retry without thrashing activation.
     static func giveUpActivation() {
         guard quiet, NSApp.isActive else { return }
+        let me = ProcessInfo.processInfo.processIdentifier
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == me else { return }
         if let last = lastYield, Date().timeIntervalSince(last) < 0.5 { return }
         lastYield = Date()
-        let me = ProcessInfo.processInfo.processIdentifier
-        let candidates = [frontmostAtLaunch]
-            + [NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first]
-        if let target = candidates.compactMap({ $0 }).first(where: { !$0.isTerminated && $0.processIdentifier != me }) {
+        if let target = lastOtherActiveApp, !target.isTerminated, target.processIdentifier != me {
             NSApp.yieldActivation(to: target)
             target.activate()
             print("UIPROBE-YIELD to=\(target.bundleIdentifier ?? "nil"):\(target.processIdentifier)")
