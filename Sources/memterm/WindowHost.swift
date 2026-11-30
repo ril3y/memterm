@@ -550,6 +550,10 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
     /// BEFORE mutating the displayed tabs. Self-contained per host: a
     /// re-switch mid-fade just replaces the overlay, so there is no
     /// completion race with workspace state.
+    /// MEMTERM_UI_PROBE: a workspace-switch crossfade snapshot is still over
+    /// the content (it intercepts clicks until it fades out).
+    var probeCrossfadeActive: Bool { crossfadeOverlay != nil }
+
     func beginContentCrossfade() {
         guard let window, window.isVisible, let content = window.contentView,
               content.bounds.width > 0, content.bounds.height > 0 else { return }

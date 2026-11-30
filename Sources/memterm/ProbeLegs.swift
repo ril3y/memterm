@@ -690,7 +690,10 @@ extension MemtermAppDelegate {
         // Click a label to collapse/expand; hidden tabs keep their processes;
         // the pill is drawn in the group color.
         probe.addStateful(ProbeStep(
-            name: "tab-group-collapse-click",
+            name: "tab-group-collapse-click", timeout: 5,
+            // The previous leg switched workspaces: let its crossfade
+            // snapshot finish before clicking through the window.
+            condition: { [self] in keyHost()?.probeCrossfadeActive == false },
             assert: { [self] in
                 guard let host = keyHost() else { throw ProbeFailure("no key host") }
                 try ensureTabs(4, in: host, label: "tab-group-collapse-click")
@@ -706,7 +709,14 @@ extension MemtermAppDelegate {
                 host.applyGroupOrder(TabGroupOrder.adding(members.map(\.tabId), to: id, in: host.entries()))
                 tabGroupsChanged(in: host)
                 strip.layoutSubtreeIfNeeded()
-                strip.probeClickLabel(id)
+                // One real click over the label text, on an inactive window.
+                ProbeSupport.giveUpActivation()
+                let windowKey = host.window?.isKeyWindow == true
+                let hit = strip.probeClickLabel(id)
+                let hitIsLabel = hit is TabGroupLabelView
+                if !hitIsLabel {
+                    print("UIPROBE-TABGROUP-CLICK-HIT hit=\(hit.map { String(describing: type(of: $0)) } ?? "nil") super=\(hit?.superview.map { String(describing: type(of: $0)) } ?? "nil") label_frame=\(strip.probeGroupLabelFrame(of: id).map { "\($0)" } ?? "nil")")
+                }
                 strip.layoutSubtreeIfNeeded()
                 let segs = strip.probeSegments()
                 let hiddenGone = members.allSatisfy { m in !segs.contains(.tab(tabId: m.tabId)) }
@@ -738,10 +748,10 @@ extension MemtermAppDelegate {
                 strip.probeClickLabel(id)
                 let expandedAgain = tabGroups[id]?.collapsed == false
                     && members.allSatisfy { m in strip.probeSegments().contains(.tab(tabId: m.tabId)) }
-                print("UIPROBE-TABGROUP-CLICK collapsed=\(collapsed) hidden_gone=\(hiddenGone) label=\(text.debugDescription) pids_kept=\(pidsBefore == pidsAfter) orange_px=\(orange) sample=\(sample) expanded_again=\(expandedAgain)")
+                print("UIPROBE-TABGROUP-CLICK window_key=\(windowKey) hit_label=\(hitIsLabel) collapsed=\(collapsed) hidden_gone=\(hiddenGone) label=\(text.debugDescription) pids_kept=\(pidsBefore == pidsAfter) orange_px=\(orange) sample=\(sample) expanded_again=\(expandedAgain)")
                 for tab in host.tabs where tab.tabGroupId == id { tab.tabGroupId = nil }
                 tabGroupsChanged(in: host)
-                guard collapsed, hiddenGone, text.contains("▸ 2"), pidsBefore == pidsAfter, orange > 0, expandedAgain else {
+                guard hitIsLabel, collapsed, hiddenGone, text.contains("▸ 2"), pidsBefore == pidsAfter, orange > 0, expandedAgain else {
                     throw ProbeFailure("label click did not collapse/expand the group cleanly")
                 }
             }))

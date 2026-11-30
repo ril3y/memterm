@@ -53,11 +53,29 @@ final class TabGroupLabelView: NSView {
 
     override var mouseDownCanMoveWindow: Bool { false }
 
+    /// The whole pill (text and padding) owns its clicks.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = superview.map { convert(point, from: $0) } ?? point
+        return bounds.contains(local) ? self : nil
+    }
+
+    /// Like a tab body: the first click on an inactive window acts.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) { pressed = true }
 
     override func mouseUp(with event: NSEvent) {
         defer { pressed = false }
         guard pressed, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        toggle()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        toggle()
+        return true
+    }
+
+    private func toggle() {
         app.setGroupCollapsed(groupId, !(group?.collapsed ?? false))
     }
 }

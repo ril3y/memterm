@@ -226,6 +226,14 @@ final class TabStripView: NSVisualEffectView {
         var visible = Set<String>()
         var labelIndex: [String: Int] = [:]
         var lastMember: [String: Int] = [:]
+        // One lookup pass per layout (resize and drag call this often).
+        var itemByTab: [String: TabItemView] = [:]
+        var groupOfTab: [String: String] = [:]
+        for item in items {
+            guard let tab = item.tab else { continue }
+            itemByTab[tab.tabId] = item
+            if let g = tab.tabGroupId { groupOfTab[tab.tabId] = g }
+        }
         for (index, segment) in layoutModel.segments.enumerated() {
             let frame = NSRect(x: CGFloat(layoutModel.xOrigin(of: index)), y: inset,
                                width: CGFloat(layoutModel.width(of: index)), height: height)
@@ -235,8 +243,8 @@ final class TabStripView: NSVisualEffectView {
                 labelIndex[id] = index
             case .tab(let id):
                 visible.insert(id)
-                if let g = host?.tabs.first(where: { $0.tabId == id })?.tabGroupId { lastMember[g] = index }
-                if let item = items.first(where: { $0.tab?.tabId == id }), item !== floating { item.frame = frame }
+                if let g = groupOfTab[id] { lastMember[g] = index }
+                if let item = itemByTab[id], item !== floating { item.frame = frame }
             }
         }
         // Hidden tabs keep their views (and processes); they just aren't
@@ -459,17 +467,23 @@ final class TabStripView: NSVisualEffectView {
         guard let view = groupLabels[groupId], !view.isHidden else { return nil }
         return view.convert(view.bounds, to: self)
     }
-    /// Clicks a group label through its real mouseDown / mouseUp.
-    func probeClickLabel(_ groupId: String) {
-        guard let view = groupLabels[groupId], let window else { return }
+    /// Clicks a group label over its text, through window.sendEvent (real
+    /// hit-testing and first-click routing). Returns what the window's hit
+    /// test found at that point.
+    @discardableResult
+    func probeClickLabel(_ groupId: String) -> NSView? {
+        guard let view = groupLabels[groupId], let window, let frameView = window.contentView?.superview else { return nil }
         let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        let hit = frameView.hitTest(point)
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                                                  timestamp: ProcessInfo.processInfo.systemUptime,
                                                  windowNumber: window.windowNumber, context: nil,
-                                                 eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
-            if type == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
+                                                 eventNumber: 0, clickCount: 1,
+                                                 pressure: type == .leftMouseDown ? 1 : 0) else { continue }
+            window.sendEvent(event)
         }
+        return hit
     }
 
     func probeTabIds() -> [String] {
