@@ -1385,12 +1385,15 @@ extension MemtermAppDelegate {
             }))
         probe.addStateful(ProbeStep(
             name: "window-close-swap-kept", timeout: 5,
+            // closeHost is the fixture marker (set only when confirm_close_tab
+            // was on at setup): a preference flipped since then must FAIL
+            // here, not skip.
             condition: { [self] in
-                !config.confirmCloseTab || closeHost?.probeVoidedCloseApproval == true
+                closeHost == nil || closeHost?.probeVoidedCloseApproval == true
                     || !hosts.contains { $0 === closeHost }
             },
             assert: { [self] in
-                guard config.confirmCloseTab, let host = closeHost else { return }
+                guard let host = closeHost else { return }
                 let alive = { (set: [TerminalWindowController]) in set.allSatisfy { tab in self.controllers.contains { $0 === tab } } }
                 let kept = hosts.contains { $0 === host } && host.window?.isVisible == true
                 print("UIPROBE-WINCLOSE swap_voided=\(host.probeVoidedCloseApproval) window_kept=\(kept) swapped_in_alive=\(alive(closeTabs)) swapped_out_alive=\(alive(swappedOut)) still_asks=\(config.confirmCloseTab)")
