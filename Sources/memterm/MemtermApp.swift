@@ -16,6 +16,10 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     /// Every live window host (custom-tab-chrome stage). Hosts of hidden
     /// workspaces stay registered while their windows are ordered out.
     private(set) var hosts: [WindowHostController] = []
+    /// FR-67: tab group metadata by id. Membership lives on each tab
+    /// (`TerminalWindowController.tabGroupId`); a group whose last tab is
+    /// gone is pruned by `tabGroupsChanged(in:)`.
+    var tabGroups: [String: TabGroup] = [:]
     /// The model's own notion of the focused host. NSApp.keyWindow can be nil
     /// or stale whenever the app is not the ACTIVE app (activation denied —
     /// probe/smoke runs launched from a shell hit this), so every deliberate
@@ -635,6 +639,10 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         // rows journaled by earlier builds fold into the normal window
         // (one-way; the next capture rewrites them without the role).
         var adoptFrame = adoptingFrame
+        // FR-67: the workspace's groups come back before its tabs attach.
+        for group in memory?.store.loadTabGroups(workspaceId: workspaceId) ?? [] {
+            tabGroups[group.id] = group
+        }
         for win in WindowRestore.mergingLegacyPanels(windows) {
             guard !win.tabs.isEmpty else { continue }
             let frame = adoptFrame ?? parseFrame(win.frame)
@@ -657,6 +665,8 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
             if fadeInPending { host.window?.alphaValue = 0 }
             host.showWindow(nil)
         }
+        // FR-67: repair what the journal brought back (split or shared ids).
+        repairGroupsAcrossHosts()
         if isDropdownMode {
             if let focusHost { noteHostFocused(focusHost) }
         } else {
@@ -817,12 +827,53 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
 
     /// OUR Move Tab to New Window: re-homes the selected TabController to a
     /// fresh host (same panes, same processes — nothing respawns).
+    // MARK: - Tab groups (FR-67)
+
+    /// Repairs `host`'s order (groups contiguous, unknown ids ungrouped),
+    /// prunes groups with no tab left anywhere, redraws and saves.
+    func tabGroupsChanged(in host: WindowHostController?) {
+        if let host {
+            host.applyGroupOrder(TabGroupOrder.normalized(host.entries(), known: Set(tabGroups.keys)))
+        }
+        let live = Set(controllers.compactMap(\.tabGroupId))
+        tabGroups = tabGroups.filter { live.contains($0.key) }
+        for h in hosts { h.tabStrip.reload() }
+        memory?.scheduleTopologySave()
+    }
+
+    func setGroupCollapsed(_ id: String, _ collapsed: Bool) {
+        guard var group = tabGroups[id], group.collapsed != collapsed else { return }
+        group.collapsed = collapsed
+        tabGroups[id] = group
+        for h in hosts where h.tabs.contains(where: { $0.tabGroupId == id }) { h.tabStrip.reload() }
+        memory?.scheduleTopologySave()
+    }
+
+    /// A group lives in one window. If restore or a merge leaves one id in
+    /// several hosts, the first host keeps it and the others' tabs are
+    /// ungrouped (never one group drawn twice).
+    func repairGroupsAcrossHosts() {
+        var owner: [String: ObjectIdentifier] = [:]
+        for host in hosts {
+            for tab in host.tabs {
+                guard let g = tab.tabGroupId else { continue }
+                if let first = owner[g], first != ObjectIdentifier(host) {
+                    tab.tabGroupId = nil
+                } else {
+                    owner[g] = ObjectIdentifier(host)
+                }
+            }
+        }
+        for host in hosts { tabGroupsChanged(in: host) }
+    }
+
     @objc func moveTabToNewWindowAction(_ sender: Any?) {
         // Quake style on: one window only (spec §7; the menu item is off).
         guard !config.dropdownEnabled else { return }
         guard let host = keyHost(), host.tabs.count > 1,
               let tab = host.selectedTab else { return }
         let frame = host.restingFrame?.offsetBy(dx: 28, dy: -28)
+        tab.tabGroupId = nil   // FR-67: a group never spans windows
         host.detach(tab)
         let fresh = makeHost(frame: frame)
         fresh.attach(tab, select: true)
@@ -844,6 +895,8 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
                 target.attach(tab, select: false)
             }
         }
+        // FR-67: merged groups keep their ids and stay separate groups.
+        tabGroupsChanged(in: target)
         memory?.scheduleTopologySave()
         refreshWorkspaceChips()
     }

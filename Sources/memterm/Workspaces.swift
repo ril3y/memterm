@@ -366,6 +366,7 @@ extension MemtermAppDelegate {
         // Re-home the TabController: detach from its current host (an emptied
         // host closes its window — no teardown, the tab just moved) and join
         // the target workspace's host, or a fresh one.
+        controller.tabGroupId = nil   // FR-67: leaves its group
         controller.host?.detach(controller)
         controller.setWorkspace(id)
         if let target = hosts.first(where: { $0.workspaceId == id }) {

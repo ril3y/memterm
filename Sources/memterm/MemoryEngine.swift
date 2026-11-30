@@ -142,7 +142,7 @@ final class MemoryEngine {
     /// a capture never erases a parked / switched-away workspace's rows.
     func saveTopologyNow() {
         guard !app.isTerminating, !app.isSwitchingWorkspaces else { return }
-        store.saveTopology(snapshotTopology(), forWorkspaces: app.captureScope())
+        store.saveTopology(snapshotTopology(), groups: Array(app.tabGroups.values), forWorkspaces: app.captureScope())
     }
 
     /// FR-59: grouping and focus come from app.captureGroups() — first-class
@@ -466,7 +466,7 @@ final class MemoryEngine {
     /// final topology snapshot captures them, not their teardown.
     func flushSync() {
         pollNow()
-        store.saveTopology(snapshotTopology(), forWorkspaces: app.captureScope())
+        store.saveTopology(snapshotTopology(), groups: Array(app.tabGroups.values), forWorkspaces: app.captureScope())
         saveScrollback(force: true)
         // Queued after the topology rewrite on the writer queue, so the sweep
         // sees the final pane set (user-closed panes' bytes were already

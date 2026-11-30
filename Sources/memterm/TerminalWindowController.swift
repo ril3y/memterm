@@ -54,6 +54,16 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             app.memory?.scheduleTopologySave()
         }
     }
+    /// FR-67: the tab's group (nil = ungrouped). Group metadata lives in
+    /// `app.tabGroups`; membership lives here so it travels with the tab
+    /// through workspace swaps and hidden holders.
+    var tabGroupId: String? {
+        didSet {
+            guard tabGroupId != oldValue else { return }
+            host?.tabChanged(self)
+            app.memory?.scheduleTopologySave()
+        }
+    }
     /// The strip label / window title for this tab.
     private(set) var displayTitle = "memterm"
     private weak var focusedPane: PaneView?
@@ -119,6 +129,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         if let restoredTab, let color = restoredTab.color, !color.isEmpty {
             tabColor = color
         }
+        tabGroupId = restoredTab?.groupId
         refreshTitle()
     }
 
@@ -854,7 +865,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         // Custom names only: a stored auto title would freeze as custom on
         // restore. Auto titles regenerate from pane title/cwd anyway.
         return TabSnap(id: tabId, title: customTitle ?? "", tree: tree, panes: panes,
-                       color: tabColor)
+                       color: tabColor, groupId: tabGroupId)
     }
 
     private func snapshotNode(_ view: NSView) -> SplitNode? {

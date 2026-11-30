@@ -369,13 +369,58 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         tabs.first { tab in tab.allPanes().contains { $0 === pane } }
     }
 
+    // MARK: - Tab groups (FR-67)
+
+    /// This host's tabs in strip order with their groups.
+    func entries() -> [TabGroupEntry] {
+        tabs.map { TabGroupEntry(tabId: $0.tabId, groupId: $0.tabGroupId) }
+    }
+
+    /// Reorders the tabs to `entries` and applies each tab's group. Tabs the
+    /// entries don't name keep their place at the end (never dropped).
+    func applyGroupOrder(_ entries: [TabGroupEntry]) {
+        var byId = Dictionary(tabs.map { ($0.tabId, $0) }, uniquingKeysWith: { first, _ in first })
+        var next: [TerminalWindowController] = []
+        for entry in entries {
+            guard let tab = byId.removeValue(forKey: entry.tabId) else { continue }
+            tab.tabGroupId = entry.groupId
+            next.append(tab)
+        }
+        next.append(contentsOf: tabs.filter { byId[$0.tabId] != nil })
+        tabs = next
+        tabStrip.reload()
+    }
+
+    /// FR-67: hidden = in a collapsed group and not the selected tab.
+    func isHidden(_ tab: TerminalWindowController) -> Bool {
+        TabStripSegments.isHidden(TabGroupEntry(tabId: tab.tabId, groupId: tab.tabGroupId),
+                                  groups: app.tabGroups, activeTabId: selectedTab?.tabId)
+    }
+
+    /// After removing the tab at `index`: the nearest visible tab (the one
+    /// that took its place first, then rightwards, then leftwards), so a
+    /// close never lands on a tab folded inside a collapsed group.
+    private func successor(afterRemovingAt index: Int) -> TerminalWindowController? {
+        guard !tabs.isEmpty else { return nil }
+        let start = min(index, tabs.count - 1)
+        let visible = { (tab: TerminalWindowController) in
+            !TabStripSegments.isHidden(TabGroupEntry(tabId: tab.tabId, groupId: tab.tabGroupId),
+                                       groups: self.app.tabGroups, activeTabId: nil)
+        }
+        if let right = tabs[start...].first(where: visible) { return right }
+        if let left = tabs[..<start].last(where: visible) { return left }
+        return tabs[start]
+    }
+
     func attach(_ tab: TerminalWindowController, select: Bool) {
         tab.host = self
         tabs.append(tab)
         updateChromeVisibility()
         tabStrip.reload()
+        // Attaching (restore, moves, new tabs) is never a user picking a
+        // hidden tab: it must not expand a collapsed group (FR-67).
         if select || selectedTab == nil {
-            self.select(tab)
+            self.select(tab, revealing: false)
         }
     }
 
@@ -389,11 +434,11 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         if selectedTab === tab {
             selectedTab = nil
             tab.paneRoot.removeFromSuperview()
-            if !tabs.isEmpty { select(tabs[min(index, tabs.count - 1)]) }
+            if let next = successor(afterRemovingAt: index) { select(next, revealing: false) }
         }
         if tab.host === self { tab.host = nil }
         updateChromeVisibility()
-        tabStrip.reload()
+        app.tabGroupsChanged(in: self)
         if tabs.isEmpty { window?.close() }
     }
 
@@ -410,12 +455,12 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         if selectedTab === tab {
             selectedTab = nil
             tab.paneRoot.removeFromSuperview()
-            if !tabs.isEmpty { select(tabs[min(index, tabs.count - 1)]) }
+            if let next = successor(afterRemovingAt: index) { select(next, revealing: false) }
         }
         if tab.host === self { tab.host = nil }
         tab.teardown(userInitiated: userInitiated)
         updateChromeVisibility()
-        tabStrip.reload()
+        app.tabGroupsChanged(in: self)
         if tabs.isEmpty { window?.close() }
     }
 
@@ -425,8 +470,15 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
     /// while detached; the incoming root re-adopts the container's CURRENT
     /// bounds, so panes whose window resized while they were deselected get
     /// their pty size reasserted by the frame change.
-    func select(_ tab: TerminalWindowController) {
+    /// `revealing` (FR-67): a user-driven selection of a tab folded inside a
+    /// collapsed group expands that group. Internal reselection (workspace
+    /// swaps, close successors, ⌃Tab) passes false and never changes a
+    /// group's collapsed state.
+    func select(_ tab: TerminalWindowController, revealing: Bool = true) {
         guard tabs.contains(where: { $0 === tab }) else { return }
+        if revealing, tab !== selectedTab, isHidden(tab), let g = tab.tabGroupId {
+            app.setGroupCollapsed(g, false)
+        }
         if selectedTab !== tab {
             selectedTab?.paneRoot.removeFromSuperview()
             selectedTab = tab
@@ -483,9 +535,9 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         updateChromeVisibility()
         tabStrip.reload()
         if let selecting, tabs.contains(where: { $0 === selecting }) {
-            select(selecting)
+            select(selecting, revealing: false)
         } else if let first = tabs.first {
-            select(first)
+            select(first, revealing: false)
         } else {
             refreshTitle()
         }
@@ -528,10 +580,19 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
     func selectNextTab() { cycleTab(by: 1) }
     func selectPreviousTab() { cycleTab(by: -1) }
 
+    /// ⌃Tab / ⌃⇧Tab: skips tabs folded inside collapsed groups (FR-67).
     private func cycleTab(by offset: Int) {
         guard tabs.count > 1,
               let current = tabs.firstIndex(where: { $0 === selectedTab }) else { return }
-        select(tabs[(current + offset + tabs.count) % tabs.count])
+        var index = current
+        for _ in 0..<tabs.count {
+            index = (index + offset + tabs.count) % tabs.count
+            if index == current { return }
+            if !isHidden(tabs[index]) {
+                select(tabs[index], revealing: false)
+                return
+            }
+        }
     }
 
     /// In-strip drag reorder: order is first-class model state now — the

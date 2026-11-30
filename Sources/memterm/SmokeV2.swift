@@ -307,6 +307,30 @@ extension MemtermAppDelegate {
                 }
                 print("SMOKE-ARCHIVED session=\(row.id) reason=\(row.closeReason) files=ok")
             }))
+        // FR-67: a collapsed group around the surviving (split) tab rides
+        // the journal across the crash-sim relaunch.
+        smoke.add(ProbeStep(
+            name: "save-tab-group",
+            assert: { [self] in
+                guard let engine = memory,
+                      let tab = controllers.first(where: {
+                          $0.workspaceId == StateStore.defaultWorkspaceId && $0.allPanes().count == 2
+                      }), let host = tab.host else {
+                    throw ProbeFailure("no split tab to group")
+                }
+                tabGroups[Self.smokeGroupId] = TabGroup(id: Self.smokeGroupId, workspaceId: tab.workspaceId,
+                                                        name: "Smoke", color: "#bf5af2", collapsed: true)
+                host.applyGroupOrder(TabGroupOrder.adding([tab.tabId], to: Self.smokeGroupId, in: host.entries()))
+                tabGroupsChanged(in: host)
+                engine.flushSync()
+                let saved = engine.store.loadTabGroups().filter { $0.id == Self.smokeGroupId }
+                let members = engine.store.loadState(workspaceId: tab.workspaceId)
+                    .flatMap(\.tabs).filter { $0.groupId == Self.smokeGroupId }.count
+                print("SMOKE-TABGROUP saved=\(saved.count) members=\(members) collapsed=\(saved.first?.collapsed == true)")
+                guard saved.count == 1, members == 1, saved.first?.collapsed == true else {
+                    throw ProbeFailure("the tab group was not journaled")
+                }
+            }))
         smoke.add(ProbeStep(
             name: "save-final-flush",
             assert: { [self] in
@@ -329,7 +353,20 @@ extension MemtermAppDelegate {
 
     // MARK: - Run 2: --smoke=verify
 
+    static let smokeGroupId = "smoke-tab-group"
+
     private func buildVerifySteps(_ smoke: ProbeRunner) {
+        smoke.add(ProbeStep(
+            name: "verify-tab-group", timeout: 15,
+            condition: { [self] in !controllers.isEmpty },
+            assert: { [self] in
+                let members = controllers.filter { $0.tabGroupId == Self.smokeGroupId }
+                let group = tabGroups[Self.smokeGroupId]
+                print("SMOKE-TABGROUP restored=\(group == nil ? 0 : 1) members=\(members.count) collapsed=\(group?.collapsed == true)")
+                guard group?.collapsed == true, members.count == 1 else {
+                    throw ProbeFailure("the collapsed tab group did not come back with its tab")
+                }
+            }))
         smoke.add(ProbeStep(
             name: "verify-restored-topology", timeout: 15,
             condition: { [self] in

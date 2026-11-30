@@ -516,6 +516,64 @@ extension MemtermAppDelegate {
             }))
 
         // ---------------------------------------------------------------
+        // FR-67 tab groups: model, journal, and the close successor.
+        // ---------------------------------------------------------------
+        probe.addStateful(ProbeStep(
+            name: "tab-group-persists",
+            assert: { [self] in
+                guard let host = keyHost() else { throw ProbeFailure("no key host (tab groups)") }
+                try ensureTabs(3, in: host, label: "tab-group-persists")
+                let members = [host.tabs[1].tabId, host.tabs[2].tabId]
+                let id = "probe-group-\(UUID().uuidString.prefix(8))"
+                tabGroups[id] = TabGroup(id: id, workspaceId: host.tabs[0].workspaceId,
+                                         name: "Probe", color: "#ff9f0a", collapsed: true)
+                host.applyGroupOrder(TabGroupOrder.adding(members, to: id, in: host.entries()))
+                tabGroupsChanged(in: host)
+                memory?.flushSync()
+                let saved = memory?.store.loadTabGroups(workspaceId: host.tabs[0].workspaceId)
+                    .first { $0.id == id }
+                let journalGroups = memory?.store.loadState(workspaceId: host.tabs[0].workspaceId)
+                    .flatMap(\.tabs).filter { $0.groupId == id }.count ?? 0
+                let contiguous = TabGroupOrder.isContiguous(host.entries())
+                // Ungroup: the group is pruned from the model and the journal.
+                for tab in host.tabs where tab.tabGroupId == id { tab.tabGroupId = nil }
+                tabGroupsChanged(in: host)
+                memory?.flushSync()
+                let pruned = tabGroups[id] == nil
+                    && memory?.store.loadTabGroups().contains { $0.id == id } == false
+                print("UIPROBE-TABGROUP saved=\(saved != nil) collapsed=\(saved?.collapsed == true) journal_members=\(journalGroups) contiguous=\(contiguous) pruned=\(pruned)")
+                guard saved?.collapsed == true, journalGroups == 2, contiguous, pruned else {
+                    throw ProbeFailure("tab group did not persist with its members, or was not pruned when emptied")
+                }
+            }))
+        // Review focus: closing the selected tab next to a collapsed group
+        // must not land on a tab folded inside it.
+        probe.addStateful(ProbeStep(
+            name: "tab-group-close-selected-hidden",
+            assert: { [self] in
+                guard let host = keyHost() else { throw ProbeFailure("no key host (tab groups)") }
+                try ensureTabs(4, in: host, label: "tab-group-close-selected-hidden")
+                let doomed = host.tabs[0]
+                let members = [host.tabs[1].tabId, host.tabs[2].tabId]
+                let id = "probe-close-\(UUID().uuidString.prefix(8))"
+                tabGroups[id] = TabGroup(id: id, workspaceId: doomed.workspaceId,
+                                         name: "Folded", color: "#30d158", collapsed: true)
+                host.applyGroupOrder(TabGroupOrder.adding(members, to: id, in: host.entries()))
+                tabGroupsChanged(in: host)
+                host.select(doomed, revealing: false)
+                host.close(tab: doomed, userInitiated: false)
+                let selected = host.selectedTab
+                let landedHidden = selected.map { members.contains($0.tabId) } ?? true
+                let stillCollapsed = tabGroups[id]?.collapsed == true
+                print("UIPROBE-TABGROUP-CLOSE selected_in_group=\(landedHidden) still_collapsed=\(stillCollapsed)")
+                for tab in host.tabs where tab.tabGroupId == id { tab.tabGroupId = nil }
+                tabGroupsChanged(in: host)
+                guard !landedHidden, stillCollapsed else {
+                    throw ProbeFailure("closing the selected tab landed inside a collapsed group (or expanded it)")
+                }
+            }))
+
+        // ---------------------------------------------------------------
         // Per-tab activity: output on an unselected tab → active → decays to
         // unseen → clears on select. Condition-driven now (the old fixed
         // 0.6 s / 1.8 s gaps raced the decay clock under load).
