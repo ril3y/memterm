@@ -161,6 +161,65 @@ public enum TabGroupOrder {
         return normalized(result, known: groupIds(result))
     }
 
+    /// A label drag: moves group `groupId`'s whole run, keeping its id, to
+    /// the slot of pre-move index `index`. It never lands inside another
+    /// group's run: moving right it goes after that run, moving left before.
+    public static func movingGroup(_ groupId: String, toEntryIndex index: Int,
+                                   in entries: [TabGroupEntry]) -> [TabGroupEntry] {
+        let run = entries.filter { $0.groupId == groupId }
+        guard let first = entries.firstIndex(where: { $0.groupId == groupId }), !run.isEmpty else { return entries }
+        let movingRight = index > first
+        var rest = entries.filter { $0.groupId != groupId }
+        // The target entry (pre-move) and where it sits in `rest`.
+        let clamped = min(max(index, 0), entries.count - 1)
+        var insertAt: Int
+        if entries[clamped].groupId == groupId {
+            insertAt = first
+        } else {
+            let targetId = entries[clamped].tabId
+            let pos = rest.firstIndex { $0.tabId == targetId } ?? rest.count
+            insertAt = movingRight ? pos + 1 : pos
+            if let other = rest.indices.contains(pos) ? rest[pos].groupId : nil {
+                if movingRight {
+                    while insertAt < rest.count, rest[insertAt].groupId == other { insertAt += 1 }
+                } else {
+                    while insertAt > 0, rest[insertAt - 1].groupId == other { insertAt -= 1 }
+                }
+            }
+        }
+        rest.insert(contentsOf: run, at: min(max(insertAt, 0), rest.count))
+        return rest
+    }
+
+    /// A multi-tab drag ended with `anchor` (the dragged tab) in place: the
+    /// whole `selection` lands there as one block in the selection's own
+    /// order (its strip order when the drag began), then the drop rule
+    /// decides membership for the block.
+    public static func movingSelection(_ selection: [String], anchor: String,
+                                       in entries: [TabGroupEntry]) -> [TabGroupEntry] {
+        let picked = Set(selection)
+        guard picked.contains(anchor), entries.contains(where: { $0.tabId == anchor }) else { return entries }
+        let byId = Dictionary(entries.map { ($0.tabId, $0) }, uniquingKeysWith: { first, _ in first })
+        let block = selection.compactMap { byId[$0] }
+        var rest = entries.filter { !picked.contains($0.tabId) || $0.tabId == anchor }
+        let at = rest.firstIndex { $0.tabId == anchor }!
+        rest.replaceSubrange(at...at, with: block)
+        return afterDrop(block.map(\.tabId), in: rest)
+    }
+
+    /// New Group's default name: "Group N" with the lowest unused N.
+    public static func defaultName(existing: [String]) -> String {
+        let taken = Set(existing)
+        var n = 1
+        while taken.contains("Group \(n)") { n += 1 }
+        return "Group \(n)"
+    }
+
+    /// The first preset color no group uses yet (the first preset when all are).
+    public static func nextColor(presets: [String], used: Set<String>) -> String {
+        presets.first { !used.contains($0) } ?? presets.first ?? "#888888"
+    }
+
     public static func liveGroupIds(_ entries: [TabGroupEntry]) -> Set<String> { groupIds(entries) }
 
     public static func isContiguous(_ entries: [TabGroupEntry]) -> Bool {

@@ -135,3 +135,58 @@ final class TabGroupRepairTests: XCTestCase {
         XCTAssertEqual(ids(out), [["a:G", "c:G", "b", "d"]])
     }
 }
+
+/// Task 7: label drags move a whole group (keeping its id); a dragged
+/// multi-selection lands together; New Group's defaults.
+final class TabGroupMoveTests: XCTestCase {
+    private func e(_ specs: String...) -> [TabGroupEntry] {
+        specs.map { spec in
+            let parts = spec.split(separator: ":").map(String.init)
+            return TabGroupEntry(tabId: parts[0], groupId: parts.count > 1 ? parts[1] : nil)
+        }
+    }
+    private func r(_ entries: [TabGroupEntry]) -> [String] {
+        entries.map { entry in entry.groupId.map { "\(entry.tabId):\($0)" } ?? entry.tabId }
+    }
+
+    func testMovingAGroupRightPastAnotherGroupKeepsBothIntact() {
+        // Drop target index 4 = the slot of h's last member (pre-move).
+        let out = TabGroupOrder.movingGroup("g", toEntryIndex: 4, in: e("a:g", "b:g", "x", "c:h", "d:h", "y"))
+        XCTAssertEqual(r(out), ["x", "c:h", "d:h", "a:g", "b:g", "y"], "never lands inside h")
+    }
+
+    func testMovingAGroupLeftIntoAnotherGroupsRunLandsBeforeIt() {
+        let out = TabGroupOrder.movingGroup("g", toEntryIndex: 2, in: e("x", "c:h", "d:h", "a:g", "b:g"))
+        XCTAssertEqual(r(out), ["x", "a:g", "b:g", "c:h", "d:h"])
+    }
+
+    func testMovingAGroupToTheFrontAndEnd() {
+        let strip = e("x", "a:g", "b:g", "y")
+        XCTAssertEqual(r(TabGroupOrder.movingGroup("g", toEntryIndex: 0, in: strip)), ["a:g", "b:g", "x", "y"])
+        XCTAssertEqual(r(TabGroupOrder.movingGroup("g", toEntryIndex: 3, in: strip)), ["x", "y", "a:g", "b:g"])
+    }
+
+    func testMovingSelectionGathersAroundTheDraggedTab() {
+        // b was dragged to the end; the selection [b, d] lands there as one
+        // block in its own order, then the drop rule applies.
+        let out = TabGroupOrder.movingSelection(["b", "d"], anchor: "b", in: e("a", "c", "d", "e", "b"))
+        XCTAssertEqual(r(out), ["a", "c", "e", "b", "d"])
+    }
+
+    func testMovingSelectionIntoAGroupJoinsIt() {
+        let out = TabGroupOrder.movingSelection(["x", "y"], anchor: "x", in: e("a:g", "x", "b:g", "y"))
+        XCTAssertEqual(r(out), ["a:g", "x:g", "y:g", "b:g"])
+    }
+
+    func testDefaultNameIsTheLowestUnusedNumber() {
+        XCTAssertEqual(TabGroupOrder.defaultName(existing: []), "Group 1")
+        XCTAssertEqual(TabGroupOrder.defaultName(existing: ["Group 1", "Group 3"]), "Group 2")
+        XCTAssertEqual(TabGroupOrder.defaultName(existing: ["Codex"]), "Group 1")
+    }
+
+    func testNextColorIsTheFirstUnusedPreset() {
+        let presets = ["#a", "#b", "#c"]
+        XCTAssertEqual(TabGroupOrder.nextColor(presets: presets, used: ["#a"]), "#b")
+        XCTAssertEqual(TabGroupOrder.nextColor(presets: presets, used: ["#a", "#b", "#c"]), "#a", "wraps when all used")
+    }
+}
