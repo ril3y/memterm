@@ -52,12 +52,24 @@ final class TabSelectionTests: XCTestCase {
         XCTAssertEqual(TabSelection().targets(forContextClickOn: "b"), ["b"])
     }
 
-    func testPruneDropsClosedAndHidden() {
+    func testRefreshDropsClosedAndHidden() {
         var s = TabSelection()
         _ = s.press("e", kind: .shift, activeTabId: "a", visibleOrder: order)
-        s.prune(keeping: ["a", "e"])
+        s.refresh(visibleOrder: ["a", "e"])
         XCTAssertEqual(s.ids, ["a", "e"])
         s.clear()
         XCTAssertEqual(s.ids, [])
+    }
+
+    func testRefreshFollowsAReorderAndDropsAClosedTabTogether() {
+        var s = TabSelection()
+        _ = s.press("c", kind: .command, activeTabId: "a", visibleOrder: ["a", "b", "c"])
+        XCTAssertEqual(s.ids, ["a", "c"])
+        // Add d, then reverse the strip and close d in the same refresh.
+        _ = s.press("d", kind: .command, activeTabId: "a", visibleOrder: ["a", "b", "c", "d"])
+        XCTAssertEqual(s.ids, ["a", "c", "d"])
+        s.refresh(visibleOrder: ["c", "b", "a"])  // d closed, order reversed
+        XCTAssertEqual(s.ids, ["c", "a"], "strip order, closed tab gone")
+        XCTAssertEqual(s.targets(forContextClickOn: "a"), ["c", "a"])
     }
 }

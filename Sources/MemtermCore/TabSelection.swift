@@ -39,8 +39,12 @@ public struct TabSelection: Equatable, Sendable {
         ids = []
     }
 
-    public mutating func prune(keeping liveVisible: Set<String>) {
-        ids.removeAll { !liveVisible.contains($0) }
+    /// Call whenever the strip's order or visibility changes: the selection
+    /// becomes the visible sequence filtered to what was selected, so it
+    /// stays in strip order and loses closed or hidden tabs.
+    public mutating func refresh(visibleOrder: [String]) {
+        let selected = Set(ids)
+        ids = visibleOrder.filter { selected.contains($0) }
     }
 
     public mutating func clear() { ids = [] }
