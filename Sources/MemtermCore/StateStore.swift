@@ -1231,7 +1231,11 @@ public final class StateStore {
     /// some saved tab names are kept (an empty group is dropped at capture).
     public func saveTopology(_ windows: [WindowSnap], groups: [TabGroup], forWorkspaces scope: Set<String>?) {
         let now = Int(Date().timeIntervalSince1970)
-        let referenced = Set(windows.flatMap { $0.tabs.compactMap(\.groupId) })
+        // A group is written only when a tab of its OWN workspace names it:
+        // a tab cannot authorize writing another workspace's group.
+        let referenced = Set(windows.flatMap { win in
+            win.tabs.compactMap { tab in tab.groupId.map { "\(win.workspaceId)\u{1f}\($0)" } }
+        })
         writer.async { [self] in
             inTransaction {
                 var ok = true
@@ -1268,8 +1272,11 @@ public final class StateStore {
                         }
                     }
                 }
-                for group in groups where referenced.contains(group.id) {
-                    ok = run("INSERT OR REPLACE INTO tab_groups (id, workspace_id, name, color, collapsed, updated_at) VALUES (?,?,?,?,?,?)",
+                // Plain INSERT after the scoped delete: a group id still owned
+                // by an out-of-scope workspace collides and rolls the whole
+                // capture back instead of silently taking that group over.
+                for group in groups where referenced.contains("\(group.workspaceId)\u{1f}\(group.id)") {
+                    ok = run("INSERT INTO tab_groups (id, workspace_id, name, color, collapsed, updated_at) VALUES (?,?,?,?,?,?)",
                              [.text(group.id), .text(group.workspaceId), .text(group.name), .text(group.color),
                               .int(group.collapsed ? 1 : 0), .int(now)]) == SQLITE_OK && ok
                 }

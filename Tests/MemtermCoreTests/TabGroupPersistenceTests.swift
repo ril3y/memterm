@@ -58,6 +58,37 @@ final class TabGroupPersistenceTests: XCTestCase {
         XCTAssertEqual(store.loadTabGroups(workspaceId: StateStore.defaultWorkspaceId), [])
     }
 
+    func testScopedSaveCannotOverwriteAnotherWorkspacesGroup() {
+        let store = StateStore(url: dbURL)
+        let a = StateStore.defaultWorkspaceId
+        store.saveTopology([window("w1", [tab("a", group: "gA")]),
+                            window("w2", [tab("b", group: "G")], workspace: "ws2")],
+                           groups: [group("gA"), group("G", workspace: "ws2")], forWorkspaces: nil)
+        // A stale capture of A claims G for itself: an A tab naming G and a
+        // G owned by A. It must neither rename B's G nor let an A tab
+        // authorize writing it.
+        var stale = group("G", workspace: a)
+        stale.name = "stale"
+        store.saveTopology([window("w1", [tab("a2", group: "G")])], groups: [stale], forWorkspaces: [a])
+        store.barrier()
+        XCTAssertEqual(store.loadTabGroups(workspaceId: "ws2"), [group("G", workspace: "ws2")],
+                       "B's group metadata is untouched")
+        XCTAssertEqual(store.loadState(workspaceId: "ws2").first?.tabs.map(\.groupId), ["G"], "B's membership kept")
+        // The colliding write rolled back as a whole: A's previous topology stands.
+        XCTAssertEqual(store.loadState(workspaceId: a).first?.tabs.map(\.title), ["a"])
+        XCTAssertEqual(store.loadTabGroups(workspaceId: a).map(\.id), ["gA"])
+    }
+
+    func testAGroupIsWrittenOnlyForItsOwnWorkspacesTabs() {
+        let store = StateStore(url: dbURL)
+        // ws2's tab names g1, but g1 belongs to the default workspace, which
+        // has no tab in it: g1 is not referenced by its owner, so not written.
+        store.saveTopology([window("w2", [tab("b", group: "g1")], workspace: "ws2")],
+                           groups: [group("g1")], forWorkspaces: nil)
+        store.barrier()
+        XCTAssertEqual(store.loadTabGroups(), [])
+    }
+
     func testGroupWithNoSavedTabsIsDropped() {
         let store = StateStore(url: dbURL)
         store.saveTopology([window("w1", [tab("a")])], groups: [group("empty")], forWorkspaces: nil)
