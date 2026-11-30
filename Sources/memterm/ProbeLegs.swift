@@ -588,10 +588,14 @@ extension MemtermAppDelegate {
                             groupId: group)
                 }
                 let groupId = "\(wid)-g"
+                // Two windows, each with a non-first saved selection: the
+                // first window stays primary (it adopts the outgoing frame).
                 engine.store.saveTopology(
                     [WindowSnap(id: wid, frame: "100,100,900,600", focusedTab: "\(wid)-c",
                                 tabs: [tab("a", group: nil), tab("b", group: groupId), tab("c", group: groupId)],
-                                workspaceId: id)],
+                                workspaceId: id),
+                     WindowSnap(id: "\(wid)-w2", frame: "160,160,700,500", focusedTab: "\(wid)-e",
+                                tabs: [tab("d", group: nil), tab("e", group: nil)], workspaceId: id)],
                     groups: [TabGroup(id: groupId, workspaceId: id, name: "Focus", color: "#ff9f0a", collapsed: true)],
                     forWorkspaces: [id])
                 engine.store.barrier()
@@ -600,19 +604,24 @@ extension MemtermAppDelegate {
             condition: { [self] in
                 guard let id = focusWorkspace else { return false }
                 return activeWorkspaceId == id && hosts.contains { $0.workspaceId == id && $0.tabs.count == 3 }
+                    && hosts.contains { $0.workspaceId == id && $0.tabs.count == 2 }
             },
             assert: { [self] in
-                guard let id = focusWorkspace, let host = hosts.first(where: { $0.workspaceId == id }) else {
+                guard let id = focusWorkspace, let host = hosts.first(where: { $0.workspaceId == id && $0.tabs.count == 3 }),
+                      let second = hosts.first(where: { $0.workspaceId == id && $0.tabs.count == 2 }) else {
                     throw ProbeFailure("focus workspace lost")
                 }
                 let selected = host.selectedTab?.displayTitle ?? "nil"
+                let secondSelected = second.selectedTab?.displayTitle ?? "nil"
+                let primaryIsFirst = lastFocusedHost === host
                 let group = host.tabs.compactMap(\.tabGroupId).first.flatMap { tabGroups[$0] }
                 let bHidden = host.isHidden(host.tabs[1])
                 let cHidden = host.isHidden(host.tabs[2])
-                print("UIPROBE-TABGROUP-FOCUS selected=\(selected) collapsed=\(group?.collapsed == true) b_hidden=\(bHidden) c_hidden=\(cHidden)")
+                print("UIPROBE-TABGROUP-FOCUS selected=\(selected) second_selected=\(secondSelected) primary_is_first=\(primaryIsFirst) collapsed=\(group?.collapsed == true) b_hidden=\(bHidden) c_hidden=\(cHidden)")
                 switchToWorkspace(StateStore.defaultWorkspaceId)
                 forgetWorkspace(id)
-                guard selected == "tg-c", group?.collapsed == true, bHidden, !cHidden else {
+                guard selected == "tg-c", secondSelected == "tg-e", primaryIsFirst,
+                      group?.collapsed == true, bHidden, !cHidden else {
                     throw ProbeFailure("restore lost the selected member of a collapsed group (selected \(selected))")
                 }
             }))

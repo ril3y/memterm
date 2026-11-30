@@ -648,7 +648,6 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
             let frame = adoptFrame ?? parseFrame(win.frame)
             adoptFrame = nil
             let host = makeHost(frame: frame)
-            var focusedInHost = false
             for tab in win.tabs {
                 let controller = TerminalWindowController(app: self, workspaceId: workspaceId,
                                                           restoredTab: tab)
@@ -657,9 +656,10 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
                 // through the journaled id (FR-67 review; it never matched).
                 let focus = tab.id != nil && tab.id == win.focusedTab
                 host.attach(controller, select: focus)
-                if focus { focusedInHost = true }
             }
-            if focusedInHost || focusHost == nil { focusHost = host }
+            // The FIRST restored window stays primary (it adopts the
+            // outgoing frame); each host still selects its own saved tab.
+            if focusHost == nil { focusHost = host }
             // Quake style on (spec §7): restored windows stay hidden;
             // dropdown.show() presents the workspace's one window as the
             // panel and keeps any other group a hidden holder.
