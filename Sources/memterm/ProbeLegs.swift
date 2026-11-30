@@ -316,7 +316,7 @@ extension MemtermAppDelegate {
                     }
                 }
                 let strip = host.tabStrip!
-                guard let firstId = strip.probeTabIds().first,
+                guard let firstId = strip.probeVisibleTabIds().first,
                       let firstFrame = strip.probeItemFrame(of: firstId) else {
                     throw ProbeFailure("no strip items to hit-test")
                 }
@@ -1001,7 +1001,7 @@ extension MemtermAppDelegate {
         probe.addStateful(ProbeStep(
             name: "tab-group-own-chip-noop",
             assert: { [self] in
-                guard let host = keyHost(), let bar = host.workspaceBar, !bar.isHidden else {
+                guard let host = keyHost(), let bar = host.workspaceBar, !bar.isHiddenOrHasHiddenAncestor else {
                     probe.skipLine(step: "tab-group-own-chip-noop", reason: "workspace_bar=false")
                     return
                 }
@@ -1053,7 +1053,7 @@ extension MemtermAppDelegate {
         probe.addStateful(ProbeStep(
             name: "tab-group-invalid-release-restores",
             assert: { [self] in
-                guard let host = keyHost(), let bar = host.workspaceBar, !bar.isHidden else {
+                guard let host = keyHost(), let bar = host.workspaceBar, !bar.isHiddenOrHasHiddenAncestor else {
                     probe.skipLine(step: "tab-group-invalid-release-restores", reason: "workspace_bar=false")
                     return
                 }
@@ -2479,7 +2479,7 @@ extension MemtermAppDelegate {
                     throw ProbeFailure("no strip (tab-width leg)")
                 }
                 strip.layoutSubtreeIfNeeded()
-                let ids = strip.probeTabIds()
+                let ids = strip.probeVisibleTabIds()
                 guard let firstId = ids.first,
                       let frame = strip.probeItemFrame(of: firstId) else {
                     throw ProbeFailure("no strip items (tab-width leg)")
@@ -7216,7 +7216,7 @@ extension MemtermAppDelegate {
         // founder's case). macOS can hand activation to this offscreen app
         // when another app closes; give it back before clicking.
         if ProbeSupport.quiet, NSApp.isActive { NSApp.deactivate() }
-        let ids = strip.probeTabIds()
+        let ids = strip.probeVisibleTabIds()
         let targets = ids.filter { $0 != host.selectedTab?.tabId }.prefix(2)
         guard targets.count == 2 else { throw ProbeFailure("\(label): needs 3+ tabs (have \(ids.count))") }
         for id in targets {

@@ -158,14 +158,16 @@ final class TabStripDropStabilityTests: XCTestCase {
         var entries = [TabGroupEntry(tabId: "x", groupId: nil), TabGroupEntry(tabId: "a", groupId: "g"),
                        TabGroupEntry(tabId: "b", groupId: "g")]
         let x = 180.0   // the label's span while x sits first
-        for _ in 0..<4 {
+        for event in 0..<4 {
             let seg = TabStripSegments(entries: entries, groups: groups, activeTabId: "x",
                                        labelWidth: { _ in 60 }, available: 452)
             let from = entries.firstIndex { $0.tabId == "x" }!
             if case .reorder(let to) = seg.dropTarget(forDragCenterX: x, draggedIndex: from), to != from {
                 entries = TabReorder.move(entries, from: from, to: to)
             }
+            // Every event, not just the last: the old rule oscillated and
+            // came back to the start after an even number of events.
+            XCTAssertEqual(entries.map(\.tabId), ["x", "a", "b"], "event \(event): just before the group, stable")
         }
-        XCTAssertEqual(entries.map(\.tabId), ["x", "a", "b"], "over the label = just before the group, stable")
     }
 }

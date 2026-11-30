@@ -717,9 +717,14 @@ final class TabStripView: NSVisualEffectView {
         return hit
     }
 
-    /// The tabs SHOWN in the strip (tabs folded inside a collapsed group
-    /// are not hit-testable, so they are not listed).
+    /// Every tab item in the strip, shown or folded inside a collapsed group
+    /// (counts and journal/live membership).
     func probeTabIds() -> [String] {
+        items.compactMap { $0.tab?.tabId }
+    }
+
+    /// Only the tabs SHOWN in the strip (what can be hit-tested or clicked).
+    func probeVisibleTabIds() -> [String] {
         items.filter { !$0.isHidden }.compactMap { $0.tab?.tabId }
     }
 
