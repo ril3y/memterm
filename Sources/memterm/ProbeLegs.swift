@@ -1237,6 +1237,72 @@ extension MemtermAppDelegate {
             condition: { [self] in activeWorkspaceId == tgReturn && keyHost()?.probeCrossfadeActive == false }))
 
         // ---------------------------------------------------------------
+        // Founder bug 2026-11-30: one red-button click archived all 13 tabs
+        // of a window. The window close asks first (confirm_close_tab);
+        // Cancel keeps everything, Close Window closes it.
+        // ---------------------------------------------------------------
+        var closeHost: WindowHostController?
+        var closeTabs: [TerminalWindowController] = []
+        probe.addStateful(ProbeStep(
+            name: "window-close-confirms", timeout: 5,
+            action: { [self] in
+                guard config.confirmCloseTab, let host = keyHost() else { return }
+                try? ensureTabs(4, in: host, label: "window-close-confirms")
+                let moved = [host.tabs[host.tabs.count - 1], host.tabs[host.tabs.count - 2]]
+                let fresh = makeHost(frame: nil)
+                for tab in moved { host.detach(tab); fresh.attach(tab, select: true) }
+                fresh.showWindow(nil)
+                closeHost = fresh
+                closeTabs = moved
+                fresh.window?.performClose(nil)
+            },
+            condition: { [self] in !config.confirmCloseTab || closeHost?.window?.attachedSheet != nil },
+            assert: { [self] in
+                guard config.confirmCloseTab else {
+                    probe.skipLine(step: "window-close-confirms", reason: "confirm_close_tab=false")
+                    return
+                }
+                guard let sheet = closeHost?.window?.attachedSheet else { throw ProbeFailure("no confirm sheet") }
+                func texts(_ view: NSView) -> [String] {
+                    ((view as? NSTextField).map { [$0.stringValue] } ?? []) + view.subviews.flatMap(texts)
+                }
+                let named = (sheet.contentView.map(texts) ?? []).contains { $0.contains("its 2 tabs") }
+                print("UIPROBE-WINCLOSE sheet=true names_tabs=\(named)")
+                guard named else { throw ProbeFailure("the window-close confirm does not say how many tabs close") }
+                probeSendKey(sheet, keyCode: 53, characters: "\u{1b}")   // Cancel
+            }))
+        probe.addStateful(ProbeStep(
+            name: "window-close-cancel-keeps", timeout: 5,
+            condition: { [self] in !config.confirmCloseTab || closeHost?.window?.attachedSheet == nil },
+            assert: { [self] in
+                guard config.confirmCloseTab, let host = closeHost else { return }
+                let kept = host.window?.isVisible == true && closeTabs.allSatisfy { tab in controllers.contains { $0 === tab } }
+                print("UIPROBE-WINCLOSE cancel_kept=\(kept)")
+                guard kept else { throw ProbeFailure("cancelling the window-close confirm still closed tabs") }
+                host.window?.performClose(nil)
+            }))
+        probe.addStateful(ProbeStep(
+            name: "window-close-confirmed", timeout: 5,
+            condition: { [self] in !config.confirmCloseTab || closeHost?.window?.attachedSheet != nil },
+            assert: { [self] in
+                guard config.confirmCloseTab, let sheet = closeHost?.window?.attachedSheet else { return }
+                guard probePressReturn(in: sheet, expectedTitle: "Close Window") else {
+                    throw ProbeFailure("Return is not the sheet's Close Window")
+                }
+            }))
+        probe.addStateful(ProbeStep(
+            name: "window-close-closed", timeout: 5,
+            condition: { [self] in
+                !config.confirmCloseTab || (!hosts.contains { $0 === closeHost }
+                    && closeTabs.allSatisfy { tab in !controllers.contains { $0 === tab } })
+            },
+            assert: { [self] in
+                if config.confirmCloseTab { print("UIPROBE-WINCLOSE confirmed_closed=true") }
+                closeHost = nil
+                closeTabs = []
+            }))
+
+        // ---------------------------------------------------------------
         // Per-tab activity: output on an unselected tab → active → decays to
         // unseen → clears on select. Condition-driven now (the old fixed
         // 0.6 s / 1.8 s gaps raced the decay clock under load).
@@ -3120,6 +3186,11 @@ extension MemtermAppDelegate {
                 // clobber the pasteboard on every selection this leg makes.
                 savedCopyOnSelect = target.copyOnSelect
                 target.copyOnSelect = false
+                // Start from a clean line: gate logs showed stray characters
+                // already on this prompt ("to r", "sme") that garbled the
+                // command. ^C goes through the tty's interrupt, which resets
+                // zle whatever state it is in.
+                target.send(txt: "\u{03}")
                 target.send(txt: "printf 'SELMARKA-one\\n'; seq 1 5\r")
             },
             // NOTE: no geometry conditions or frame repairs in the SELECTION
@@ -6668,6 +6739,16 @@ extension MemtermAppDelegate {
             condition: { [self] in !config.dropdownHideOnFocusLoss }))
         addQuietDeactivateStep(probe, before: "dropdown-tab-clicks")
         probe.add(ProbeStep(
+            name: "dropdown-tab-clicks-panel-locked",
+            assert: { [self] in
+                guard let panel = dropdown.panelHost else { throw ProbeFailure("no panel") }
+                let drags = panel.tabStrip.probeBackgroundDragsWindow
+                print("UIPROBE-DROPDOWN panel_background_drags=\(drags) movable=\(panel.window?.isMovable == true)")
+                // Founder bug 2026-11-30: dragging empty strip space moved
+                // the locked panel (snapped back on the next switch).
+                guard !drags else { throw ProbeFailure("a drag on the panel's empty strip space moves the panel") }
+            }))
+        probe.add(ProbeStep(
             name: "dropdown-tab-clicks",
             assert: { [self] in
                 defer { applyConfigLive(dropdownConfig()) }
@@ -6926,7 +7007,14 @@ extension MemtermAppDelegate {
                 let visible = visibleHosts()
                 let firstBack = !first.isPanel && first.window?.isVisible != true
                     && first.window.map { frameString($0.frame) } == firstResting.map(frameString)
-                print("UIPROBE-DROPDOWN switch_visible_windows=\(visible.count) panel_ws_is_new=\(panel.workspaceId == id) old_window_normal_hidden=\(firstBack) old_frame=\(first.window.map { frameString($0.frame) } ?? "nil") old_resting=\(firstResting.map(frameString) ?? "nil")")
+                let slid = dropdown.probeLastShowSlid
+                let inPlace = panel.window.map { frameString($0.frame) } == frameString(dropdown.targetFrame(config))
+                print("UIPROBE-DROPDOWN switch_visible_windows=\(visible.count) panel_ws_is_new=\(panel.workspaceId == id) old_window_normal_hidden=\(firstBack) old_frame=\(first.window.map { frameString($0.frame) } ?? "nil") old_resting=\(firstResting.map(frameString) ?? "nil") slid=\(slid) in_place=\(inPlace)")
+                // Founder bug 2026-11-30: a switch into a never-visited
+                // workspace (a fresh window) slid the panel in once.
+                guard !slid, inPlace else {
+                    throw ProbeFailure("switching workspaces with the panel down slid the incoming window in")
+                }
                 guard visible.count == 1, visible[0] === panel else {
                     throw ProbeFailure("\(visible.count) windows visible after a switch with quake style on")
                 }

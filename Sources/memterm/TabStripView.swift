@@ -542,14 +542,26 @@ final class TabStripView: NSVisualEffectView {
 
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 {
-            window?.performZoom(nil)  // double-click on empty chrome keeps zoom
+            // Double-click on empty chrome keeps zoom (never on the locked panel).
+            if window?.isMovable == true { window?.performZoom(nil) }
             return
         }
         // The strip row sits BELOW the system titlebar region, so background
         // drags need the explicit drag API (the native tab bar got titlebar
         // dragging for free).
-        window?.performDrag(with: event)
+        Self.dragWindow(window, with: event)
     }
+
+    /// performDrag moves a window even when it is not movable; the drop-down
+    /// panel (isMovable = false) must stay put (founder bug 2026-11-30: it
+    /// could be dragged, then snapped back on a workspace switch).
+    static func dragWindow(_ window: NSWindow?, with event: NSEvent) {
+        guard let window, window.isMovable else { return }
+        window.performDrag(with: event)
+    }
+
+    /// MEMTERM_UI_PROBE: whether a drag on empty strip space moves the window.
+    var probeBackgroundDragsWindow: Bool { window?.isMovable == true }
 
     // MARK: - Probe support (MEMTERM_UI_PROBE): direct hit-test assertions
     // replace the old synthesized-event monitor BAND leg.
@@ -811,10 +823,10 @@ final class TabStripBackgroundView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 {
-            window?.performZoom(nil)
+            if window?.isMovable == true { window?.performZoom(nil) }
             return
         }
-        window?.performDrag(with: event)
+        TabStripView.dragWindow(window, with: event)
     }
 }
 

@@ -48,6 +48,7 @@ extension MemtermAppDelegate {
     /// parked workspace reopens (unparks) it.
     func switchToWorkspace(_ id: String) {
         guard let engine = memory else { return }
+        let panelWasDown = dropdown.isShowing
         let workspaces = engine.store.listWorkspaces()
         guard let target = workspaces.first(where: { $0.id == id }) else { return }
         guard id != activeWorkspaceId else {
@@ -132,7 +133,7 @@ extension MemtermAppDelegate {
         rebuildWorkspaceMenu()
         engine.scheduleTopologySave()
         // Quake style on: the incoming workspace's window is the panel, down.
-        dropdown.activeWorkspaceChanged()
+        dropdown.activeWorkspaceChanged(panelWasDown: panelWasDown)
     }
 
     /// The FR-59 swap: slot-matched over the two workspaces' ordered host

@@ -898,6 +898,36 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    /// Set once the user confirmed closing this window (the close then
+    /// proceeds without asking again).
+    private var closeConfirmed = false
+
+    /// Founder bug 2026-11-30: the red button closes (archives) every tab in
+    /// the window, so under confirm_close_tab it asks first. Programmatic
+    /// closes (quit, park, switch, emptied hosts) call close(), which never
+    /// comes here.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard !closeConfirmed,
+              WindowCloseConfirm.shouldAsk(tabCount: tabs.count, confirmCloseTab: app.config.confirmCloseTab,
+                                           terminating: app.isTerminating, switching: app.isSwitchingWorkspaces)
+        else { return true }
+        let alert = NSAlert()
+        alert.messageText = WindowCloseConfirm.message(tabCount: tabs.count)
+        alert.informativeText = "Their shells will be terminated. The scrollback is filed in the timeline archive."
+        alert.addButton(withTitle: "Close Window")
+        alert.addButton(withTitle: "Cancel")
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Don't ask me again"
+        alert.beginSheetModal(for: sender) { [weak self, weak sender] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            if alert.suppressionButton?.state == .on { self.app.setConfirmCloseTab(false) }
+            self.closeConfirmed = true
+            // Past the sheet's own teardown, like a confirmed tab close.
+            DispatchQueue.main.async { sender?.close() }
+        }
+        return false
+    }
+
     func windowWillClose(_ notification: Notification) {
         firstResponderObservation = nil
         if let window { app.dropdown.cancelSlide(owning: window) }

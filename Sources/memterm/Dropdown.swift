@@ -380,7 +380,15 @@ final class DropdownController {
         if isShowing { hide() } else { show() }
     }
 
-    func show() {
+    /// MEMTERM_UI_PROBE: whether the last show() slid the panel in (a
+    /// workspace switch with the panel already down must not).
+    private(set) var probeLastShowSlid = false
+
+    /// `animated: false` (founder bug 2026-11-30): a workspace switch while
+    /// the panel is down presents the incoming window in place — no slide,
+    /// even when that workspace's window is freshly built.
+    func show(animated: Bool = true, file: String = #fileID, line: Int = #line) {
+        slideTrace("show(animated: \(animated)) from \(file):\(line) showing=\(isShowing)")
         let config = app.config
         guard config.dropdownEnabled else { return }
         // Founder 2026-09-09: with every tab closed, the hotkey must still
@@ -394,7 +402,9 @@ final class DropdownController {
         // Entering from native full screen finishes after the exit
         // animation; show() runs again then and re-checks everything.
         guard host.isPanel, let window = host.window else {
-            host.enterPanelPresentation { [weak self] in self?.show() }
+            // The re-entry keeps the caller's choice (a switch with the
+            // panel down must not slide the freshly converted window in).
+            host.enterPanelPresentation { [weak self] in self?.show(animated: animated) }
             return
         }
         let target = targetFrame(config)
@@ -411,7 +421,7 @@ final class DropdownController {
         // A slide-away may still be running (hide → show in quick
         // succession): settle it first, or the two animations fight and the
         // panel stops part-way (visible-probe finding, 2026-11-23).
-        settleFrame(window, at: hidden)
+        settleFrame(window, at: animated ? hidden : target)
         window.alphaValue = 1
         if Self.trace { NSLog("memterm dropdown: show (app active=%d)", NSApp.isActive ? 1 : 0) }
         if !ProbeSupport.quiet {
@@ -421,7 +431,13 @@ final class DropdownController {
             NSApp.activate(ignoringOtherApps: true)
         }
         host.focusWindow()  // makeKeyAndOrderFront + the app's focused-host note
-        animate(window, to: target, config: config, completion: nil)
+        probeLastShowSlid = animated
+        if animated {
+            animate(window, to: target, config: config, completion: nil)
+        } else {
+            cancelSlide()
+            window.setFrame(target, display: true)
+        }
     }
 
     func hide() {
@@ -511,9 +527,12 @@ final class DropdownController {
     /// incoming workspace's window is the panel and is down. A swap kept
     /// the same window (nothing to move); a switch that built fresh windows
     /// moves the panel to them.
-    func activeWorkspaceChanged() {
+    /// After a workspace switch. With the panel already down, the incoming
+    /// window takes its place without a slide (a fresh window used to slide
+    /// in on the first visit to a workspace).
+    func activeWorkspaceChanged(panelWasDown: Bool) {
         guard app.config.dropdownEnabled else { return }
-        show()
+        show(animated: !panelWasDown)
     }
 
     // MARK: - Geometry
