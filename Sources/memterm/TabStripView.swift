@@ -237,7 +237,10 @@ final class TabStripView: NSVisualEffectView {
         layoutItems()
     }
 
-    private func layoutItems(except floating: TabItemView? = nil) {
+    private func layoutItems(except explicitFloating: TabItemView? = nil) {
+        // A refresh mid-drag (agent activity, titles) must not snap the
+        // dragged tab or label back to its slot.
+        let floating = explicitFloating ?? (dragActive ? pressedItem : nil)
         let labels = groupLabels
         layoutModel = TabStripSegments(entries: host?.entries() ?? [], groups: app.tabGroups,
                                        activeTabId: host?.selectedTab?.tabId,
@@ -266,7 +269,7 @@ final class TabStripView: NSVisualEffectView {
                                width: CGFloat(layoutModel.width(of: index)), height: height)
             switch segment {
             case .label(let id):
-                groupLabels[id]?.frame = frame
+                if !(labelDragged && draggedLabelId == id) { groupLabels[id]?.frame = frame }
                 labelIndex[id] = index
             case .tab(let id):
                 visible.insert(id)
@@ -353,7 +356,8 @@ final class TabStripView: NSVisualEffectView {
         if case .outside = target {
             if barDropTarget != nil { bar.showTabDropTarget(nil) }
             barDropTarget = nil
-            return bar.bounds.contains(bar.convert(event.locationInWindow, from: nil))
+            return !bar.isHiddenOrHasHiddenAncestor
+                && bar.bounds.contains(bar.convert(event.locationInWindow, from: nil))
         }
         barDropTarget = target
         bar.showTabDropTarget(target)
@@ -375,7 +379,7 @@ final class TabStripView: NSVisualEffectView {
         // Autoscroll while dragging near the clipped edges.
         item.autoscroll(with: event)
         guard let fromIndex = items.firstIndex(where: { $0 === item }) else { return }
-        if case .reorder(let target) = dropTarget(for: item, pointerX: inContent.x),
+        if case .reorder(let target) = dropTarget(for: item, pointerX: inContent.x, draggedIndex: fromIndex),
            target != fromIndex {
             host.reorderTab(from: fromIndex, to: target)
         }
@@ -384,13 +388,14 @@ final class TabStripView: NSVisualEffectView {
     /// The pointer over a collapsed label targets that group (a dragged tab
     /// is clamped inside the strip, so its center can never reach a label at
     /// the trailing end); otherwise the tab's center picks the reorder slot.
-    private func dropTarget(for item: TabItemView, pointerX: CGFloat) -> TabStripDrop {
+    private func dropTarget(for item: TabItemView, pointerX: CGFloat, draggedIndex: Int? = nil) -> TabStripDrop {
         if let index = layoutModel.hitTest(x: Double(pointerX)),
            case .label(let groupId) = layoutModel.segments[index],
            app.tabGroups[groupId]?.collapsed == true {
             return .appendToGroup(groupId)
         }
-        return layoutModel.dropTarget(forDragCenterX: Double(item.frame.midX))
+        return layoutModel.dropTarget(forDragCenterX: Double(item.frame.midX),
+                                      draggedIndex: draggedIndex ?? items.firstIndex { $0 === item })
     }
 
     private func clearBarDrop() {
@@ -413,7 +418,8 @@ final class TabStripView: NSVisualEffectView {
         if dragActive, let bar = host?.workspaceBar, let tab = item.tab {
             drop = bar.tabDropTarget(atWindowPoint: event.locationInWindow,
                                      ownWorkspaceId: tab.workspaceId)
-            overBar = !bar.isHidden && bar.bounds.contains(bar.convert(event.locationInWindow, from: nil))
+            overBar = !bar.isHiddenOrHasHiddenAncestor
+                && bar.bounds.contains(bar.convert(event.locationInWindow, from: nil))
         }
         let overStrip = bounds.contains(convert(event.locationInWindow, from: nil))
         // FR-67: where the dragged tab sits in the strip (before snapping).
@@ -474,9 +480,14 @@ final class TabStripView: NSVisualEffectView {
 
     private var labelPressOffset: CGFloat = 0
     private var labelDragged = false
+    private var draggedLabelId: String?
+    /// The dragged label's x, kept apart from its frame (a relayout must not
+    /// cancel the move).
+    private var draggedLabelX: CGFloat = 0
 
     func labelPressed(_ label: TabGroupLabelView, event: NSEvent) {
         labelDragged = false
+        draggedLabelId = label.groupId
         labelPressOffset = content.convert(event.locationInWindow, from: nil).x - label.frame.minX
     }
 
@@ -485,17 +496,19 @@ final class TabStripView: NSVisualEffectView {
         let x = content.convert(event.locationInWindow, from: nil).x - labelPressOffset
         if !labelDragged, abs(x - label.frame.minX) < 3 { return }
         labelDragged = true
-        label.frame.origin.x = min(max(0, x), max(0, content.frame.width - label.frame.width))
+        draggedLabelX = min(max(0, x), max(0, content.frame.width - label.frame.width))
+        label.frame.origin.x = draggedLabelX
         label.autoscroll(with: event)
     }
 
     /// Returns true when the release ended a drag (so it is not a click).
     func labelReleased(_ label: TabGroupLabelView) -> Bool {
+        defer { draggedLabelId = nil }
         guard labelDragged, let host else { return false }
         labelDragged = false
         let entries = host.entries()
         let index: Int
-        switch layoutModel.dropTarget(forDragCenterX: Double(label.frame.midX)) {
+        switch layoutModel.dropTarget(forDragCenterX: Double(draggedLabelX + label.frame.width / 2)) {
         case .reorder(let to): index = to
         case .appendToGroup(let other):
             index = entries.lastIndex { $0.groupId == other } ?? entries.count - 1
@@ -704,8 +717,10 @@ final class TabStripView: NSVisualEffectView {
         return hit
     }
 
+    /// The tabs SHOWN in the strip (tabs folded inside a collapsed group
+    /// are not hit-testable, so they are not listed).
     func probeTabIds() -> [String] {
-        items.compactMap { $0.tab?.tabId }
+        items.filter { !$0.isHidden }.compactMap { $0.tab?.tabId }
     }
 
     /// Council #10 alignment gate: the strip "+" frame in WINDOW coordinates

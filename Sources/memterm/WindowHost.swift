@@ -979,6 +979,13 @@ final class HostWindow: NSWindow {
             host.tabStrip.clearSelection()
             return
         }
+        // A click anywhere outside the strip ends the strip selection, so
+        // a later Esc goes to the terminal (final review).
+        if event.type == .leftMouseDown, let host = windowController as? WindowHostController,
+           host.tabStrip.hasSelection, let frameView = contentView?.superview,
+           let hit = frameView.hitTest(event.locationInWindow), !hit.isDescendant(of: host.tabStrip) {
+            host.tabStrip.clearSelection()
+        }
         super.sendEvent(event)
     }
 }

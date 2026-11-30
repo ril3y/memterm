@@ -1101,11 +1101,32 @@ extension MemtermAppDelegate {
                 probeSendKey(window, keyCode: 53, characters: "\u{1b}")
                 let escReachedTerminal = (pane?.probeInputBytes ?? 0) > bytesBefore
                 pane?.send(txt: "\u{03}")   // leave the shell's line editor clean
+                // A click into the terminal ends a lingering selection, so the
+                // next Esc reaches the pty (final review).
+                strip.probeClickTab(host.tabs[0].tabId, modifiers: [])
+                strip.probeClickTab(d.tabId, modifiers: .command)
+                var clickClears = false, escAfterClick = false
+                if let pane = host.selectedTab?.currentPane() {
+                    let at = pane.convert(NSPoint(x: pane.bounds.midX, y: pane.bounds.midY), to: nil)
+                    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        if let ev = NSEvent.mouseEvent(with: type, location: at, modifierFlags: [],
+                                                       timestamp: ProcessInfo.processInfo.systemUptime,
+                                                       windowNumber: window.windowNumber, context: nil,
+                                                       eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) {
+                            window.sendEvent(ev)
+                        }
+                    }
+                    clickClears = strip.probeSelection.isEmpty
+                    let before = pane.probeInputBytes
+                    probeSendKey(window, keyCode: 53, characters: "\u{1b}")
+                    escAfterClick = pane.probeInputBytes > before
+                    pane.send(txt: "\u{03}")
+                }
                 for tab in host.tabs where tab.tabGroupId != nil { tab.tabGroupId = nil }
                 tabGroupsChanged(in: host)
-                print("UIPROBE-TABGROUP-CLEARS spanning=\(spanning) collapse=\(clearedByCollapse) esc=\(clearedByEsc) esc_swallowed=\(escSwallowed) esc_reached_terminal=\(escReachedTerminal)")
+                print("UIPROBE-TABGROUP-CLEARS spanning=\(spanning) collapse=\(clearedByCollapse) esc=\(clearedByEsc) esc_swallowed=\(escSwallowed) esc_reached_terminal=\(escReachedTerminal) click_clears=\(clickClears) esc_after_click=\(escAfterClick)")
                 // The workspace-switch clear is tab-group-switch-clears-secondary.
-                guard spanning, clearedByCollapse, clearedByEsc, escSwallowed, escReachedTerminal else {
+                guard spanning, clearedByCollapse, clearedByEsc, escSwallowed, escReachedTerminal, clickClears, escAfterClick else {
                     throw ProbeFailure("the selection did not clear on collapse / Esc, or Esc stopped reaching the terminal")
                 }
             }))
@@ -1137,6 +1158,9 @@ extension MemtermAppDelegate {
                     || tg7Closing.allSatisfy { tab in !controllers.contains { $0 === tab } }
             },
             assert: { [self] in
+                if config.confirmCloseTab, keyHost()?.window?.attachedSheet == nil {
+                    throw ProbeFailure("confirm_close_tab is on but closing two tabs asked nothing")
+                }
                 if let sheet = keyHost()?.window?.attachedSheet {
                     let title = (sheet.contentView.flatMap { probeFindButton($0, title: "Close Tabs") }) != nil
                     print("UIPROBE-TABGROUP-CLOSE2 one_sheet=true close_tabs_button=\(title)")

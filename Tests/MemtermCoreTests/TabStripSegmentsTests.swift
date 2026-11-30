@@ -149,3 +149,23 @@ final class TabStripSegmentsTests: XCTestCase {
         XCTAssertEqual(TabStripSegments.collapsedBadge([]), AgentBadge.none)
     }
 }
+
+/// Final review #1: a drag over an expanded label must reach a fixed point,
+/// not flip the tab in and out of the group on every event.
+final class TabStripDropStabilityTests: XCTestCase {
+    func testDragOverAnExpandedLabelIsAFixedPoint() {
+        let groups = ["g": TabGroup(id: "g", workspaceId: "w", name: "g", color: "#888888")]
+        var entries = [TabGroupEntry(tabId: "x", groupId: nil), TabGroupEntry(tabId: "a", groupId: "g"),
+                       TabGroupEntry(tabId: "b", groupId: "g")]
+        let x = 180.0   // the label's span while x sits first
+        for _ in 0..<4 {
+            let seg = TabStripSegments(entries: entries, groups: groups, activeTabId: "x",
+                                       labelWidth: { _ in 60 }, available: 452)
+            let from = entries.firstIndex { $0.tabId == "x" }!
+            if case .reorder(let to) = seg.dropTarget(forDragCenterX: x, draggedIndex: from), to != from {
+                entries = TabReorder.move(entries, from: from, to: to)
+            }
+        }
+        XCTAssertEqual(entries.map(\.tabId), ["x", "a", "b"], "over the label = just before the group, stable")
+    }
+}

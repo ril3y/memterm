@@ -110,6 +110,14 @@ public struct TabStripSegments: Equatable {
     /// member. Over a collapsed label: append to that group. Left of the
     /// strip clamps to 0. With no groups this is `TabStripLayout.dropIndex`.
     public func dropTarget(forDragCenterX x: Double) -> TabStripDrop {
+        dropTarget(forDragCenterX: x, draggedIndex: nil)
+    }
+
+    /// `draggedIndex` (the dragged tab's current entry index) makes the
+    /// expanded-label slot stable: it means "just before the group", so a tab
+    /// coming from the left stays left of the first member instead of
+    /// swapping with it on every drag event.
+    public func dropTarget(forDragCenterX x: Double, draggedIndex: Int?) -> TabStripDrop {
         guard !entries.isEmpty, !segments.isEmpty, x >= origins[0] else { return .reorder(to: 0) }
         var slot = 0
         for i in origins.indices where origins[i] <= x { slot = i }
@@ -118,7 +126,9 @@ public struct TabStripSegments: Equatable {
             return .reorder(to: entries.firstIndex { $0.tabId == id } ?? 0)
         case .label(let g):
             if groups[g]?.collapsed == true { return .appendToGroup(g) }
-            return .reorder(to: entries.firstIndex { $0.groupId == g } ?? 0)
+            let first = entries.firstIndex { $0.groupId == g } ?? 0
+            if let from = draggedIndex, from < first { return .reorder(to: first - 1) }
+            return .reorder(to: first)
         }
     }
 }
