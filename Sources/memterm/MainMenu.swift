@@ -157,6 +157,11 @@ func buildMainMenu(for app: MemtermAppDelegate) -> NSMenu {
         right, modifiers: arrows, target: app)
     add("Focus Pane Up", to: viewMenu, #selector(MemtermAppDelegate.focusPaneUp(_:)),
         up, modifiers: arrows, target: app)
+    // FR-67: ⌃⌘↑ / ⌃⌘↓ (unclaimed; ⌥⌘ arrows move pane focus).
+    add("Collapse All Tab Groups", to: viewMenu, #selector(MemtermAppDelegate.collapseAllTabGroups(_:)),
+        up, modifiers: [.command, .control], target: app)
+    add("Expand All Tab Groups", to: viewMenu, #selector(MemtermAppDelegate.expandAllTabGroups(_:)),
+        down, modifiers: [.command, .control], target: app)
     add("Focus Pane Down", to: viewMenu, #selector(MemtermAppDelegate.focusPaneDown(_:)),
         down, modifiers: arrows, target: app)
     viewMenu.addItem(.separator())

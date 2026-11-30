@@ -847,8 +847,10 @@ extension MemtermAppDelegate {
     /// ("Create" / "Rename", never "OK"); Enter commits, Esc cancels — both
     /// native NSAlert key equivalents. `then` runs only on commit with a
     /// non-empty trimmed name.
+    /// `emptyFallback` (FR-67 New Group): an empty name commits this instead
+    /// of doing nothing.
     func promptForText(title: String, message: String, initial: String,
-                       verb: String, then: @escaping (String) -> Void) {
+                       verb: String, emptyFallback: String? = nil, then: @escaping (String) -> Void) {
         guard let window = keyHost()?.window else { return }
         let alert = NSAlert()
         alert.messageText = title
@@ -862,7 +864,10 @@ extension MemtermAppDelegate {
         alert.beginSheetModal(for: window) { response in
             guard response == .alertFirstButtonReturn else { return }
             let name = field.stringValue.trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else { return }
+            guard !name.isEmpty else {
+                if let emptyFallback { then(emptyFallback) }
+                return
+            }
             then(name)
         }
         alert.window.makeFirstResponder(field)

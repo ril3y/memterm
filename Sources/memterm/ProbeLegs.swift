@@ -688,7 +688,9 @@ extension MemtermAppDelegate {
                 guard worst < 0.5 else { throw ProbeFailure("no-groups strip moved by \(worst)pt") }
             }))
         // Click a label to collapse/expand; hidden tabs keep their processes;
-        // the pill is drawn in the group color.
+        // the pill is drawn in the group color. Quiet runs click an INACTIVE
+        // window (the first-click case).
+        addQuietDeactivateStep(probe, before: "tab-group-collapse-click")
         probe.addStateful(ProbeStep(
             name: "tab-group-collapse-click", timeout: 5,
             // The previous leg switched workspaces: let its crossfade
@@ -710,8 +712,10 @@ extension MemtermAppDelegate {
                 tabGroupsChanged(in: host)
                 strip.layoutSubtreeIfNeeded()
                 // One real click over the label text, on an inactive window.
-                ProbeSupport.giveUpActivation()
                 let windowKey = host.window?.isKeyWindow == true
+                if ProbeSupport.quiet, NSApp.isActive || windowKey {
+                    throw ProbeFailure("quiet label click must start inactive (app_active=\(NSApp.isActive) window_key=\(windowKey))")
+                }
                 let hit = strip.probeClickLabel(id)
                 let hitIsLabel = hit is TabGroupLabelView
                 if !hitIsLabel {
@@ -786,6 +790,189 @@ extension MemtermAppDelegate {
                 tabGroupsChanged(in: host)
                 guard cycledPastHidden, revealed, activeStays, foldsWhenLeft else {
                     throw ProbeFailure("reveal / ⌃Tab skip / active-tab rule broke")
+                }
+            }))
+
+        // ---------------------------------------------------------------
+        // FR-67 Task 7: multi-select, the group menus, drags, Collapse All.
+        // ---------------------------------------------------------------
+        var tg7Tabs: [TerminalWindowController] = []
+        var tg7Group: String?
+        var tg7Selected: TerminalWindowController?
+        probe.addStateful(ProbeStep(
+            name: "tab-group-multiselect",
+            assert: { [self] in
+                guard let host = keyHost() else { throw ProbeFailure("no key host") }
+                try ensureTabs(6, in: host, label: "tab-group-multiselect")
+                tg7Selected = host.selectedTab
+                let strip = host.tabStrip!
+                let t = Array(host.tabs.prefix(6))
+                tg7Tabs = t
+                strip.probeClickTab(t[0].tabId, modifiers: [])
+                strip.probeClickTab(t[2].tabId, modifiers: .command)
+                let afterCommand = strip.probeSelection
+                let activeKept = host.selectedTab === t[0]
+                let ringed = strip.probeIsMarked(t[2].tabId) && !strip.probeIsMarked(t[1].tabId)
+                strip.probeClickTab(t[3].tabId, modifiers: .shift)
+                let afterShift = strip.probeSelection
+                strip.probeClickTab(t[1].tabId, modifiers: [])
+                let afterPlain = strip.probeSelection
+                let plainSelected = host.selectedTab === t[1]
+                print("UIPROBE-TABGROUP-SELECT command=\(afterCommand.count) active_kept=\(activeKept) ringed=\(ringed) shift=\(afterShift.count) plain_cleared=\(afterPlain.isEmpty) plain_selected=\(plainSelected)")
+                guard afterCommand == [t[0].tabId, t[2].tabId], activeKept, ringed,
+                      afterShift == t[0...3].map(\.tabId), afterPlain.isEmpty, plainSelected else {
+                    throw ProbeFailure("⌘-click / ⇧-click / plain click selection rules broke")
+                }
+            }))
+        // Right-click ▸ Add to Group ▸ New Group…: one sheet; an empty name
+        // falls back to "Group N".
+        probe.addStateful(ProbeStep(
+            name: "tab-group-menu-new-group", timeout: 5,
+            action: { [self] in
+                guard let host = keyHost(), tg7Tabs.count == 6 else { return }
+                let strip = host.tabStrip!
+                strip.probeClickTab(tg7Tabs[1].tabId, modifiers: [])
+                strip.probeClickTab(tg7Tabs[2].tabId, modifiers: .command)
+                guard let menu = strip.probeContextMenu(for: tg7Tabs[1].tabId),
+                      let add = menu.items.first(where: { $0.title == "Add to Group" })?.submenu,
+                      let item = add.items.first(where: { $0.title == "New Group…" }),
+                      let action = item.action else { return }
+                NSApp.sendAction(action, to: item.target, from: item)
+            },
+            condition: { [self] in keyHost()?.window?.attachedSheet != nil },
+            assert: { [self] in
+                guard let sheet = keyHost()?.window?.attachedSheet, let root = sheet.contentView,
+                      let field = probeFindField(root) else { throw ProbeFailure("New Group did not open a sheet") }
+                field.stringValue = ""
+                guard probePressReturn(in: sheet, expectedTitle: "Create") else {
+                    throw ProbeFailure("Return is not the sheet's Create")
+                }
+            }))
+        probe.addStateful(ProbeStep(
+            name: "tab-group-menu-new-group-created", timeout: 5,
+            condition: { [self] in keyHost()?.window?.attachedSheet == nil && tg7Tabs[1].tabGroupId != nil },
+            assert: { [self] in
+                guard let host = keyHost(), let id = tg7Tabs[1].tabGroupId, let group = tabGroups[id] else {
+                    throw ProbeFailure("New Group created nothing")
+                }
+                tg7Group = id
+                let members = host.tabs.filter { $0.tabGroupId == id }.map(\.tabId)
+                let contiguous = TabGroupOrder.isContiguous(host.entries())
+                let label = host.tabStrip.probeGroupLabelText(of: id) ?? ""
+                print("UIPROBE-TABGROUP-NEW name=\(group.name.debugDescription) members=\(members.count) contiguous=\(contiguous) label=\(label.debugDescription) selection_cleared=\(host.tabStrip.probeSelection.isEmpty)")
+                guard group.name.hasPrefix("Group "), members == [tg7Tabs[1].tabId, tg7Tabs[2].tabId],
+                      contiguous, label == group.name else {
+                    throw ProbeFailure("New Group did not group the selection under a default name")
+                }
+            }))
+        // Drop an ungrouped tab onto the COLLAPSED label: it joins at the end
+        // and the group stays collapsed (review focus #2).
+        probe.addStateful(ProbeStep(
+            name: "tab-group-drop-on-label",
+            assert: { [self] in
+                guard let host = keyHost(), let id = tg7Group else { throw ProbeFailure("no group from the menu leg") }
+                let strip = host.tabStrip!
+                host.select(tg7Tabs[0], revealing: false)
+                setGroupCollapsed(id, true)
+                strip.layoutSubtreeIfNeeded()
+                guard let center = strip.probeLabelCenterInWindow(id) else { throw ProbeFailure("no label to drop on") }
+                _ = strip.probeDragTab(tg7Tabs[3].tabId, to: center)
+                let members = host.tabs.filter { $0.tabGroupId == id }.map(\.tabId)
+                let stillCollapsed = tabGroups[id]?.collapsed == true
+                print("UIPROBE-TABGROUP-DROP members=\(members.count) last_is_dropped=\(members.last == tg7Tabs[3].tabId) still_collapsed=\(stillCollapsed)")
+                guard members.last == tg7Tabs[3].tabId, members.count == 3, stillCollapsed,
+                      TabGroupOrder.isContiguous(host.entries()) else {
+                    throw ProbeFailure("dropping a tab on a collapsed label did not add it to the end of that group")
+                }
+            }))
+        // Drag a label past another (collapsed) group: the whole group moves
+        // and both keep their ids (Codex note on Task 1).
+        probe.addStateful(ProbeStep(
+            name: "tab-group-label-drag",
+            assert: { [self] in
+                guard let host = keyHost(), let g = tg7Group else { throw ProbeFailure("no group") }
+                let strip = host.tabStrip!
+                setGroupCollapsed(g, false)
+                guard let h = createGroup(named: "Probe H", from: [tg7Tabs[5]]) else { throw ProbeFailure("no second group") }
+                setGroupCollapsed(h, true)
+                strip.layoutSubtreeIfNeeded()
+                guard let hCenter = strip.probeLabelCenterInWindow(h) else { throw ProbeFailure("no label for h") }
+                strip.probeDragLabel(g, to: NSPoint(x: hCenter.x + 4, y: hCenter.y))
+                let entries = host.entries()
+                let firstG = entries.firstIndex { $0.groupId == g } ?? -1
+                let lastH = entries.lastIndex { $0.groupId == h } ?? Int.max
+                let gCount = entries.filter { $0.groupId == g }.count
+                print("UIPROBE-TABGROUP-LABELDRAG g_after_h=\(firstG > lastH) g_members=\(gCount) contiguous=\(TabGroupOrder.isContiguous(entries)) h_collapsed=\(tabGroups[h]?.collapsed == true)")
+                guard firstG > lastH, gCount == 3, TabGroupOrder.isContiguous(entries), tabGroups[h] != nil else {
+                    throw ProbeFailure("dragging a label past a collapsed group did not move the whole group intact")
+                }
+            }))
+        // View ▸ Collapse All / Expand All Tab Groups (the real menu items).
+        probe.addStateful(ProbeStep(
+            name: "tab-group-collapse-all-menu",
+            assert: { [self] in
+                guard let host = keyHost(), let view = NSApp.mainMenu?.items.first(where: { $0.title == "View" })?.submenu,
+                      let collapse = view.items.first(where: { $0.title == "Collapse All Tab Groups" }),
+                      let expand = view.items.first(where: { $0.title == "Expand All Tab Groups" }),
+                      let collapseAction = collapse.action, let expandAction = expand.action else {
+                    throw ProbeFailure("View menu lacks Collapse/Expand All Tab Groups")
+                }
+                let groups = groupsInStripOrder(host).map(\.id)
+                NSApp.sendAction(collapseAction, to: collapse.target, from: collapse)
+                let allCollapsed = groups.allSatisfy { tabGroups[$0]?.collapsed == true }
+                NSApp.sendAction(expandAction, to: expand.target, from: expand)
+                let allExpanded = groups.allSatisfy { tabGroups[$0]?.collapsed == false }
+                let keys = "\(collapse.keyEquivalentModifierMask.contains(.control))\(collapse.keyEquivalentModifierMask.contains(.command))"
+                print("UIPROBE-TABGROUP-ALL groups=\(groups.count) collapsed=\(allCollapsed) expanded=\(allExpanded) ctrl_cmd=\(keys)")
+                guard groups.count >= 2, allCollapsed, allExpanded else {
+                    throw ProbeFailure("Collapse/Expand All did not apply to every group in the window")
+                }
+            }))
+        // Close a multi-selection that includes the selected tab: one confirm
+        // (when confirm_close_tab is on), every target closed (review focus #5).
+        var tg7Closing: [TerminalWindowController] = []
+        probe.addStateful(ProbeStep(
+            name: "tab-group-menu-multi-close", timeout: 5,
+            action: { [self] in
+                guard let host = keyHost() else { return }
+                let strip = host.tabStrip!
+                for tab in host.tabs where tab.tabGroupId != nil { tab.tabGroupId = nil }
+                tabGroupsChanged(in: host)
+                tg7Closing = [tg7Tabs[4], tg7Tabs[5]]
+                strip.probeClickTab(tg7Tabs[4].tabId, modifiers: [])
+                strip.probeClickTab(tg7Tabs[5].tabId, modifiers: .command)
+                guard let menu = strip.probeContextMenu(for: tg7Tabs[5].tabId),
+                      let close = menu.items.first(where: { $0.title == "Close 2 Tabs" }),
+                      let action = close.action else { return }
+                NSApp.sendAction(action, to: close.target, from: close)
+            },
+            condition: { [self] in
+                keyHost()?.window?.attachedSheet != nil
+                    || tg7Closing.allSatisfy { tab in !controllers.contains { $0 === tab } }
+            },
+            assert: { [self] in
+                if let sheet = keyHost()?.window?.attachedSheet {
+                    let title = (sheet.contentView.flatMap { probeFindButton($0, title: "Close Tabs") }) != nil
+                    print("UIPROBE-TABGROUP-CLOSE2 one_sheet=true close_tabs_button=\(title)")
+                    guard title, probePressReturn(in: sheet, expectedTitle: "Close Tabs") else {
+                        throw ProbeFailure("the multi-close confirm is not one 'Close Tabs' sheet")
+                    }
+                }
+            }))
+        probe.addStateful(ProbeStep(
+            name: "tab-group-menu-multi-close-done", timeout: 5,
+            condition: { [self] in
+                keyHost()?.window?.attachedSheet == nil
+                    && tg7Closing.allSatisfy { tab in !controllers.contains { $0 === tab } }
+            },
+            assert: { [self] in
+                let host = keyHost()
+                print("UIPROBE-TABGROUP-CLOSE2 closed=\(tg7Closing.count) no_second_sheet=\(host?.window?.attachedSheet == nil) selected_alive=\(host?.selectedTab != nil)")
+                guard host?.selectedTab != nil else { throw ProbeFailure("no tab selected after closing the selection") }
+                for tab in host?.tabs ?? [] where tab.tabGroupId != nil { tab.tabGroupId = nil }
+                if let host { tabGroupsChanged(in: host) }
+                if let previous = tg7Selected, let host, host.tabs.contains(where: { $0 === previous }) {
+                    host.select(previous, revealing: false)
                 }
             }))
 

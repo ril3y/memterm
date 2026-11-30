@@ -62,12 +62,27 @@ final class TabGroupLabelView: NSView {
     /// Like a tab body: the first click on an inactive window acts.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func mouseDown(with event: NSEvent) { pressed = true }
+    weak var strip: TabStripView?
+
+    override func mouseDown(with event: NSEvent) {
+        pressed = true
+        strip?.labelPressed(self, event: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        strip?.labelDraggedTo(self, event: event)
+    }
 
     override func mouseUp(with event: NSEvent) {
         defer { pressed = false }
+        // A drag moves the whole group (keeping its id); a click toggles.
+        if strip?.labelReleased(self) == true { return }
         guard pressed, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
         toggle()
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        strip?.labelMenu(self)
     }
 
     override func accessibilityPerformPress() -> Bool {

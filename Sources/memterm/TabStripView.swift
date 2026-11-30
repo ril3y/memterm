@@ -34,6 +34,13 @@ final class TabStripView: NSVisualEffectView {
                                                labelWidth: { _ in 0 }, available: 0)
     private var groupLabels: [String: TabGroupLabelView] = [:]
     private var groupUnderlines: [String: NSView] = [:]
+    /// FR-67 multi-selection (beside the host's selected tab).
+    private var selection = TabSelection()
+    /// A plain press inside a multi-selection clears it on mouse-up only if
+    /// no drag happened.
+    private var clearOnMouseUp = false
+    /// Visible tab ids in strip order, from the last layout pass.
+    private var visibleOrder: [String] = []
 
     /// Set by the host: the top visible chrome row clears the traffic lights.
     var leadingInset: CGFloat = 8 {
@@ -157,6 +164,7 @@ final class TabStripView: NSVisualEffectView {
         for (id, count) in counts {
             guard let group = app.tabGroups[id] else { continue }
             let view = groupLabels[id] ?? TabGroupLabelView(app: app, groupId: id)
+            view.strip = self
             if view.superview !== content { content.addSubview(view) }
             view.configure(group: group, memberCount: count)
             groupLabels[id] = view
@@ -250,6 +258,12 @@ final class TabStripView: NSVisualEffectView {
         // Hidden tabs keep their views (and processes); they just aren't
         // drawn or hit-tested.
         for item in items { item.isHidden = !visible.contains(item.tab?.tabId ?? "") }
+        visibleOrder = layoutModel.segments.compactMap { if case .tab(let id) = $0 { return id } else { return nil } }
+        // The selection follows order and visibility changes (closed, moved
+        // or folded tabs drop out).
+        selection.refresh(visibleOrder: visibleOrder)
+        let marked = Set(selection.ids)
+        for item in items { item.setInSelection(marked.contains(item.tab?.tabId ?? "")) }
         // A thin line in the group color under an expanded group's tabs.
         for (id, line) in groupUnderlines {
             guard let start = labelIndex[id], let end = lastMember[id], app.tabGroups[id]?.collapsed == false else {
@@ -271,8 +285,28 @@ final class TabStripView: NSVisualEffectView {
         clearBarDrop()
         let inContent = content.convert(event.locationInWindow, from: nil)
         pressOffsetInItem = inContent.x - item.frame.minX
-        // Like native tabs, mouse-down selects.
-        if let tab = item.tab { host?.select(tab) }
+        guard let tab = item.tab else { return }
+        // FR-67: ⌘ toggles, ⇧ ranges, a plain press selects (and clears the
+        // multi-selection, after mouse-up when it may start a group drag).
+        let flags = event.modifierFlags
+        let kind: TabPress = flags.contains(.command) ? .command : flags.contains(.shift) ? .shift : .plain
+        clearOnMouseUp = selection.press(tab.tabId, kind: kind, activeTabId: host?.selectedTab?.tabId,
+                                         visibleOrder: visibleOrder)
+        // Like native tabs, a plain mouse-down selects.
+        if kind == .plain { host?.select(tab) } else { layoutItems() }
+    }
+
+    func clearSelection() {
+        selection.clear()
+        layoutItems()
+    }
+
+    /// The tabs the menu or a drag acts on for `item` (Finder's rule).
+    private func targets(for item: TabItemView) -> [TerminalWindowController] {
+        guard let host, let tab = item.tab else { return [] }
+        let ids = selection.targets(forContextClickOn: tab.tabId)
+        let byId = Dictionary(host.tabs.map { ($0.tabId, $0) }, uniquingKeysWith: { first, _ in first })
+        return ids.compactMap { byId[$0] }
     }
 
     /// Where a dragged tab would land on the workspace bar (nil = not over
@@ -320,6 +354,7 @@ final class TabStripView: NSVisualEffectView {
     func itemMouseUp(_ item: TabItemView, event: NSEvent) {
         guard item === pressedItem else { return }
         pressedItem = nil
+        let moving = targets(for: item)
         // The drop is resolved again where the button came up, against the
         // bar as it is now (it may have moved, reflowed or gone since the
         // last drag event); the hover highlight is only a preview.
@@ -328,18 +363,87 @@ final class TabStripView: NSVisualEffectView {
             drop = bar.tabDropTarget(atWindowPoint: event.locationInWindow,
                                      ownWorkspaceId: tab.workspaceId)
         }
+        // FR-67: where the dragged tab sits in the strip (before snapping).
+        let stripDrop = dragActive ? layoutModel.dropTarget(forDragCenterX: Double(item.frame.midX)) : nil
         clearBarDrop()
         if dragActive {
             dragActive = false
+            if case .outside? = drop, let host, let tab = item.tab, let stripDrop {
+                applyStripDrop(stripDrop, dragged: tab, moving: moving, in: host)
+            } else if drop == nil, let host, let tab = item.tab, let stripDrop {
+                applyStripDrop(stripDrop, dragged: tab, moving: moving, in: host)
+            }
             layoutItems()  // snap the dragged tab into its slot
             host?.reorderCommitted()
+        } else if clearOnMouseUp, let tab = item.tab {
+            selection.mouseUpWithoutDrag(tab.tabId)
+            layoutItems()
         }
-        guard let drop, let tab = item.tab else { return }
+        clearOnMouseUp = false
+        guard let drop else { return }
         switch drop {
-        case .workspace(let id): app.moveTab(tab, toWorkspace: id)
-        case .newWorkspace: app.newWorkspace(fromTab: tab)
+        case .workspace(let id): for tab in moving { app.moveTab(tab, toWorkspace: id) }
+        case .newWorkspace: if let tab = item.tab { app.newWorkspace(fromTab: tab) }
         case .outside: break
         }
+    }
+
+    /// FR-67 drop rules after an in-strip drag: onto a collapsed label adds
+    /// the tabs to that group; otherwise a multi-selection lands as one block
+    /// around the dragged tab and the drop rule decides membership.
+    private func applyStripDrop(_ drop: TabStripDrop, dragged: TerminalWindowController,
+                                moving: [TerminalWindowController], in host: WindowHostController) {
+        let ids = moving.map(\.tabId)
+        let entries: [TabGroupEntry]
+        switch drop {
+        case .appendToGroup(let groupId):
+            entries = TabGroupOrder.adding(ids, to: groupId, in: host.entries())
+        case .reorder:
+            entries = ids.count > 1
+                ? TabGroupOrder.movingSelection(ids, anchor: dragged.tabId, in: host.entries())
+                : TabGroupOrder.afterDrop([dragged.tabId], in: host.entries())
+        }
+        host.applyGroupOrder(entries)
+        app.tabGroupsChanged(in: host)
+    }
+
+    // MARK: - Group label gestures (called by TabGroupLabelView)
+
+    private var labelPressOffset: CGFloat = 0
+    private var labelDragged = false
+
+    func labelPressed(_ label: TabGroupLabelView, event: NSEvent) {
+        labelDragged = false
+        labelPressOffset = content.convert(event.locationInWindow, from: nil).x - label.frame.minX
+    }
+
+    /// Drags the label (the whole group follows on release).
+    func labelDraggedTo(_ label: TabGroupLabelView, event: NSEvent) {
+        let x = content.convert(event.locationInWindow, from: nil).x - labelPressOffset
+        if !labelDragged, abs(x - label.frame.minX) < 3 { return }
+        labelDragged = true
+        label.frame.origin.x = min(max(0, x), max(0, content.frame.width - label.frame.width))
+        label.autoscroll(with: event)
+    }
+
+    /// Returns true when the release ended a drag (so it is not a click).
+    func labelReleased(_ label: TabGroupLabelView) -> Bool {
+        guard labelDragged, let host else { return false }
+        labelDragged = false
+        let entries = host.entries()
+        let index: Int
+        switch layoutModel.dropTarget(forDragCenterX: Double(label.frame.midX)) {
+        case .reorder(let to): index = to
+        case .appendToGroup(let other):
+            index = entries.lastIndex { $0.groupId == other } ?? entries.count - 1
+        }
+        host.applyGroupOrder(TabGroupOrder.movingGroup(label.groupId, toEntryIndex: index, in: entries))
+        app.tabGroupsChanged(in: host)
+        return true
+    }
+
+    func labelMenu(_ label: TabGroupLabelView) -> NSMenu? {
+        app.makeGroupLabelMenu(groupId: label.groupId)
     }
 
     func closeItem(_ item: TabItemView) {
@@ -354,8 +458,8 @@ final class TabStripView: NSVisualEffectView {
     }
 
     func contextMenu(for item: TabItemView) -> NSMenu? {
-        guard let tab = item.tab else { return nil }
-        return app.makeTabContextMenu(for: tab)
+        let targets = targets(for: item)
+        return targets.isEmpty ? nil : app.makeTabContextMenu(for: targets)
     }
 
     // MARK: - Background gestures
@@ -460,6 +564,51 @@ final class TabStripView: NSVisualEffectView {
 
     // FR-67 probe helpers.
     func probeSegments() -> [TabStripSegment] { layoutModel.segments }
+    var probeSelection: [String] { selection.ids }
+    func probeIsMarked(_ tabId: String) -> Bool {
+        items.first { $0.tab?.tabId == tabId }?.probeInSelection == true
+    }
+    /// Clicks a tab through window.sendEvent with modifier flags.
+    func probeClickTab(_ tabId: String, modifiers: NSEvent.ModifierFlags) {
+        guard let item = items.first(where: { $0.tab?.tabId == tabId }), let window else { return }
+        let point = item.convert(NSPoint(x: item.bounds.midX, y: item.bounds.midY), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers,
+                                                 timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil,
+                                                 eventNumber: 0, clickCount: 1,
+                                                 pressure: type == .leftMouseDown ? 1 : 0) else { continue }
+            window.sendEvent(event)
+        }
+    }
+    /// The tab context menu as a right-click on `tabId` would build it.
+    func probeContextMenu(for tabId: String) -> NSMenu? {
+        guard let item = items.first(where: { $0.tab?.tabId == tabId }) else { return nil }
+        return contextMenu(for: item)
+    }
+    /// A group label's center in window coordinates (drop target for drags).
+    func probeLabelCenterInWindow(_ groupId: String) -> NSPoint? {
+        guard let view = groupLabels[groupId], !view.isHidden else { return nil }
+        return view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+    }
+    /// Drags a group label to a window point through its real mouse path.
+    func probeDragLabel(_ groupId: String, to point: NSPoint) {
+        guard let view = groupLabels[groupId], let window else { return }
+        let start = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        func event(_ type: NSEvent.EventType, _ at: NSPoint) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: at, modifierFlags: [],
+                               timestamp: ProcessInfo.processInfo.systemUptime,
+                               windowNumber: window.windowNumber, context: nil,
+                               eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
+        }
+        if let down = event(.leftMouseDown, start) { view.mouseDown(with: down) }
+        for step in 1...8 {
+            let t = CGFloat(step) / 8
+            let at = NSPoint(x: start.x + (point.x - start.x) * t, y: start.y)
+            if let drag = event(.leftMouseDragged, at) { view.mouseDragged(with: drag) }
+        }
+        if let up = event(.leftMouseUp, NSPoint(x: point.x, y: start.y)) { view.mouseUp(with: up) }
+    }
     var probeAvailableWidth: CGFloat { scrollView.frame.width }
     func probeGroupLabelText(of groupId: String) -> String? { groupLabels[groupId]?.text }
     /// A group label's frame in this strip's coordinates.
@@ -665,6 +814,18 @@ final class TabItemView: NSView {
     var probeLabelFrame: NSRect { label.frame }
     var probeLabelFontSize: CGFloat { label.font?.pointSize ?? 0 }
     var probeLabelLineBreak: NSLineBreakMode { label.lineBreakMode }
+
+    private var inSelection = false
+
+    /// FR-67: part of the strip's multi-selection (an accent ring).
+    func setInSelection(_ on: Bool) {
+        guard on != inSelection else { return }
+        inSelection = on
+        layer?.borderWidth = on ? 1.5 : 0
+        layer?.borderColor = on ? NSColor.controlAccentColor.cgColor : nil
+    }
+
+    var probeInSelection: Bool { inSelection }
 
     func configure(selected: Bool) {
         self.selected = selected
