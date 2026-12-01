@@ -263,16 +263,34 @@ public enum ShellIntegration {
       _memterm_precmd() { printf '\\e]133;D\\a\(PromptModeReset.zshPrintfFormat)\\e]133;A\\a' }
       _memterm_report_cwd() { printf '\\e]7;file://%s%s\\a' "${HOST:-localhost}" "${PWD// /%20}" }
       # Mouse reports queued while a program hung (an SSH session stalled on a
-      # sleeping host) are read by zle once it exits: discard the SGR form
-      # (ESC [ < b ; x ; y M|m) instead of typing `35;104;9M`. Nothing runs.
+      # sleeping host) are read by zle once it exits. After ESC [ < this
+      # consumes only a complete SGR report (digits;digits;digits then M or
+      # m). The first character that cannot belong to one goes back to zle as
+      # typed (zle -U), with everything after it; a report cut off by a pause
+      # (50 ms per character, 24 characters at most) is dropped. Nothing runs.
+      # A user's own binding for ESC [ < is left alone.
       _memterm_drop_mouse_report() {
-        local c n=0
-        while (( n++ < 32 )) && read -k 1 -t 1 c; do [[ $c == [Mm] ]] && break; done
+        local c field=0 digits=0 n=0
+        while (( n++ < 24 )); do
+          read -k 1 -t 0.05 c || return 0
+          if [[ $c == [0-9] ]]; then
+            (( digits++ ))
+          elif [[ $c == ';' ]] && (( digits && field < 2 )); then
+            (( field++, digits = 0 ))
+          elif [[ $c == [Mm] ]] && (( digits && field == 2 )); then
+            return 0
+          else
+            zle -U -- "$c"
+            return 0
+          fi
+        done
       }
       zle -N _memterm_drop_mouse_report
-      bindkey -M emacs '\\e[<' _memterm_drop_mouse_report
-      bindkey -M viins '\\e[<' _memterm_drop_mouse_report
-      bindkey -M vicmd '\\e[<' _memterm_drop_mouse_report
+      for _memterm_km in emacs viins vicmd; do
+        [[ "$(bindkey -M $_memterm_km '^[[<')" == *' undefined-key' ]] \\
+          && bindkey -M $_memterm_km '^[[<' _memterm_drop_mouse_report
+      done
+      unset _memterm_km
       add-zsh-hook preexec _memterm_preexec
       add-zsh-hook precmd _memterm_seed
       add-zsh-hook precmd _memterm_precmd

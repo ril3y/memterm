@@ -215,8 +215,8 @@ final class ShellIntegrationZshTests: XCTestCase {
 
     /// Mouse reports queued while a program hung (SSH stalled on a sleeping
     /// host) arrive after it exits; at the prompt zle discards SGR reports
-    /// instead of typing `35;104;9M`. Bound in every stock keymap, after the
-    /// user's rc (a later `bindkey -v` keeps it).
+    /// instead of typing `35;104;9M`. Bound in every stock keymap the user
+    /// left unbound, after the user's rc (a later `bindkey -v` keeps it).
     func testZleDiscardsQueuedSgrMouseReportsInEveryKeymap() throws {
         try write(".zshrc", "bindkey -v\n")
         let out = try runZsh(input: "for km in emacs viins vicmd; do print -r -- \"$km=$(bindkey -M $km '^[[<')\"; done\nexit\n")
@@ -224,6 +224,48 @@ final class ShellIntegrationZshTests: XCTestCase {
             XCTAssertTrue(out.contains("\(km)=\"^[[<\" _memterm_drop_mouse_report"),
                           "\(km) keymap: \(out.debugDescription.suffix(300))")
         }
+    }
+
+    /// Codex hold 2026-11-30: a user's own binding for ESC[< wins.
+    func testAnExplicitUserBindingForTheMousePrefixIsKept() throws {
+        try write(".zshrc", "bindkey -M emacs '^[[<' backward-char\n")
+        let out = try runZsh(input: "for km in emacs viins; do print -r -- \"$km=$(bindkey -M $km '^[[<')\"; done\nexit\n")
+        XCTAssertTrue(out.contains("emacs=\"^[[<\" backward-char"), out.debugDescription.suffix(300).description)
+        XCTAssertTrue(out.contains("viins=\"^[[<\" _memterm_drop_mouse_report"), out.debugDescription.suffix(300).description)
+    }
+
+    /// Codex hold 2026-11-30, reproduced in a real ZLE: the widget consumes
+    /// ONLY a complete three-field SGR report; anything else stays input.
+    func testZleDropsOnlyCompleteReportsAndKeepsTyping() throws {
+        try write(".zshrc", "PROMPT='> '\n")
+        let shell = try PtyZsh(env: zshEnv(), zsh: zshPath)
+        defer { shell.stop() }
+        try shell.waitForOutput("\u{1b}]133;A")
+        func expect(_ name: String, _ body: String, file: StaticString = #filePath, line: UInt = #line) throws {
+            let url = home.appendingPathComponent(name)
+            try shell.waitForFile(url)
+            XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), body + "\n", file: file, line: line)
+        }
+        // A truncated report, then (after a pause) a command containing M.
+        shell.send("\u{1b}[<35;")
+        usleep(100_000)
+        shell.send("print -r -- ordinaryMtail >| $HOME/o1\r")
+        try expect("o1", "ordinaryMtail")
+        // A truncated report immediately followed by typing.
+        shell.send("\u{1b}[<35;print -r -- ordinaryMtail >| $HOME/o2\r")
+        try expect("o2", "ordinaryMtail")
+        // A truncated report, then a complete one, then typing.
+        shell.send("\u{1b}[<35;\u{1b}[<35;10;5Mprint -r -- two >| $HOME/o3\r")
+        try expect("o3", "two")
+        // Back-to-back complete reports (press, release), then typing.
+        shell.send("\u{1b}[<35;10;5M\u{1b}[<0;12;5mprint -r -- three >| $HOME/o4\r")
+        try expect("o4", "three")
+    }
+
+    private func zshEnv() -> [String: String] {
+        ["HOME": home.path, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TERM": "xterm-256color",
+         "SHELL": zshPath, "LANG": "en_US.UTF-8", "ZDOTDIR": integrationDir.path,
+         "MEMTERM_PANE_ID": "PANE-PTY", "MEMTERM_HIST_DIR": histDir.path]
     }
 
     // MARK: /etc/zshrc HISTFILE hijack repair (wrapper v2)
@@ -383,3 +425,70 @@ final class ShellIntegrationZshTests: XCTestCase {
                           "integration adds \(Int(delta * 1000))ms (budget \(Int(budget * 1000))ms\(onCI ? " on CI" : ""))")
     }
 }
+
+/// A real interactive zsh on a PTY, so ZLE runs (piped stdin has no ZLE).
+private final class PtyZsh {
+    private let process = Process()
+    private let master: Int32
+    private var output = Data()
+
+    init(env: [String: String], zsh: String) throws {
+        var m: Int32 = -1, s: Int32 = -1
+        guard openpty(&m, &s, nil, nil, nil) == 0 else { throw NSError(domain: "pty", code: Int(errno)) }
+        master = m
+        _ = fcntl(m, F_SETFL, fcntl(m, F_GETFL) | O_NONBLOCK)
+        let slave = FileHandle(fileDescriptor: s, closeOnDealloc: true)
+        process.executableURL = URL(fileURLWithPath: zsh)
+        process.arguments = ["-l", "-i"]
+        process.environment = env
+        process.standardInput = slave
+        process.standardOutput = slave
+        process.standardError = slave
+        try process.run()
+    }
+
+    func send(_ text: String) {
+        let bytes = Array(text.utf8)
+        _ = bytes.withUnsafeBytes { write(master, $0.baseAddress, $0.count) }
+    }
+
+    private func drain() {
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = read(master, &buf, buf.count)
+            if n <= 0 { return }
+            output.append(contentsOf: buf[0..<n])
+        }
+    }
+
+    func waitForOutput(_ marker: String, timeout: TimeInterval = 10) throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            drain()
+            if String(decoding: output, as: UTF8.self).contains(marker) { return }
+            usleep(20_000)
+        }
+        throw NSError(domain: "pty", code: 1, userInfo: [NSLocalizedDescriptionKey:
+            "no \(marker.debugDescription) in \(String(decoding: output, as: UTF8.self).debugDescription.suffix(400))"])
+    }
+
+    func waitForFile(_ url: URL, timeout: TimeInterval = 5) throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            drain()
+            if let text = try? String(contentsOf: url, encoding: .utf8), text.hasSuffix("\n") { return }
+            usleep(20_000)
+        }
+        throw NSError(domain: "pty", code: 2, userInfo: [NSLocalizedDescriptionKey:
+            "\(url.lastPathComponent) never written; screen: \(String(decoding: output, as: UTF8.self).debugDescription.suffix(600))"])
+    }
+
+    func stop() {
+        send("exit\r")
+        let deadline = Date().addingTimeInterval(3)
+        while process.isRunning && Date() < deadline { drain(); usleep(20_000) }
+        if process.isRunning { process.terminate() }
+        close(master)
+    }
+}
+
