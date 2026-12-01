@@ -22,4 +22,17 @@ final class PromptModeResetTests: XCTestCase {
         XCTAssertFalse(format.contains("%") || format.contains("'"), "safe inside printf '…'")
         XCTAssertEqual(format.replacingOccurrences(of: "\\e", with: "\u{1b}"), PromptModeReset.sequence)
     }
+
+    /// Founder bug 2026-11-30 (second report): Claude Code over SSH turns on
+    /// the kitty keyboard protocol; the session dropped, and Ctrl+C kept
+    /// arriving as `ESC[99;5u` instead of ^C. The reset pops every pushed
+    /// keyboard mode, then sets the flags to zero.
+    func testTheResetTurnsOffTheKittyKeyboardProtocol() {
+        let seq = PromptModeReset.sequence
+        guard let pop = seq.range(of: "\u{1b}[<16u"), let zero = seq.range(of: "\u{1b}[=0;1u") else {
+            return XCTFail("no keyboard-protocol reset in \(seq.debugDescription)")
+        }
+        XCTAssertLessThan(pop.lowerBound, zero.lowerBound, "pop the stack first, then force zero")
+    }
 }
+

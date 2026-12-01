@@ -256,11 +256,23 @@ public enum ShellIntegration {
         add-zsh-hook -d precmd _memterm_seed
         [[ -s "$_memterm_hist_file" ]] && builtin fc -R "$_memterm_hist_file" 2>/dev/null
       }
-      # Mouse/focus reporting off before each prompt: a program that died
-      # with it on (an SSH drop mid-tmux) would otherwise have every mouse
-      # move typed into this shell. PromptModeReset (founder bug 2026-11-30).
+      # Mouse/focus reporting and the kitty keyboard protocol off before each
+      # prompt: a program that died with them on (an SSH drop mid-tmux or
+      # mid-Claude) would otherwise have every mouse move typed into this
+      # shell, and Ctrl+C sent as ESC[99;5u. PromptModeReset (2026-11-30).
       _memterm_precmd() { printf '\\e]133;D\\a\(PromptModeReset.zshPrintfFormat)\\e]133;A\\a' }
       _memterm_report_cwd() { printf '\\e]7;file://%s%s\\a' "${HOST:-localhost}" "${PWD// /%20}" }
+      # Mouse reports queued while a program hung (an SSH session stalled on a
+      # sleeping host) are read by zle once it exits: discard the SGR form
+      # (ESC [ < b ; x ; y M|m) instead of typing `35;104;9M`. Nothing runs.
+      _memterm_drop_mouse_report() {
+        local c n=0
+        while (( n++ < 32 )) && read -k 1 -t 1 c; do [[ $c == [Mm] ]] && break; done
+      }
+      zle -N _memterm_drop_mouse_report
+      bindkey -M emacs '\\e[<' _memterm_drop_mouse_report
+      bindkey -M viins '\\e[<' _memterm_drop_mouse_report
+      bindkey -M vicmd '\\e[<' _memterm_drop_mouse_report
       add-zsh-hook preexec _memterm_preexec
       add-zsh-hook precmd _memterm_seed
       add-zsh-hook precmd _memterm_precmd

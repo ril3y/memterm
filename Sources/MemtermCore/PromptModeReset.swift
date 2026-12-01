@@ -1,5 +1,5 @@
-/// Input-reporting modes a program turns on for itself and must turn off on
-/// exit. One that dies first (an SSH session that drops mid-tmux, a crashed
+/// Input-reporting modes (and the keyboard protocol) a program turns on for
+/// itself and must turn off on exit. One that dies first (an SSH session that drops mid-tmux, a crashed
 /// TUI) leaves the terminal reporting every mouse move to the shell as text
 /// (`35;210;1M35;208;1M…`), and the pane is unusable until `reset`.
 ///
@@ -15,9 +15,15 @@ public enum PromptModeReset {
     /// are left alone.
     public static let modes = [1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016]
 
-    public static let sequence: String = modes.map { "\u{1b}[?\($0)l" }.joined()
+    /// The kitty keyboard protocol (founder bug 2026-11-30, second report:
+    /// Claude Code over SSH turned it on, the session dropped, and Ctrl+C
+    /// arrived as `ESC[99;5u`, so nothing could be interrupted). Pop every
+    /// pushed mode (the stack holds at most 16), then set the flags to zero.
+    public static let keyboardProtocolReset = "\u{1b}[<16u\u{1b}[=0;1u"
+
+    public static let sequence: String = modes.map { "\u{1b}[?\($0)l" }.joined() + keyboardProtocolReset
 
     /// The same sequence as a printf format (`\e` escapes), for the zsh
     /// precmd in `ShellIntegration`.
-    public static let zshPrintfFormat: String = modes.map { "\\e[?\($0)l" }.joined()
+    public static let zshPrintfFormat: String = sequence.replacingOccurrences(of: "\u{1b}", with: "\\e")
 }

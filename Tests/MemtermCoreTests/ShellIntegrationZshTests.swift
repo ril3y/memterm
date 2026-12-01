@@ -213,6 +213,19 @@ final class ShellIntegrationZshTests: XCTestCase {
         XCTAssertEqual(resets, marks, "one reset per prompt")
     }
 
+    /// Mouse reports queued while a program hung (SSH stalled on a sleeping
+    /// host) arrive after it exits; at the prompt zle discards SGR reports
+    /// instead of typing `35;104;9M`. Bound in every stock keymap, after the
+    /// user's rc (a later `bindkey -v` keeps it).
+    func testZleDiscardsQueuedSgrMouseReportsInEveryKeymap() throws {
+        try write(".zshrc", "bindkey -v\n")
+        let out = try runZsh(input: "for km in emacs viins vicmd; do print -r -- \"$km=$(bindkey -M $km '^[[<')\"; done\nexit\n")
+        for km in ["emacs", "viins", "vicmd"] {
+            XCTAssertTrue(out.contains("\(km)=\"^[[<\" _memterm_drop_mouse_report"),
+                          "\(km) keymap: \(out.debugDescription.suffix(300))")
+        }
+    }
+
     // MARK: /etc/zshrc HISTFILE hijack repair (wrapper v2)
 
     /// Whether this machine's /etc/zshrc applies the stock macOS default

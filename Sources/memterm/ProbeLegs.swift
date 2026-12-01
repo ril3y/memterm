@@ -3463,7 +3463,7 @@ extension MemtermAppDelegate {
         // into the shell as `35;210;1M`: the prompt resets those modes.
         probe.add(ProbeStep(
             name: "stale-mouse-mode-reset-at-prompt", timeout: 15,
-            action: { pane?.send(txt: "printf '\\e[?1003h\\e[?1006h\\e[?1004h'; echo stale-on\r") },
+            action: { pane?.send(txt: "printf '\\e[?1003h\\e[?1006h\\e[?1004h\\e[>1u\\e[>11u'; echo stale-on\r") },
             condition: { [self] in
                 guard let pane else { return false }
                 return probeAbsoluteRow(of: "stale-on", in: pane) != nil && pane.getTerminal().mouseMode == .off
@@ -3476,8 +3476,12 @@ extension MemtermAppDelegate {
                 let before = pane.probeInputBytes
                 t.setTerminalFocus(true)
                 let focusBytes = pane.probeInputBytes - before
-                print("UIPROBE-STALE-MOUSE mode_off=\(t.mouseMode == .off) focus_bytes=\(focusBytes) allow=\(pane.allowMouseReporting)")
+                let keyFlags = t.keyboardEnhancementFlags.rawValue
+                print("UIPROBE-STALE-MOUSE mode_off=\(t.mouseMode == .off) focus_bytes=\(focusBytes) allow=\(pane.allowMouseReporting) key_flags=\(keyFlags)")
                 guard focusBytes == 0 else { throw ProbeFailure("focus reporting left on after the prompt returned (\(focusBytes) bytes)") }
+                // Founder bug 2026-11-30 (second report): a dead program's
+                // kitty keyboard protocol made Ctrl+C arrive as ESC[99;5u.
+                guard keyFlags == 0 else { throw ProbeFailure("kitty keyboard protocol left on after the prompt returned (flags \(keyFlags))") }
                 guard !pane.allowMouseReporting else {
                     throw ProbeFailure("allowMouseReporting still on after the prompt reset mouse mode")
                 }
@@ -3485,6 +3489,27 @@ extension MemtermAppDelegate {
             onFailure: {
                 guard let pane else { return }
                 print("UIPROBE-STALE-MOUSE mode=\(pane.getTerminal().mouseMode) host_tabs=\(pane.window.map { _ in "y" } ?? "nowindow") screen=\(String(decoding: pane.visibleScreenBytes().bytes, as: UTF8.self).replacingOccurrences(of: "\u{1b}", with: "^[").suffix(600))")
+            }))
+        // Mouse reports queued while a program hung (SSH stalled on a
+        // sleeping host) reach zle once it exits: they are discarded at the
+        // prompt, never typed (no `35;10;5M`, no "command not found").
+        probe.add(ProbeStep(
+            name: "queued-mouse-reports-dropped-at-prompt", timeout: 10,
+            action: { pane?.send(txt: "\u{1b}[<35;10;5M\u{1b}[<35;11;5M\u{1b}[<0;12;5mecho qm-$((40+2))\r") },
+            // Ends on the echo, or as soon as a report shows up typed (then
+            // the echo is glued to it and never runs on its own).
+            condition: { [self] in
+                guard let pane else { return false }
+                return probeAbsoluteRow(of: "qm-42", in: pane) != nil || probeQueuedMouseLeaked(pane)
+            },
+            assert: { [self] in
+                guard let pane else { throw ProbeFailure("pane lost") }
+                let screen = String(decoding: pane.visibleScreenBytes().bytes, as: UTF8.self)
+                let leaked = probeQueuedMouseLeaked(pane)
+                print("UIPROBE-QUEUED-MOUSE dropped=\(!leaked)")
+                guard !leaked else {
+                    throw ProbeFailure("queued mouse reports were typed at the prompt: \(screen.replacingOccurrences(of: "\u{1b}", with: "^[").suffix(400))")
+                }
             }))
         probe.add(ProbeStep(
             name: "mouse-reporting-flag-clears", timeout: 10,
@@ -7419,6 +7444,16 @@ extension MemtermAppDelegate {
     /// and NSApp.deactivate() only lands on a later run-loop turn. This step
     /// deactivates and waits for it, so the click step that follows starts
     /// inactive instead of racing the deactivation.
+    /// queued-mouse-reports-dropped-at-prompt: a report's digits typed on
+    /// screen (or run as a command), or the pane title showing them.
+    func probeQueuedMouseLeaked(_ pane: PaneView) -> Bool {
+        let screen = String(decoding: pane.visibleScreenBytes().bytes, as: UTF8.self)
+        let title = pane.window?.title ?? ""
+        return [screen, title].contains { text in
+            ["35;10;5M", "35; 10; 5M", "0;12;5m", "0; 12; 5m"].contains { text.contains($0) }
+        } || screen.contains("not found: 35")
+    }
+
     func addQuietDeactivateStep(_ probe: ProbeRunner, before name: String) {
         probe.add(ProbeStep(
             name: "\(name)-deactivate", timeout: 5,
