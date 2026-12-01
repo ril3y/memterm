@@ -3493,6 +3493,19 @@ extension MemtermAppDelegate {
         // Mouse reports queued while a program hung (SSH stalled on a
         // sleeping host) reach zle once it exits: they are discarded at the
         // prompt, never typed (no `35;10;5M`, no "command not found").
+        // Idle prompt first: bytes that arrive while the line editor is not
+        // reading yet are echoed raw by the tty (`^[[<35;…M`, the founder's
+        // first line), which is not what this leg measures.
+        var qmReadySince: Date?
+        probe.add(ProbeStep(
+            name: "queued-mouse-prompt-idle", timeout: 10,
+            action: { qmReadySince = nil; pane?.send(txt: "echo qmr-$((1+1))\r") },
+            condition: { [self] in
+                guard let pane, probeAbsoluteRow(of: "qmr-2", in: pane) != nil else { return false }
+                let since = qmReadySince ?? Date()
+                qmReadySince = since
+                return Date().timeIntervalSince(since) > 0.3
+            }))
         probe.add(ProbeStep(
             name: "queued-mouse-reports-dropped-at-prompt", timeout: 10,
             action: { pane?.send(txt: "\u{1b}[<35;10;5M\u{1b}[<35;11;5M\u{1b}[<0;12;5mecho qm-$((40+2))\r") },
@@ -3508,7 +3521,8 @@ extension MemtermAppDelegate {
                 let leaked = probeQueuedMouseLeaked(pane)
                 print("UIPROBE-QUEUED-MOUSE dropped=\(!leaked)")
                 guard !leaked else {
-                    throw ProbeFailure("queued mouse reports were typed at the prompt: \(screen.replacingOccurrences(of: "\u{1b}", with: "^[").suffix(400))")
+                    let lines = screen.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                    throw ProbeFailure("queued mouse reports were typed at the prompt: title=\(pane.window?.title ?? "") last=\(lines.suffix(4).joined(separator: " | ").replacingOccurrences(of: "\u{1b}", with: "^["))")
                 }
             }))
         probe.add(ProbeStep(
@@ -7444,13 +7458,15 @@ extension MemtermAppDelegate {
     /// and NSApp.deactivate() only lands on a later run-loop turn. This step
     /// deactivates and waits for it, so the click step that follows starts
     /// inactive instead of racing the deactivation.
-    /// queued-mouse-reports-dropped-at-prompt: a report's digits typed on
-    /// screen (or run as a command), or the pane title showing them.
+    /// queued-mouse-reports-dropped-at-prompt: a report's digits that the
+    /// line editor TYPED (on screen without the tty's raw `^[[<` echo in
+    /// front, or as the running command in the title), or run as a command.
     func probeQueuedMouseLeaked(_ pane: PaneView) -> Bool {
         let screen = String(decoding: pane.visibleScreenBytes().bytes, as: UTF8.self)
         let title = pane.window?.title ?? ""
+        let typed = try! NSRegularExpression(pattern: "(?<!<)(35; ?1[01]; ?5M|0; ?12; ?5m)")
         return [screen, title].contains { text in
-            ["35;10;5M", "35; 10; 5M", "0;12;5m", "0; 12; 5m"].contains { text.contains($0) }
+            typed.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
         } || screen.contains("not found: 35")
     }
 
