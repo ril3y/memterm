@@ -267,6 +267,9 @@ extension MemtermAppDelegate {
         let decide: (NSApplication.ModalResponse) -> Void = { [weak original, weak source] response in
             guard response == .alertFirstButtonReturn, let original, let source,
                   original.allPanes().contains(where: { $0 === source }) else { return }
+            // Only the same ssh process the person agreed to close: if it
+            // ended (or something else runs there now), leave the tab be.
+            guard source.liveHostsOfferCandidate()?.identity == job.sourceIdentity else { NSSound.beep(); return }
             original.close(pane: source)
         }
         if let window = tab.window { alert.beginSheetModal(for: window, completionHandler: decide) } else { decide(alert.runModal()) }
