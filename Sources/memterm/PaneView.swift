@@ -500,7 +500,15 @@ class PaneView: LocalProcessTerminalView {
     func hostSession() -> (identity: String, generation: HostConnection.Generation)? {
         guard let connection = hostConnection, let process, process.running else { return nil }
         let marker = "ControlPath=\(connection.controlPath)-"
-        for pid in ProcessInspector.childPids(of: process.shellPid) {
+        // The wrapper's own descendants, a few levels down: a joining ssh is
+        // its child, the logging-in one runs under lockf (wrapper → lockf → ssh).
+        var candidates: [pid_t] = []
+        var frontier = [process.shellPid]
+        for _ in 0..<3 {
+            frontier = frontier.flatMap { ProcessInspector.childPids(of: $0) }
+            candidates += frontier
+        }
+        for pid in candidates {
             guard let start = ProcessInspector.startTime(of: pid), let argv = ProcessInspector.argv(of: pid),
                   argv.first.map({ ($0 as NSString).lastPathComponent == "ssh" }) == true, !argv.contains("-O"),
                   let socket = argv.first(where: { $0.hasPrefix(marker) }),

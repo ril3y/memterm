@@ -137,10 +137,16 @@ public struct HostConnection: Equatable, Sendable {
     /// The generation the selector names now: its one line is the id
     /// (the path is always derived, so the format never depends on it).
     public func currentGeneration() -> Generation? {
-        // Exactly 17 bytes: the id and its line break (the shell checks the same).
-        guard let data = FileManager.default.contents(atPath: selectorPath), data.count == 17,
-              let text = String(data: data, encoding: .utf8), text.hasSuffix("\n") else { return nil }
-        return generation(String(text.dropLast()))
+        // A regular file (not a symlink) of exactly 17 bytes: the id and its
+        // line break, read with a bound (the shell checks the same).
+        var info = stat()
+        guard lstat(selectorPath, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size == 17 else { return nil }
+        let fd = open(selectorPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var bytes = [UInt8](repeating: 0, count: 18)
+        guard read(fd, &bytes, 18) == 17, bytes[16] == UInt8(ascii: "\n") else { return nil }
+        return generation(String(decoding: bytes[0..<16], as: UTF8.self))
     }
 
     /// The shell side of generations (the wrapper and its tests use it):
@@ -208,9 +214,13 @@ public struct HostConnection: Equatable, Sendable {
         let electedBody = [
             Self.generationShellFunctions(controlPath: controlPath),
             "answers() { [ -n \"$p\" ] && \(check); }",
-            #"curgen; if answers; then echo join > "$M"; exit 0; fi"#,
+            // "join <id>": the exact generation that answered.
+            #"curgen; if answers; then echo "join $g" > "$M"; exit 0; fi"#,
             #"if ! newgen; then echo fail > "$M"; exit 0; fi"#,
-            #"echo dial > "$M"; exec \#(leader)"#,
+            // If the lock holder (lockf, our parent) dies, this login stops
+            // too: a watchdog ends ssh, so no second login runs beside it.
+            #"echo dial > "$M"; L=$PPID; S=$$; ( while kill -0 "$L" 2>/dev/null && kill -0 "$S" 2>/dev/null; do sleep 1; done; "#
+                + #"kill -0 "$L" 2>/dev/null || kill "$S" 2>/dev/null ) </dev/null >/dev/null 2>&1 & exec \#(leader)"#,
         ].joined(separator: "; ")
         let connect = #"'\r\n[memterm] Hosts tab for %s. Press Enter to connect, or close the tab.\r\n'"#
         let reconnect = #"'\r\n[memterm] Disconnected from %s. Press Enter to reconnect, or close the tab.\r\n'"#
@@ -229,9 +239,11 @@ public struct HostConnection: Equatable, Sendable {
             "elect=\(Self.quote(electedBody))",
             #"leaderturn() { w=; while :; do M="$b.elect.$$"; rm -f "$M"; "#
                 + #"M="$M" \#(Self.quote(lockfPath)) -k -t 0 "$lk" /bin/sh -c "$elect"; r=$?; m=; [ -f "$M" ] && m=$(cat "$M"); rm -f "$M"; "#
-                + #"if [ -z "$m" ] && [ "$r" -eq 75 ]; then curgen; if answers; then m=join; else "#
+                + #"if [ -z "$m" ] && [ "$r" -eq 75 ]; then curgen; if answers; then m="join $g"; else "#
                 + #"[ -n "$w" ] || { printf '\r\n[memterm] Waiting for the login in another tab...\r\n'; w=1; }; sleep 1; continue; fi; fi; "#
-                + #"case "$m" in join) \#(follower); s=$?;; fail) s=255;; dial) s=$r;; "#
+                // Join exactly the generation that answered (re-derived from
+                // its id, never whatever the caller had in p).
+                + #"case "$m" in "join "*) g=${m#join }; if isgen "$g"; then p="$b-$g"; \#(follower); s=$?; else s=255; fi;; fail) s=255;; dial) s=$r;; "#
                 + #"*) printf '\r\n[memterm] Could not take the login lock for %s.\r\n' "$label"; s=255;; esac; return; done; }"#,
             #"waitturn() { rm -f "$d"/wake.* 2>/dev/null; a=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n'); "#
                 + #"printf '%s\n' "$a" > "$d/.attempt" && mv -f "$d/.attempt" "$d/attempt"; printf "$1" "$label"; mode=; "#

@@ -407,6 +407,8 @@ final class HostConnectionTests: XCTestCase {
             FileManager.default.createFile(atPath: root.appendingPathComponent("master").path, contents: Data())
         }
         XCTAssertEqual(run.log, "follower\n", "joined the answering generation; no login started")
+        XCTAssertEqual(run.paths.count, 1)
+        XCTAssertTrue(run.paths[0].hasSuffix("sock-0a1b2c3d4e5f6a7b"), run.paths.joined(separator: ","))
         XCTAssertTrue(run.output.contains("Disconnected from nas"), run.output)
     }
 
@@ -490,5 +492,86 @@ final class HostConnectionTests: XCTestCase {
         XCTAssertEqual(temp.utf8.count, 49)
         let path = HostConnection.controlPath(directory: temp + "mt", enrollmentId: UUID().uuidString)
         XCTAssertLessThan(HostConnection(enrollment: row(), controlPath: path).longestSocketPath, 104)
+    }
+
+    /// An uncontended join of a live master uses exactly its socket.
+    func testJoiningALiveHostUsesItsExactSocket() throws {
+        let run = try runWrapper(waitFirst: true, sshExits: [0], input: "\n") { wake in
+            let root = wake.deletingLastPathComponent()
+            try "0a1b2c3d4e5f6a7b\n".write(toFile: root.appendingPathComponent("sock").path + ".sel",
+                                             atomically: true, encoding: .utf8)
+            FileManager.default.createFile(atPath: root.appendingPathComponent("master").path, contents: Data())
+        }
+        XCTAssertEqual(run.log, "follower\n")
+        XCTAssertEqual(run.paths.count, 1)
+        XCTAssertTrue(run.paths[0].hasSuffix("sock-0a1b2c3d4e5f6a7b"), run.paths.joined(separator: ","))
+    }
+
+    /// The lock holder dies while its login is still going: that login is
+    /// stopped, so it can't run beside the next one.
+    func testALoginWhoseLockHolderDiesIsStopped() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-orphan-\(UUID().uuidString)")
+        let wake = dir.appendingPathComponent("wake")
+        try FileManager.default.createDirectory(at: wake, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = dir.appendingPathComponent("log").path
+        let fake = dir.appendingPathComponent("ssh").path
+        try """
+        #!/bin/sh
+        case "$*" in *"-O check"*) exit 1;; esac
+        trap 'echo stopped >> \(log); exit 1' TERM
+        echo dialing >> '\(log)'
+        i=0; while [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+        """.write(toFile: fake, atomically: true, encoding: .utf8)
+        chmod(fake, 0o755)
+        let connection = HostConnection(enrollment: row(), controlPath: dir.appendingPathComponent("sock").path)
+        let wrapper = Process()
+        wrapper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        wrapper.arguments = connection.paneWrapperArguments(waitFirst: false, wakeDirectory: wake.path, sshPath: fake)
+        wrapper.standardInput = FileHandle.nullDevice
+        wrapper.standardOutput = FileHandle.nullDevice
+        try wrapper.run()
+        defer { wrapper.terminate() }
+        // Wait for the login to start, then kill the lock holder (lockf).
+        for _ in 0..<50 where !((try? String(contentsOfFile: log, encoding: .utf8))?.contains("dialing") ?? false) {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        let pgrep = Process()
+        pgrep.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        pgrep.arguments = ["-P", String(wrapper.processIdentifier), "lockf"]
+        let out = Pipe()
+        pgrep.standardOutput = out
+        try pgrep.run()
+        pgrep.waitUntilExit()
+        let holder = try XCTUnwrap(Int32(String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)))
+        kill(holder, SIGKILL)
+        var stopped = false
+        for _ in 0..<40 {
+            if (try? String(contentsOfFile: log, encoding: .utf8))?.contains("stopped") == true { stopped = true; break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        XCTAssertTrue(stopped, "the orphaned login was stopped")
+    }
+
+    /// A valid selector behind a symlink is refused by both readers.
+    func testASymlinkedSelectorIsRefusedByBothReaders() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-selink-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let connection = HostConnection(enrollment: row(), controlPath: dir.appendingPathComponent("s").path)
+        let real = dir.appendingPathComponent("real")
+        try "0a1b2c3d4e5f6a7b\n".write(to: real, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: connection.selectorPath, withDestinationPath: real.path)
+        XCTAssertNil(connection.currentGeneration())
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", HostConnection.generationShellFunctions(controlPath: connection.controlPath)
+                             + #"; curgen; printf '%s' "$g""#]
+        let out = Pipe()
+        process.standardOutput = out
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), "")
     }
 }
