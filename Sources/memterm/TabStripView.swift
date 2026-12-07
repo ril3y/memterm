@@ -450,7 +450,10 @@ final class TabStripView: NSVisualEffectView {
         clearOnMouseUp = false
         guard let drop else { return }
         switch drop {
-        case .workspace(let id): for tab in moving { app.moveTab(tab, toWorkspace: id) }
+        case .workspace(let id):
+            // All or none: a host's workspace only takes that host's tabs.
+            guard app.canMoveTabs(moving, toWorkspace: id) else { NSSound.beep(); return }
+            for tab in moving { app.moveTab(tab, toWorkspace: id) }
         case .newWorkspace: app.newWorkspace(fromTabs: moving)
         case .outside: break
         }

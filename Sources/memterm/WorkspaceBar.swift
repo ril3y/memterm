@@ -260,7 +260,7 @@ final class WorkspaceBarView: NSVisualEffectView {
         // (removing a view that holds the first responder ends editing).
         let currentIds = stack.arrangedSubviews.compactMap { ($0 as? WorkspaceChipView)?.workspaceId }
         let sections = sectionSignature(workspaces)
-        if currentIds == workspaces.map(\.id), sections == lastSections {
+        if currentIds == renderedOrder(workspaces), sections == lastSections {
             for workspace in workspaces {
                 guard let chip = chipsById[workspace.id] else { continue }
                 chip.apply(metrics: metrics)
@@ -306,6 +306,7 @@ final class WorkspaceBarView: NSVisualEffectView {
             let chip = chipsById[workspace.id] ?? WorkspaceChipView(app: app,
                                                                     workspaceId: workspace.id)
             chip.hostBadge = vertical ? nil : hosts.first { $0.id == workspace.hostEnrollmentId }?.label
+            chip.sectionKey = grouped.first { $0.rows.contains { $0.id == workspace.id } }?.hostId ?? ""
             chip.spansColumn = position.axis == .vertical
             chip.apply(metrics: metrics)
             chip.configure(name: workspace.name,
@@ -387,7 +388,10 @@ final class WorkspaceBarView: NSVisualEffectView {
         guard !chips.isEmpty else { return }
         let plan = WorkspaceBarCompaction.verticalPlan(
             available: Double(height - 2 * Self.sidebarPadding),
-            titleHeight: Double(titleLabel.intrinsicContentSize.height),
+            // Section headers take room too: counted with the title.
+            titleHeight: Double(titleLabel.intrinsicContentSize.height)
+                + stack.arrangedSubviews.compactMap { $0 as? HostSectionHeader }
+                    .reduce(0) { $0 + Double($1.fittingSize.height) + Double(stack.spacing) },
             addHeight: Double(addButton.intrinsicContentSize.height),
             overflowHeight: Double(overflowButton.intrinsicContentSize.height),
             chipHeight: Double(metrics.chipHeight),
@@ -445,6 +449,14 @@ final class WorkspaceBarView: NSVisualEffectView {
 
     private var lastSections: [String] = []
 
+    /// Chip order as drawn: grouped by section in the sidebar (once hosts
+    /// exist), switcher order otherwise.
+    private func renderedOrder(_ workspaces: [WorkspaceRow]) -> [String] {
+        let hosts = app.memory?.store.hostEnrollments() ?? []
+        guard position.axis == .vertical, !hosts.isEmpty else { return workspaces.map(\.id) }
+        return WorkspaceSections.group(rows: workspaces, hosts: hosts.map { ($0.id, $0.label) }).flatMap { $0.rows.map(\.id) }
+    }
+
     /// What decides the section layout: hosts (with their connection state)
     /// and each workspace's place.
     private func sectionSignature(_ workspaces: [WorkspaceRow]) -> [String] {
@@ -466,6 +478,12 @@ final class WorkspaceBarView: NSVisualEffectView {
             let item = menu.addItem(withTitle: "New Workspace on \(host.label)", action: #selector(newOnHost(_:)),
                                     keyEquivalent: "")
             item.target = self
+            item.representedObject = host.id
+        }
+        for host in hosts {
+            let item = menu.addItem(withTitle: "Connect to \(host.label)", action: #selector(MemtermAppDelegate.connectHostItem(_:)),
+                                    keyEquivalent: "")
+            item.target = app
             item.representedObject = host.id
         }
         menu.addItem(.separator())
@@ -493,10 +511,11 @@ final class WorkspaceBarView: NSVisualEffectView {
 
     /// Live preview: the dragged chip moves to the slot under the pointer.
     func dragChip(_ chip: WorkspaceChipView, toWindowPoint windowPoint: NSPoint) {
+        // Only within its own section (This Mac, or one host).
         if chipDragParticipants == nil {
-            chipDragParticipants = chipViews.filter { !$0.isHidden }.map(\.workspaceId)
+            chipDragParticipants = chipViews.filter { !$0.isHidden && $0.sectionKey == chip.sectionKey }.map(\.workspaceId)
         }
-        let visible = chipViews.filter { !$0.isHidden }
+        let visible = chipViews.filter { !$0.isHidden && $0.sectionKey == chip.sectionKey }
         guard let from = visible.firstIndex(of: chip) else { return }
         let point = stack.convert(windowPoint, from: nil)
         let vertical = position.axis == .vertical
@@ -981,6 +1000,9 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
     }
 
     /// FR-66: unread agent mail in this workspace's panes.
+    /// Which sidebar section this chip sits in ("" is This Mac): drags stay inside it.
+    var sectionKey = ""
+
     /// Top bar only: the host this workspace lives on (shown before the name).
     var hostBadge: String? {
         didSet { if hostBadge != oldValue { toolTip = hostBadge.map { "On \($0)" }; refreshTitle() } }

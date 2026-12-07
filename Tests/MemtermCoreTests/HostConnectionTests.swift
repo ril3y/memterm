@@ -289,4 +289,26 @@ final class HostConnectionTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: dir.appendingPathComponent("abs").path))
         try? fm.removeItem(at: dir)
     }
+
+    /// Codex sidebar review #3: a request is complete when it appears, and
+    /// only the two roles are accepted.
+    func testOnlyACompleteKnownRoleWakesAPane() throws {
+        let bad = try runWrapper(waitFirst: true, sshExits: [0], input: "", holdInput: 2.5) { wake in
+            let id = try self.waitingAttempt(wake)
+            try Data("boss".utf8).write(to: wake.appendingPathComponent("wake.\(id)"))
+        }
+        XCTAssertEqual(bad.log, "", "an unknown role is ignored, not treated as a login")
+        let empty = try runWrapper(waitFirst: true, sshExits: [0], input: "", holdInput: 2.5) { wake in
+            let id = try self.waitingAttempt(wake)
+            FileManager.default.createFile(atPath: wake.appendingPathComponent("wake.\(id)").path, contents: Data())
+        }
+        XCTAssertEqual(empty.log, "", "an empty (unfinished) request is ignored")
+        // requestWake publishes complete content in one step.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-wake-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertTrue(HostConnection.requestWake(directory: dir.path, attempt: "abc123", mode: .follower))
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("wake.abc123"), encoding: .utf8), "follower")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["wake.abc123"], "no staging left")
+    }
 }

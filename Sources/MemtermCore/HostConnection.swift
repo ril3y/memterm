@@ -155,11 +155,13 @@ public struct HostConnection: Equatable, Sendable {
             "d=\(Self.quote(wakeDirectory)); label=\(Self.quote(enrollment.label)); mode=leader",
             #"waitturn() { rm -f "$d"/wake.* 2>/dev/null; a=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n'); "#
                 + #"printf '%s\n' "$a" > "$d/.attempt" && mv -f "$d/.attempt" "$d/attempt"; printf "$1" "$label"; mode=; "#
-                + #"while [ -z "$mode" ]; do if [ -f "$d/wake.$a" ]; then mode=$(cat "$d/wake.$a"); rm -f "$d/wake.$a"; break; fi; "#
+                // Only a complete request naming one of the two roles counts;
+                // anything else is removed and the wait goes on.
+                + #"while [ -z "$mode" ]; do if [ -f "$d/wake.$a" ]; then r=$(cat "$d/wake.$a"); rm -f "$d/wake.$a"; case "$r" in leader|follower) mode=$r; break;; esac; fi; "#
                 // read -t returns 1 for both a timeout and end of input here;
                 // only end of input returns within the same second.
                 + #"t=$SECONDS; read -t 1 _; s=$?; if [ $s -eq 0 ]; then mode=leader; elif [ "$SECONDS" -eq "$t" ]; then rm -f "$d/attempt"; exit 0; fi; done; "#
-                + #"rm -f "$d/attempt"; [ "$mode" = follower ] || mode=leader; }"#,
+                + #"rm -f "$d/attempt"; }"#,
             waitFirst ? "waitturn \(connect)" : ":",
             "while :; do if [ \"$mode\" = follower ]; then \(follower); else \(leader); fi; s=$?; "
                 + "[ \"$s\" -ne 255 ] && exit \"$s\"; waitturn \(reconnect); done",
@@ -173,13 +175,17 @@ public struct HostConnection: Equatable, Sendable {
     public static func requestWake(directory: String, attempt: String, mode: WakeMode) -> Bool {
         guard !attempt.isEmpty, attempt.count <= 64,
               attempt.allSatisfy({ $0.isASCII && ($0.isHexDigit || $0 == "-" || $0.isLetter) }) else { return false }
+        // Written in full under a private name, then linked into place in
+        // one step (link never replaces): the wrapper never sees half of it.
         let path = directory + "/wake." + attempt
-        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let staging = directory + "/.wake." + attempt + "." + UUID().uuidString
+        let fd = open(staging, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { return false }
         let bytes = Array(mode.rawValue.utf8)
-        _ = write(fd, bytes, bytes.count)
+        let wrote = write(fd, bytes, bytes.count) == bytes.count && fsync(fd) == 0
         close(fd)
-        return true
+        defer { unlink(staging) }
+        return wrote && link(staging, path) == 0
     }
 
     /// The attempt a waiting pane published (nil when it isn't waiting).

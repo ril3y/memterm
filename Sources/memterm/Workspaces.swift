@@ -265,6 +265,8 @@ extension MemtermAppDelegate {
     /// workspace can't be parked — the app always has a window.
     func parkWorkspace(_ id: String) {
         guard let engine = memory else { return }
+        // A Connect still in flight must not wake or focus anything here.
+        HostConnectCoordinator.shared.invalidateAll()
         let workspaces = engine.store.listWorkspaces()
         guard workspaces.contains(where: { $0.id == id }) else { return }
         let nonParked = workspaces.filter { !$0.isParked }
@@ -346,6 +348,14 @@ extension MemtermAppDelegate {
     /// rewrites both workspaces' rows (old without this tab, new with it; both
     /// are in captureScope via materializedWorkspaceIds / the controllers
     /// list). Moving a tab into a parked workspace reopens it.
+    /// Whether every one of these tabs may move to that workspace (a host's
+    /// workspace holds only that host's sessions).
+    func canMoveTabs(_ tabs: [TerminalWindowController], toWorkspace id: String) -> Bool {
+        guard let target = memory?.store.listWorkspaces().first(where: { $0.id == id }) else { return false }
+        guard let host = target.hostEnrollmentId else { return true }
+        return tabs.allSatisfy { $0.allPanes().allSatisfy { $0.hostConnection?.enrollment.id == host } }
+    }
+
     func moveTab(_ controller: TerminalWindowController, toWorkspace id: String) {
         guard controller.workspaceId != id, let engine = memory,
               let target = engine.store.listWorkspaces().first(where: { $0.id == id })

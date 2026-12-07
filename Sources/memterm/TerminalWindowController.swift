@@ -123,11 +123,21 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             stylePane(adoptedPane)
             focusedPane = adoptedPane
             root = adoptedPane
-        } else if let connection = app.hostConnectionForWorkspace(workspaceId) {
+        } else if let enrollment = app.hostEnrollment(forWorkspace: workspaceId) {
             // Hosts sidebar (2026-12-07): a new tab in a host's workspace is
-            // a Hosts tab on that host, wherever it was asked for.
-            root = makeHostPane(frame: contentFrame, connection: connection)
-            customTitle = connection.enrollment.label
+            // a Hosts tab on that host, wherever it was asked for. If its
+            // connection can't be set up, the tab says so (never a local
+            // shell under the host's name).
+            if let connection = app.hostConnection(for: enrollment) {
+                root = makeHostPane(frame: contentFrame, connection: connection)
+            } else {
+                let pane = constructPane(frame: contentFrame)
+                pane.startProcess(executable: "/bin/sh", args: ["-c",
+                    "printf '\\r\\n[memterm] This tab is on \(enrollment.label.filter { $0.isASCII && !$0.isNewline && $0 != "'" && $0 != "%" && $0 != "\\" }), but its connection could not be set up. Press Enter to close it.\\r\\n'; read _"],
+                    environment: nil, execName: "sh", currentDirectory: NSHomeDirectory())
+                root = pane
+            }
+            customTitle = enrollment.label
         } else {
             // A vanished inherited cwd falls back like a restore would —
             // never a broken pane (FR-25 spirit).
@@ -550,8 +560,11 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         pane.shellPath = shell
         let wake = app.hostWakeDirectory(paneId: pane.paneId)
         pane.hostWakeDirectory = wake
+        // Without a verified wake folder the wrapper uses a path nothing can
+        // write to, so only the person's Return wakes it.
         pane.startProcess(executable: "/bin/sh",
-                          args: connection.paneWrapperArguments(waitFirst: restoredId != nil, wakeDirectory: wake),
+                          args: connection.paneWrapperArguments(waitFirst: restoredId != nil,
+                                                                wakeDirectory: wake ?? "/nonexistent/memterm-wake"),
                           environment: nil, execName: "sh", currentDirectory: home)
         return pane
     }

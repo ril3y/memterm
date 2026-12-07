@@ -26,19 +26,28 @@ extension MemtermAppDelegate {
         hostEnrollment(forWorkspace: id).flatMap { hostConnection(for: $0) }
     }
 
-    /// A Hosts pane wrapper's private wake folder (one per pane, 0700).
-    func hostWakeDirectory(paneId: String) -> String {
+    /// This launch's own token: two memterm copies restoring the same saved
+    /// pane never share a wake folder.
+    static let launchToken = String(UUID().uuidString.prefix(8)).lowercased()
+
+    /// A Hosts pane wrapper's private wake folder: one per pane and launch,
+    /// a real directory owned by this user with mode 0700 (checked before
+    /// use). nil if that can't be guaranteed; the pane then waits for Return.
+    func hostWakeDirectory(paneId: String) -> String? {
         let safe = String(paneId.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }.prefix(64))
-        let path = (Self.hostControlDirectory as NSString).appendingPathComponent("panes/" + safe)
+        let path = (Self.hostControlDirectory as NSString)
+            .appendingPathComponent("panes/\(Self.launchToken)-\(getpid())/" + safe)
         try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
-        chmod(path, 0o700)
+        var info = stat()
+        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid(),
+              chmod(path, 0o700) == 0 else { return nil }
         return path
     }
 
     /// nil, after telling the person why, when the private socket folder
     /// can't be made or the socket path would not fit (104 bytes).
-    func hostConnection(for enrollment: HostEnrollmentRow) -> HostConnection? {
+    func hostConnection(for enrollment: HostEnrollmentRow, quiet: Bool = false) -> HostConnection? {
         let directory = Self.hostControlDirectory
         let manager = FileManager.default
         // Validate before touching it: it must be a real directory (not a
@@ -50,12 +59,12 @@ extension MemtermAppDelegate {
         var info = stat()
         guard lstat(directory, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid(),
               chmod(directory, 0o700) == 0 else {
-            hostConnectionFailed("memterm couldn't prepare its private connection folder (\(directory)).")
+            if !quiet { hostConnectionFailed("memterm couldn't prepare its private connection folder (\(directory)).") }
             return nil
         }
         let path = HostConnection.controlPath(directory: directory, enrollmentId: enrollment.id)
         guard path.utf8.count < 104 else {
-            hostConnectionFailed("The connection socket path is too long for macOS (\(path)).")
+            if !quiet { hostConnectionFailed("The connection socket path is too long for macOS (\(path)).") }
             return nil
         }
         return HostConnection(enrollment: enrollment, controlPath: path)
@@ -332,17 +341,59 @@ final class HostConnectCoordinator {
     static let shared = HostConnectCoordinator()
     private(set) var status: [String: Status] = [:]
     private var leaders: [String: WeakPane] = [:]
+    /// The current Connect operation per host. Parking, removing or a newer
+    /// click replaces it; work that finds a different token stops.
+    private var operations: [String: UUID] = [:]
     var onChange: (() -> Void)?
 
     final class WeakPane { weak var pane: PaneView?; init(_ pane: PaneView) { self.pane = pane } }
 
+    func begin(_ id: String) -> UUID {
+        let token = UUID()
+        operations[id] = token
+        return token
+    }
+
+    func isCurrent(_ id: String, _ token: UUID) -> Bool { operations[id] == token }
+
+    func invalidate(_ id: String) {
+        operations[id] = nil
+        if status[id] == .connecting { set(id, .idle) }
+    }
+
+    func invalidateAll() { for id in Array(operations.keys) { invalidate(id) } }
+
     func set(_ id: String, _ value: Status, leader: PaneView? = nil) {
+        guard status[id] != value || leader != nil else { return }
         status[id] = value
         leaders[id] = leader.map(WeakPane.init)
         onChange?()
     }
 
     func leader(_ id: String) -> PaneView? { leaders[id]?.pane }
+
+    /// Keeps the header dots honest: every 15 s, each host with open Hosts
+    /// panes is checked (off the main thread, bounded); none open is idle.
+    func startRefreshing(_ app: MemtermAppDelegate) {
+        Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self, weak app] _ in
+            guard let self, let app else { return }
+            for enrollment in app.memory?.store.hostEnrollments() ?? [] {
+                guard self.status[enrollment.id] != .connecting else { continue }
+                guard !app.liveHostsPanes(enrollmentId: enrollment.id).isEmpty,
+                      let connection = app.hostConnection(for: enrollment, quiet: true) else {
+                    self.set(enrollment.id, .idle)
+                    continue
+                }
+                Task.detached(priority: .utility) {
+                    let up = MemtermAppDelegate.connectionAnswers(connection)
+                    await MainActor.run {
+                        guard self.status[enrollment.id] != .connecting else { return }
+                        self.set(enrollment.id, up ? .connected : .idle)
+                    }
+                }
+            }
+        }
+    }
 }
 
 extension MemtermAppDelegate {
@@ -360,81 +411,144 @@ extension MemtermAppDelegate {
         tab.window?.makeFirstResponder(pane)
     }
 
-    /// Clicking a host: connect it and bring back its sessions. Waiting
-    /// Hosts panes (memterm's own connect/reconnect prompt) are woken by a
+    /// Clicking a host: connect it and bring back its sessions (Codex
+    /// sidebar reviews). Its non-parked workspaces are brought back in the
+    /// background if they aren't open yet; parked ones are never touched.
+    /// Waiting Hosts panes (memterm's own connect prompt) are woken by a
     /// one-use local request, never by typing. If the shared connection is
-    /// down, one pane logs in (shown and focused) and the rest join after.
-    /// A host with nothing open lands in its first workspace (made if none).
+    /// down, one pane logs in (shown) and the rest join after; a login
+    /// already running by hand leads instead. Every step after a wait
+    /// re-checks that this is still the current Connect for the host and
+    /// that each pane is still open, on this host and not parked.
     func connectHost(_ enrollment: HostEnrollmentRow) {
         let coordinator = HostConnectCoordinator.shared
         if coordinator.status[enrollment.id] == .connecting, let leader = coordinator.leader(enrollment.id),
-           let tab = controllers.first(where: { $0.allPanes().contains { $0 === leader } }) {
+           let tab = controllers.first(where: { $0.allPanes().contains { $0 === leader } }), !isParked(tab.workspaceId) {
             focus(leader, in: tab)
             return
         }
-        let panes = liveHostsPanes(enrollmentId: enrollment.id)
-        if panes.isEmpty {
-            let workspaces = (memory?.store.listWorkspaces() ?? []).filter { $0.hostEnrollmentId == enrollment.id }
-            if let first = workspaces.first(where: { !$0.isParked }) ?? workspaces.first {
-                switchToWorkspace(first.id)
-            } else if let id = createWorkspace(named: enrollment.label, hostEnrollmentId: enrollment.id) {
-                switchToWorkspace(id)
+        let workspaces = (memory?.store.listWorkspaces() ?? []).filter { $0.hostEnrollmentId == enrollment.id }
+        let open = workspaces.filter { !$0.isParked }
+        guard !open.isEmpty else {
+            offerParkedOrNew(enrollment, parked: workspaces)
+            return
+        }
+        let token = coordinator.begin(enrollment.id)
+        for workspace in open where workspace.id != activeWorkspaceId
+            && !controllers.contains(where: { $0.workspaceId == workspace.id }) {
+            materializeHidden(workspace.id)
+        }
+        guard let connection = hostConnection(for: enrollment) else { return }
+        Task { @MainActor [weak self] in
+            // Let restored wrappers start and publish their waiting attempts.
+            for _ in 0..<25 {
+                guard let self, coordinator.isCurrent(enrollment.id, token) else { return }
+                let panes = self.liveHostsPanes(enrollmentId: enrollment.id)
+                if !panes.isEmpty, panes.allSatisfy({ $0.pane.hostWaitingAttempt != nil || $0.pane.hostSessionIdentity() != nil }) { break }
+                try? await Task.sleep(nanoseconds: 200_000_000)
             }
-            return
-        }
-        let waiting = panes.filter { $0.pane.hostWaitingAttempt != nil }
-        guard !waiting.isEmpty, let connection = hostConnection(for: enrollment) else {
-            if let first = panes.first { focus(first.pane, in: first.tab) }
-            return
-        }
-        Task.detached(priority: .userInitiated) {
-            let up = Self.connectionAnswers(connection)
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                if up {
-                    self.wakeWaiting(enrollmentId: enrollment.id, mode: .follower)
-                    coordinator.set(enrollment.id, .connected)
-                    return
+            let up = await Task.detached(operation: { Self.connectionAnswers(connection) }).value
+            guard let self, coordinator.isCurrent(enrollment.id, token) else { return }
+            let panes = self.liveHostsPanes(enrollmentId: enrollment.id)
+            if up {
+                self.wakeWaiting(enrollment.id, mode: .follower)
+                coordinator.set(enrollment.id, .connected)
+                if let first = panes.first(where: { $0.tab.workspaceId == self.activeWorkspaceId }) ?? panes.first {
+                    self.focus(first.pane, in: first.tab)
                 }
-                let leader = waiting.first { $0.tab.workspaceId == self.activeWorkspaceId } ?? waiting[0]
-                guard let dir = leader.pane.hostWakeDirectory, let attempt = leader.pane.hostWaitingAttempt,
-                      HostConnection.requestWake(directory: dir, attempt: attempt, mode: .leader) else { return }
-                self.focus(leader.pane, in: leader.tab)
-                coordinator.set(enrollment.id, .connecting, leader: leader.pane)
-                self.followLeader(enrollment, connection: connection)
+                return
             }
+            // A login already under way (opened by hand) leads.
+            if let running = panes.first(where: { $0.pane.hostSessionIdentity() != nil }) {
+                coordinator.set(enrollment.id, .connecting, leader: running.pane)
+                self.focus(running.pane, in: running.tab)
+                self.followLeader(enrollment, connection: connection, token: token)
+                return
+            }
+            let waiting = panes.filter { $0.pane.hostWaitingAttempt != nil }
+            guard let leader = waiting.first(where: { $0.tab.workspaceId == self.activeWorkspaceId }) ?? waiting.first,
+                  self.wake(leader.pane, enrollmentId: enrollment.id, mode: .leader) else {
+                if let first = panes.first { self.focus(first.pane, in: first.tab) }
+                return
+            }
+            coordinator.set(enrollment.id, .connecting, leader: leader.pane)
+            self.focus(leader.pane, in: leader.tab)
+            self.followLeader(enrollment, connection: connection, token: token)
         }
     }
 
-    /// Wakes every waiting Hosts pane on this host (each request is one-use
-    /// and names that pane's current attempt).
-    func wakeWaiting(enrollmentId: String, mode: HostConnection.WakeMode) {
-        for entry in liveHostsPanes(enrollmentId: enrollmentId) {
-            guard let dir = entry.pane.hostWakeDirectory, let attempt = entry.pane.hostWaitingAttempt else { continue }
-            _ = HostConnection.requestWake(directory: dir, attempt: attempt, mode: mode)
+    private func isParked(_ workspaceId: String) -> Bool {
+        memory?.store.listWorkspaces().first(where: { $0.id == workspaceId })?.isParked ?? true
+    }
+
+    /// A host whose workspaces are all parked (or that has none): ask, and
+    /// never unpark on a plain click.
+    private func offerParkedOrNew(_ enrollment: HostEnrollmentRow, parked: [WorkspaceRow]) {
+        guard let first = parked.first else {
+            newWorkspace(onHost: enrollment)
+            return
         }
+        let alert = NSAlert()
+        alert.messageText = "\(enrollment.label)'s workspaces are all parked"
+        alert.informativeText = "Reopen one, or start a new workspace on \(enrollment.label)."
+        alert.addButton(withTitle: "Reopen “\(first.name)”")
+        alert.addButton(withTitle: "New Workspace")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: switchToWorkspace(first.id)
+        case .alertSecondButtonReturn: newWorkspace(onHost: enrollment)
+        default: break
+        }
+    }
+
+    /// Restores a saved workspace's tabs without showing it (its windows
+    /// stay hidden, like any non-active workspace's).
+    private func materializeHidden(_ workspaceId: String) {
+        guard let engine = memory else { return }
+        let stored = engine.store.loadState(workspaceId: workspaceId)
+        guard !stored.isEmpty else { return }
+        restoreWindows(stored, workspaceId: workspaceId)
+        for host in hosts where host.workspaceId == workspaceId { host.orderOutReleasingSurfaces() }
+        materializedWorkspaceIds.insert(workspaceId)
+    }
+
+    /// One wake, re-checked at the moment: the pane is open, still a Hosts
+    /// pane on this host, its workspace isn't parked, and it is waiting now.
+    @discardableResult
+    func wake(_ pane: PaneView, enrollmentId: String, mode: HostConnection.WakeMode) -> Bool {
+        guard pane.hostConnection?.enrollment.id == enrollmentId,
+              let tab = controllers.first(where: { $0.allPanes().contains { $0 === pane } }),
+              !isParked(tab.workspaceId),
+              let dir = pane.hostWakeDirectory, let attempt = pane.hostWaitingAttempt else { return false }
+        return HostConnection.requestWake(directory: dir, attempt: attempt, mode: mode)
+    }
+
+    func wakeWaiting(_ enrollmentId: String, mode: HostConnection.WakeMode) {
+        for entry in liveHostsPanes(enrollmentId: enrollmentId) { wake(entry.pane, enrollmentId: enrollmentId, mode: mode) }
     }
 
     /// Waits (up to five minutes) for the logging-in pane's connection to
     /// answer, then lets the others join. If that pane closes or goes back
-    /// to waiting (a failed or cancelled login), the attempt ends: no second
-    /// prompt is started on anyone's behalf.
-    private func followLeader(_ enrollment: HostEnrollmentRow, connection: HostConnection) {
+    /// to waiting (a failed or cancelled login), or this Connect is replaced,
+    /// it stops: no second prompt is started on anyone's behalf.
+    private func followLeader(_ enrollment: HostEnrollmentRow, connection: HostConnection, token: UUID) {
         let coordinator = HostConnectCoordinator.shared
         Task { @MainActor [weak self] in
             let deadline = Date().addingTimeInterval(300)
             try? await Task.sleep(nanoseconds: 1_500_000_000)
-            while Date() < deadline {
+            while Date() < deadline, coordinator.isCurrent(enrollment.id, token) {
                 guard let leader = coordinator.leader(enrollment.id), leader.process?.running == true,
                       leader.hostWaitingAttempt == nil else { break }
-                if await Task.detached(operation: { Self.connectionAnswers(connection) }).value {
-                    self?.wakeWaiting(enrollmentId: enrollment.id, mode: .follower)
+                let up = await Task.detached(operation: { Self.connectionAnswers(connection) }).value
+                guard coordinator.isCurrent(enrollment.id, token) else { return }
+                if up {
+                    self?.wakeWaiting(enrollment.id, mode: .follower)
                     coordinator.set(enrollment.id, .connected)
                     return
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
-            coordinator.set(enrollment.id, .idle)
+            if coordinator.isCurrent(enrollment.id, token) { coordinator.invalidate(enrollment.id) }
         }
     }
 
@@ -443,7 +557,9 @@ extension MemtermAppDelegate {
         let count = (memory?.store.listWorkspaces() ?? []).filter { $0.hostEnrollmentId == enrollment.id }.count
         promptForText(title: "New Workspace on \(enrollment.label)", message: "Name the new workspace:",
                       initial: count == 0 ? enrollment.label : "\(enrollment.label) \(count + 1)", verb: "Create") { [weak self] name in
-            guard let self, let id = self.createWorkspace(named: name, hostEnrollmentId: enrollment.id) else { return }
+            // The host may have been removed while the sheet was open.
+            guard let self, self.memory?.store.hostEnrollments().contains(where: { $0.id == enrollment.id }) == true,
+                  let id = self.createWorkspace(named: name, hostEnrollmentId: enrollment.id) else { return }
             self.switchToWorkspace(id)
         }
     }
@@ -462,6 +578,7 @@ extension MemtermAppDelegate {
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Remove")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
+        HostConnectCoordinator.shared.invalidate(enrollment.id)
         for pane in open { pane.hostConnection = nil }
         memory?.store.removeHostEnrollment(enrollment.id)
         HostConnectCoordinator.shared.set(enrollment.id, .idle)
