@@ -67,6 +67,7 @@ final class AppModel: ObservableObject {
     /// same instance backs however many times the person opens `PairView`.
     /// `nil` only if this device's identity could not be loaded at all.
     private var cachedFlow: PairingFlow?
+    private var sessionHostId: String?
     private var sessionForwarding: AnyCancellable?
 
     init() {
@@ -95,7 +96,7 @@ final class AppModel: ObservableObject {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             if let host = try? decoder.decode(PairedHost.self, from: data) {
-                hostStore.add(host)
+                try? hostStore.add(host)
             } else {
                 NSLog("memterm: -memterm-seed-host set but MEMTERM_SEED_HOST_JSON did not decode as a PairedHost")
             }
@@ -149,6 +150,8 @@ final class AppModel: ObservableObject {
     /// `TreeView` (Task 4) replaces that placeholder without changing this
     /// method.
     func startSession(for host: PairedHost) {
+        guard sessionHostId != host.id || session == nil else { return }
+        stopSession()
         guard let signer = try? identityStore.identity() else { return }
         let newSession = HostSession(host: host, signer: signer) { url, events in
             RelayConnection(base: url, role: .client, signer: signer, events: events)
@@ -161,6 +164,7 @@ final class AppModel: ObservableObject {
         sessionForwarding = newSession.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }
+        sessionHostId = host.id
         session = newSession
         newSession.start()
     }
@@ -169,6 +173,7 @@ final class AppModel: ObservableObject {
         session?.stop()
         sessionForwarding = nil
         session = nil
+        sessionHostId = nil
     }
 
     func sceneBecameActive() { session?.sceneBecameActive() }

@@ -797,6 +797,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         let live = Set(controllers.compactMap(\.tabGroupId))
         tabGroups = tabGroups.filter { live.contains($0.key) }
         for h in hosts { h.tabStrip.reload() }
+        remote.broadcastTreeChanged()
         memory?.scheduleTopologySave()
     }
 
@@ -808,6 +809,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
             for h in hosts { h.tabStrip.clearSelection(ifItIncludesGroups: [id]) }
         }
         for h in hosts where h.tabs.contains(where: { $0.tabGroupId == id }) { h.tabStrip.reload() }
+        remote.broadcastTreeChanged()
         memory?.scheduleTopologySave()
     }
 

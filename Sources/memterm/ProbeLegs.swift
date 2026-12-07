@@ -5778,16 +5778,20 @@ extension MemtermAppDelegate {
             },
             onFailure: { tearDownRemoteLeg() }))
 
+        var originalGrid = (cols: 0, rows: 0)
         probe.add(ProbeStep(
             name: "remote-resize", timeout: 10,
-            action: { client.send(.resize(cols: 100, rows: 30)) },
+            action: {
+                guard let terminal = pane?.getTerminal() else { return }
+                originalGrid = (terminal.cols, terminal.rows)
+                client.send(.resize(cols: terminal.cols == 35 ? 36 : 35, rows: 12))
+            },
             condition: { client.lastResized != nil },
             assert: {
-                guard let resizedAnswer = client.lastResized, resizedAnswer.cols == 100, resizedAnswer.rows == 30 else {
-                    throw ProbeFailure("resized answer was \(String(describing: client.lastResized)), want 100x30")
-                }
-                guard let pane, pane.getTerminal().cols == 100 else {
-                    throw ProbeFailure("pane terminal did not actually resize to 100 cols")
+                guard let answer = client.lastResized, let terminal = pane?.getTerminal(),
+                      answer.cols == originalGrid.cols, answer.rows == originalGrid.rows,
+                      terminal.cols == originalGrid.cols, terminal.rows == originalGrid.rows else {
+                    throw ProbeFailure("a phone resize changed the desktop grid")
                 }
                 resized = true
             },

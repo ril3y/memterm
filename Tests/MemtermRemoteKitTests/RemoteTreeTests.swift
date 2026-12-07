@@ -47,6 +47,16 @@ final class RemoteTreeTests: XCTestCase {
         XCTAssertTrue(json.contains("\"locked\":true"), "expected locked:true in \(json)")
     }
 
+    func testTabAppearanceSurvivesTheWireAndOlderHostsDecode() throws {
+        let group = RemoteTabGroup(id: "g1", name: "Builds", color: "#FF9500", collapsed: true)
+        let tab = RemoteTab(id: "t", title: "Agent", panes: [], color: "#8866FF", group: group)
+        XCTAssertEqual(try JSONDecoder().decode(RemoteTab.self, from: JSONEncoder().encode(tab)), tab)
+        let legacy = Data(#"{"id":"t","title":"Agent","panes":[]}"#.utf8)
+        let old = try JSONDecoder().decode(RemoteTab.self, from: legacy)
+        XCTAssertNil(old.color)
+        XCTAssertNil(old.group)
+    }
+
     func testEmptyTreeRoundTrips() throws {
         let tree = RemoteTree(workspaces: [])
         let data = try JSONEncoder().encode(tree)

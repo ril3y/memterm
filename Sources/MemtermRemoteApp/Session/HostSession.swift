@@ -51,7 +51,15 @@ public final class HostSession: ObservableObject {
     /// it: a restart, a teardown, or the next attach.
     @Published public private(set) var notice: String?
     /// Screen bytes then output chunks for the attached pane, newest last.
+    public private(set) var screenPalette: [UInt32]?
+    public var onScreen: ((Int, Int, Data, String?) -> Void)?
     public var onOutput: ((Data) -> Void)?
+    /// The Mac's row number of the oldest history row in the latest screen
+    /// (nil: the Mac does not page history, or there is none to page).
+    public private(set) var screenHistoryStart: Int?
+    /// A page of older history: (before, start, text).
+    public var onHistoryPage: ((Int, Int, String) -> Void)?
+    public private(set) var attachmentHistory: String?
 
     /// How long a Hello may go unanswered before the Mac is reported as away.
     /// The relay has already authenticated us by that point, so the thing not
@@ -187,7 +195,8 @@ public final class HostSession: ObservableObject {
         attachedPaneId = paneId
         lastAttachedPaneId = paneId
         phase = .attached(paneId: paneId)
-        send(.attach(paneId: paneId))
+        attachmentHistory = nil
+        send(.attach(paneId: paneId, includeHistory: true, styled: true))
     }
 
     public func detach() {
@@ -199,6 +208,12 @@ public final class HostSession: ObservableObject {
 
     public func input(_ bytes: Data) {
         send(.input(bytes))
+    }
+
+    /// Asks the Mac for the history rows older than row `before`.
+    public func requestHistory(before: Int) {
+        guard attachedPaneId != nil else { return }
+        send(.historyRequest(before: before))
     }
 
     public func resize(cols: Int, rows: Int) {
@@ -512,9 +527,12 @@ public final class HostSession: ObservableObject {
         // protocol change this branch cannot make unilaterally (the browser
         // client speaks the same messages). Worth knowing before treating
         // these bytes as provably this pane's.
-        case .screen(_, _, let bytes):
+        case .screen(let cols, let rows, let bytes, let history, let palette, let historyStart):
+            screenPalette = palette
+            screenHistoryStart = historyStart
+            attachmentHistory = history
             if let paneId = attachedPaneId { phase = .attached(paneId: paneId) }
-            onOutput?(bytes)
+            if let onScreen { onScreen(cols, rows, bytes, history) } else { onOutput?(bytes) }
         case .output(let bytes):
             onOutput?(bytes)
         case .treeChanged:
@@ -523,7 +541,10 @@ public final class HostSession: ObservableObject {
             handleRefusal(reason)
         case .resized:
             break // the view asked for it; nothing to surface
-        case .list, .attach, .detach, .input, .resize, .newTab, .unlock:
+        case .historyPage(let before, let start, let text):
+            guard attachedPaneId != nil else { return }
+            onHistoryPage?(before, start, text)
+        case .list, .attach, .detach, .input, .resize, .newTab, .unlock, .historyRequest:
             break // client-only: we send these, we never receive them
         }
     }

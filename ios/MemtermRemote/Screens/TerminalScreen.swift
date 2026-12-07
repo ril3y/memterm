@@ -1,21 +1,16 @@
 import SwiftUI
 import MemtermRemoteApp
 
-/// The live pane: SwiftTerm filling the safe area, with Back and Fit in the
-/// toolbar. Fit is the ONLY control in this whole screen allowed to call
-/// `session.resize` — see `TerminalViewHost`'s header comment for the full
-/// rule and why it matters (a resize is visible, and can disturb a
-/// full-screen program, on the Mac someone else may be sitting at).
 struct TerminalScreen: View {
     @ObservedObject var session: HostSession
     let paneId: String
+    let title: String
     /// Told apart from a person pressing Back: the Mac closed this pane out
     /// from under the viewer. `TreeView` uses it to show a brief notice
     /// rather than silently landing back where Back would also have landed.
     var onPaneClosedByHost: () -> Void = {}
 
     @Environment(\.dismiss) private var dismiss
-    @State private var handle = TerminalViewHost.Handle()
     /// Set by the two ways the PERSON leaves this screen — the Back button and
     /// the swipe-back gesture — both of which detach and therefore land on
     /// `.ready`, exactly like the Mac closing the pane. Without it, whether
@@ -24,21 +19,81 @@ struct TerminalScreen: View {
     /// distinguish those two cases appeared intermittently in the one case it
     /// exists to rule out.
     @State private var isLeavingOnPurpose = false
+    /// The line being written. A real text field, so the person sees what
+    /// they type and the keyboard's dictation button works.
+    @State private var draft = ""
+    /// Raw keystrokes instead of a line, for prompts that react to one key.
+    @State private var rawKeys = false
+    @State private var followRequest = 0
+    /// Newer output is waiting below; the view holds still while reading.
+    @State private var newOutput = false
+    /// Every byte the person sends goes through one ordered queue, so a
+    /// line's delayed Enter can never land after the next line or key.
+    @StateObject private var inputQueue = TerminalInputQueue()
+    @FocusState private var fieldFocused: Bool
 
     var body: some View {
-        TerminalViewHost(session: session, handle: handle)
-            .ignoresSafeArea(edges: .bottom)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Back", action: back)
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Fit", action: fit)
+        TerminalViewHost(session: session, paneId: paneId, followRequest: followRequest,
+                         onWaitingOutput: { newOutput = $0 })
+            .overlay(alignment: .bottomTrailing) {
+                if newOutput {
+                    Button { followRequest += 1 } label: {
+                        Label("New output", systemImage: "arrow.down")
+                            .font(.callout.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .clipShape(Capsule())
+                    .padding(12)
+                    .accessibilityHint("Shows the latest output and follows it again")
                 }
             }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .bottom) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack {
+                            ForEach([("Esc", "\u{1b}"), ("Ctrl-C", "\u{3}"), ("Tab", "\t"),
+                                     ("↑", "\u{1b}[A"), ("↓", "\u{1b}[B"), ("⏎", "\r"), ("⌫", "\u{7f}")], id: \.0) { key in
+                                Button(key.0) { send(Data(key.1.utf8)) }.buttonStyle(.bordered)
+                            }
+                            Toggle(isOn: $rawKeys) { Text("Keys") }
+                                .toggleStyle(.button)
+                                .accessibilityHint("Sends each key as you press it, for prompts that react to a single key")
+                        }
+                    }
+                    if rawKeys {
+                        Text("Each key is sent as you press it.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        TerminalKeyboard { bytes in send(bytes) }
+                            .frame(height: 1)
+                    } else {
+                        HStack {
+                            TextField("Type, or tap the mic to dictate", text: $draft)
+                                .textFieldStyle(.roundedBorder)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .submitLabel(.send)
+                                .focused($fieldFocused)
+                                .onSubmit(sendDraft)
+                            Button(action: sendDraft) {
+                                Image(systemName: "arrow.up.circle.fill").font(.title2)
+                            }
+                            .accessibilityLabel("Send")
+                        }
+                        .onAppear { fieldFocused = true }
+                    }
+                }
+                .padding(8).background(.bar)
+                .disabled(session.phase != .attached(paneId: paneId))
+            }
             .safeAreaInset(edge: .top) { statusBanner }
+            .onAppear {
+                inputQueue.deliver = { [weak session] bytes in session?.input(bytes) }
+            }
             .onChange(of: session.phase) { _, phase in
+                // Nothing typed for this attachment may reach a later one.
+                if phase != .attached(paneId: paneId) { inputQueue.cancel() }
                 // The Mac closed this pane (it left the tree, or the session
                 // simply returned to `.ready`): there is nothing left here to
                 // show, so leave on its own rather than freezing on a dead
@@ -49,6 +104,7 @@ struct TerminalScreen: View {
                 }
             }
             .onDisappear {
+                inputQueue.cancel()
                 // Covers the interactive swipe-back gesture, which bypasses
                 // the Back button (and therefore `back()`) entirely. Guarded
                 // on `.attached` so this never sends a second, redundant
@@ -61,6 +117,24 @@ struct TerminalScreen: View {
                     session.detach()
                 }
             }
+    }
+
+    private func send(_ bytes: Data) {
+        guard session.phase == .attached(paneId: paneId) else { return }
+        inputQueue.enqueue([bytes])
+        followRequest += 1
+    }
+
+    /// The line, then Enter on its own a moment later: agents such as Claude
+    /// Code and Codex treat a burst ending in a newline as pasted text and
+    /// would keep the newline instead of submitting. The gap is a heuristic
+    /// (the network can still merge the two); the ⏎ key stays available.
+    private func sendDraft() {
+        guard session.phase == .attached(paneId: paneId) else { return }
+        inputQueue.enqueue(TerminalComposer.chunks(for: draft), gap: TerminalComposer.enterDelay)
+        draft = ""
+        fieldFocused = true
+        followRequest += 1
     }
 
     @ViewBuilder
@@ -81,16 +155,7 @@ struct TerminalScreen: View {
         }
     }
 
-    private func back() {
-        isLeavingOnPurpose = true
-        if case .attached = session.phase { session.detach() }
-        dismiss()
-    }
 
-    private func fit() {
-        guard let dimensions = handle.proposeDimensions() else { return }
-        session.resize(cols: dimensions.cols, rows: dimensions.rows)
-    }
 }
 
 /// So a dead or offline Mac is visibly dead, not just a terminal that has
@@ -109,4 +174,95 @@ private struct StatusBanner: View {
             .background(.orange.opacity(0.9), in: Rectangle())
             .foregroundStyle(.white)
     }
+}
+
+/// What the composer sends for one line.
+enum TerminalComposer {
+    static let enterDelay: TimeInterval = 0.15
+
+    /// One line, then Enter. Newlines inside a pasted or dictated draft
+    /// become spaces: a line is one submission, never several commands run
+    /// one after another by a shell.
+    static func chunks(for draft: String) -> [Data] {
+        let text = draft.components(separatedBy: .newlines).joined(separator: " ")
+        return (text.isEmpty ? [] : [Data(text.utf8)]) + [Data("\r".utf8)]
+    }
+}
+
+/// Sends input strictly in order. A group's parts are separated by `gap`;
+/// anything enqueued meanwhile waits behind it. `cancel()` drops whatever has
+/// not been sent (leaving the pane, a lost connection).
+@MainActor
+final class TerminalInputQueue: ObservableObject {
+    var deliver: (Data) -> Void = { _ in }
+    /// Injected by tests; runs `work` after `delay` on the main queue.
+    var schedule: (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+    private var pending: [(bytes: Data, wait: TimeInterval)] = []
+    private var waiting = false
+    private var epoch = 0
+
+    func enqueue(_ parts: [Data], gap: TimeInterval = 0) {
+        for (i, part) in parts.enumerated() { pending.append((part, i == 0 ? 0 : gap)) }
+        drain()
+    }
+
+    func cancel() {
+        pending.removeAll()
+        waiting = false
+        epoch += 1
+    }
+
+    private func drain() {
+        while !waiting, let next = pending.first {
+            if next.wait > 0 {
+                waiting = true
+                let mine = epoch
+                schedule(next.wait) { [weak self] in
+                    guard let self, self.epoch == mine else { return }
+                    self.waiting = false
+                    self.pending[0].wait = 0
+                    self.drain()
+                }
+                return
+            }
+            pending.removeFirst()
+            deliver(next.bytes)
+        }
+    }
+}
+
+/// Keyboard input comes only from an explicitly opened iOS keyboard. Terminal
+/// queries, touch scrolling and text selection have no route to this sink.
+struct TerminalKeyboard: UIViewRepresentable {
+    let send: (Data) -> Void
+
+    final class InputView: UIView, UIKeyInput {
+        var send: ((Data) -> Void)?
+        var hasText: Bool { true }
+        override var canBecomeFirstResponder: Bool { true }
+        var autocorrectionType: UITextAutocorrectionType = .no
+        var autocapitalizationType: UITextAutocapitalizationType = .none
+        var smartDashesType: UITextSmartDashesType = .no
+        var smartQuotesType: UITextSmartQuotesType = .no
+        var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
+        var spellCheckingType: UITextSpellCheckingType = .no
+        func insertText(_ text: String) {
+            send?(Data((text == "\n" ? "\r" : text).utf8))
+        }
+        func deleteBackward() { send?(Data([0x7f])) }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { becomeFirstResponder() }
+        }
+    }
+
+    func makeUIView(context: Context) -> InputView {
+        let view = InputView()
+        view.send = send
+        return view
+    }
+    func updateUIView(_ view: InputView, context: Context) { view.send = send }
+    static func dismantleUIView(_ view: InputView, coordinator: ()) { view.resignFirstResponder() }
 }

@@ -31,8 +31,8 @@ extension RemoteHost {
         case .list:
             send(.tree(buildTree()), to: session.deviceId)
 
-        case .attach(let paneId):
-            attach(paneId: paneId, session: session)
+        case .attach(let paneId, let includeHistory, let styled):
+            attach(paneId: paneId, includeHistory: includeHistory, styled: styled, session: session)
 
         case .detach:
             detach(session: session)
@@ -50,19 +50,12 @@ extension RemoteHost {
             }
             streams[paneId]?.input(bytes)
 
-        case .resize(let cols, let rows):
-            guard let paneId = session.attachedPaneId, let stream = streams[paneId] else { return }
-            // "Fit to me": the pty really does resize, and the answer reports
-            // the size the grid ENDED UP at — SwiftTerm clamps, and a viewer
-            // must never be told a size nothing is at.
-            //
-            // The wire's ints are clamped FIRST. A remote client may do what a
-            // local keyboard can do and no more, and no local gesture can ask
-            // for a grid of two billion columns — which `Terminal.resize`
-            // would try to allocate and reflow.
-            let safe = RemotePaneStream.clamp(cols: cols, rows: rows)
-            let actual = stream.resize(cols: safe.cols, rows: safe.rows)
-            send(.resized(cols: actual.cols, rows: actual.rows), to: session.deviceId)
+        case .resize:
+            // Legacy viewers can ask for their viewport size. The desktop owns
+            // the PTY. Report its actual grid so old clients remain in sync.
+            guard let id = session.attachedPaneId, let stream = streams[id] else { return }
+            let grid = stream.gridSize
+            send(.resized(cols: grid.cols, rows: grid.rows), to: session.deviceId)
 
         case .newTab(let workspaceId):
             newTab(workspaceId: workspaceId, session: session)
@@ -70,7 +63,15 @@ extension RemoteHost {
         case .unlock(let workspaceId, _):
             unlock(workspaceId: workspaceId, session: session)
 
-        case .tree, .screen, .output, .treeChanged, .refused, .resized:
+        case .historyRequest(let before):
+            // Read-only: rows this pane already printed, for the attached pane only.
+            guard let id = session.attachedPaneId, let stream = streams[id] else {
+                send(.refused(reason: "unknown-pane"), to: session.deviceId)
+                return
+            }
+            send(stream.historyPage(before: before), to: session.deviceId)
+
+        case .tree, .screen, .output, .treeChanged, .refused, .resized, .historyPage:
             // Host→client messages. A client sending one is confused or
             // hostile; either way there is nothing to do with it.
             break
@@ -93,9 +94,12 @@ extension RemoteHost {
                 .compactMap { host -> RemoteWindow? in
                     guard let windowId = host.tabs.first?.tabId else { return nil }
                     return RemoteWindow(id: windowId, tabs: host.tabs.map { tab in
-                        RemoteTab(id: tab.tabId, title: tab.displayTitle,
-                                  panes: tab.allPanes().map(Self.remotePane))
-                    })
+                        let group = tab.tabGroupId.flatMap { self.app.tabGroups[$0] }.map {
+                            RemoteTabGroup(id: $0.id, name: $0.name, color: $0.color, collapsed: $0.collapsed)
+                        }
+                        return RemoteTab(id: tab.tabId, title: tab.displayTitle,
+                                  panes: tab.allPanes().map(Self.remotePane), color: tab.tabColor, group: group)
+                    }, selectedTabId: host.selectedTab?.tabId)
                 }
             return RemoteWorkspace(
                 id: workspace.id,
@@ -117,7 +121,7 @@ extension RemoteHost {
 
     // MARK: - Attach / detach
 
-    private func attach(paneId: String, session: Session) {
+    private func attach(paneId: String, includeHistory: Bool, styled: Bool, session: Session) {
         guard let pane = app.controllers.flatMap({ $0.allPanes() })
             .first(where: { $0.paneId == paneId })
         else {
@@ -147,7 +151,8 @@ extension RemoteHost {
         // addViewer sends the current screen, then every chunk. The closure
         // is the ONLY thing that keeps this viewer alive, so it must not
         // retain the host: a dropped session must be able to free it.
-        stream.addViewer(session.deviceId) { [weak self] message, completion in
+        let palette = app.config.ansiColors?.map { UInt32($0.red) << 16 | UInt32($0.green) << 8 | UInt32($0.blue) }
+        stream.addViewer(session.deviceId, includeHistory: includeHistory, styled: styled, palette: palette) { [weak self] message, completion in
             guard let self else { completion(); return }
             self.send(message, to: session.deviceId, completion: completion)
         }

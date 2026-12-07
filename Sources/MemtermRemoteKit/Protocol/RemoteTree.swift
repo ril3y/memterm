@@ -17,12 +17,31 @@ public struct RemotePane: Codable, Equatable {
     }
 }
 
+public struct RemoteTabGroup: Codable, Equatable {
+    public let id: String
+    public let name: String
+    public let color: String
+    public let collapsed: Bool
+
+    public init(id: String, name: String, color: String, collapsed: Bool) {
+        self.id = id
+        self.name = name
+        self.color = color
+        self.collapsed = collapsed
+    }
+}
+
 public struct RemoteTab: Codable, Equatable {
     public var id: String
     public var title: String
     public var panes: [RemotePane]
 
-    public init(id: String, title: String, panes: [RemotePane]) {
+    public var color: String?
+    public var group: RemoteTabGroup?
+
+    public init(id: String, title: String, panes: [RemotePane], color: String? = nil, group: RemoteTabGroup? = nil) {
+        self.color = color
+        self.group = group
         self.id = id
         self.title = title
         self.panes = panes
@@ -33,7 +52,10 @@ public struct RemoteWindow: Codable, Equatable {
     public var id: String
     public var tabs: [RemoteTab]
 
-    public init(id: String, tabs: [RemoteTab]) {
+    public var selectedTabId: String?
+
+    public init(id: String, tabs: [RemoteTab], selectedTabId: String? = nil) {
+        self.selectedTabId = selectedTabId
         self.id = id
         self.tabs = tabs
     }

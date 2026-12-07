@@ -21,36 +21,24 @@ public final class KeychainHostStore: PairedHostStoring {
     public init() {}
 
     public func load() -> [PairedHost] {
-        var query: [String: Any] = [
+        let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
-            kSecReturnData as String: true,
+            kSecReturnAttributes as String: true,
             kSecMatchLimit as String: kSecMatchLimitAll,
         ]
         var items: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &items) == errSecSuccess,
-              let rows = items as? [Data]
-        else { return [] }
-        let decoder = JSONDecoder()
-        return rows.compactMap { try? decoder.decode(PairedHost.self, from: $0) }
+              let rows = items as? [[String: Any]] else { return [] }
+        return rows.compactMap { row in
+            guard let id = row[kSecAttrAccount as String] as? String,
+                  let data = try? DeviceKeychain.read(service: Self.service, account: id) else { return nil }
+            return try? JSONDecoder().decode(PairedHost.self, from: data)
+        }
     }
 
-    public func add(_ host: PairedHost) {
-        guard let data = try? JSONEncoder().encode(host) else { return }
-        let identity: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
-            kSecAttrAccount as String: host.id,
-        ]
-        // Re-pairing the same host (a fresh QR scan after, say, clearing the
-        // Mac's device list) replaces its row rather than erroring on
-        // `errSecDuplicateItem`.
-        SecItemDelete(identity as CFDictionary)
-        var insert = identity
-        insert[kSecValueData as String] = data
-        insert[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        insert[kSecAttrSynchronizable as String] = false
-        SecItemAdd(insert as CFDictionary, nil)
+    public func add(_ host: PairedHost) throws {
+        try DeviceKeychain.save(JSONEncoder().encode(host), service: Self.service, account: host.id)
     }
 
     public func remove(id: String) {
@@ -60,5 +48,42 @@ public final class KeychainHostStore: PairedHostStoring {
             kSecAttrAccount as String: id,
         ]
         SecItemDelete(query as CFDictionary)
+    }
+}
+
+
+enum DeviceKeychain {
+    struct Failure: Error { let status: OSStatus }
+
+    static func read(service: String, account: String) throws -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = item as? Data else { throw Failure(status: status) }
+        return data
+    }
+
+    static func save(_ data: Data, service: String, account: String) throws {
+        let key: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: false,
+        ]
+        var insert = key
+        insert[kSecValueData as String] = data
+        insert[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        var status = SecItemAdd(insert as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            status = SecItemUpdate(key as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        }
+        guard status == errSecSuccess else { throw Failure(status: status) }
     }
 }

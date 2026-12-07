@@ -75,14 +75,8 @@ report has the full recipe to reproduce it.
 - [x] **[driver]** Typing `echo ios-ok` reaches the Mac's pane — confirmed twice, by
       reading the Mac's own scrollback file after each run (not just this
       viewer's local echo).
-- [x] **[driver]** Fit's underlying call, `session.resize(cols:rows:)`, changes the Mac's
-      actual grid — confirmed twice via `tput cols; tput lines` in the Mac's
-      own scrollback, before and after an explicit resize (120×33 → 51×16 on
-      the first run, 120×33 → 47×13 on the second). What this does NOT cover:
-      the driver passed its own cols and rows, so Fit's own measuring step
-      (`Handle.proposeDimensions()`, reading the live `TerminalView`'s grid)
-      has never run. A wrong size there would resize the Mac to the wrong
-      shape while every check above still passed.
+- [ ] **[device]** Attach, rotate and open the keyboard. Verify the Mac retains
+      its columns and rows while terminal text wraps to the phone width.
 - [x] **[driver]** Back's underlying call, `session.detach()`, returns the session to
       `.ready` (the tree) — confirmed via `HostSession.phase`.
 - [x] **[driver]** Closing the pane on the Mac returns the viewer to the tree on its own —
@@ -124,20 +118,11 @@ task's `TreeView.swift` / `TerminalScreen.swift` intend.
       they arrive straight: iOS substitutes curly quotes and en-dashes by
       default, which silently changes a shell command. `TerminalViewHost`
       turns all six input traits off, but only a real keyboard proves it.
-- [ ] **[device]** Press Fit and confirm the Mac's grid matches what the
-      phone is actually showing (see the Fit note above: the measuring step
-      has never run).
+- [ ] **[device]** Scroll back while output arrives and verify the phone keeps
+      the reading position. The Mac's scroll position should stay put.
 - [ ] **[device]** The device-key callout on the Pair screen matches the key
       in the Mac's own "Allow ‹name›?" prompt.
-- [ ] **[device]** Rotating the device changes only what the viewer can see
-      (SwiftTerm's own frame-driven reflow) — the Mac's pane size is
-      unaffected until Fit is pressed. (Code-level guarantee already checked:
-      `grep -rn "\.resize(" ios/MemtermRemote/` finds exactly one call site,
-      `TerminalScreen.fit()`; there is no `layoutSubviews`,
-      `traitCollectionDidChange`, or `onChange(of: <geometry>)` anywhere in
-      this target.)
-- [ ] **[device]** Split View / Slide Over / Stage Manager resize the view
-      only, same guarantee.
+- [ ] **[device]** Split View and Stage Manager reflow the phone reader.
 - [ ] **[device]** Backgrounding and returning re-attaches
       (`sceneBecameActive`/`sceneWentToBackground` are wired in
       `MemtermRemoteApp.swift`; needs a device to see the actual

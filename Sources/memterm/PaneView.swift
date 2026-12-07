@@ -1,5 +1,6 @@
 import AppKit
 import MemtermCore
+import MemtermRemoteKit
 import SwiftTerm
 
 // One terminal pane: a LocalProcessTerminalView plus the Stage-1 UX behaviors
@@ -405,37 +406,67 @@ class PaneView: LocalProcessTerminalView {
     /// the viewport sits at the bottom — the case a live pane is in except
     /// while someone is scrolled up reading history. It is clamped on screen
     /// either way.
-    func visibleScreenBytes() -> (cols: Int, rows: Int, bytes: Data) {
+    func visibleScreenBytes(live: Bool = false, styled: Bool = false) -> (cols: Int, rows: Int, bytes: Data, historyStart: Int?) {
         let terminal = getTerminal()
         let cols = terminal.cols
         let rows = terminal.rows
-        let top = terminal.buffer.totalLinesTrimmed + terminal.buffer.yDisp
+        let top = live ? liveScreenTop() : terminal.buffer.totalLinesTrimmed + terminal.buffer.yDisp
 
-        var lines: [String] = []
-        lines.reserveCapacity(rows)
+        var head = live && terminal.isCurrentBufferAlternate ? "\u{1b}[?1049h" : ""
+        head += "\u{1b}[2J\u{1b}[H"
+        var parts: [(separator: String, text: String)] = []
         for offset in 0..<rows {
-            guard let line = terminal.getScrollInvariantLine(row: top + offset) else {
-                // Off the end of the buffer (a grid taller than what has been
-                // written): a blank row keeps the frame `rows` tall.
-                lines.append("")
-                continue
+            let line = terminal.getScrollInvariantLine(row: top + offset)
+            let separator = offset > 0 && !(live && line?.isWrapped == true) ? "\r\n" : ""
+            let continues = live && offset + 1 < rows
+                && terminal.getScrollInvariantLine(row: top + offset + 1)?.isWrapped == true
+            var text = ""
+            if let line {
+                text = styled ? line.remoteANSI(in: terminal, trimRight: !continues) : ScrollbackText.normalizeCells(line.translateToString(
+                    trimRight: !continues, skipNullCellsFollowingWide: true))
             }
-            // skipNullCellsFollowingWide + normalizeCells: same pairing as
-            // scrollbackText — drop a wide glyph's padding cell, then turn
-            // never-written cells into the spaces they are on screen.
-            lines.append(ScrollbackText.normalizeCells(
-                line.translateToString(trimRight: true,
-                                       skipNullCellsFollowingWide: true)))
+            parts.append((separator, text))
         }
+        // A plain screen (a plain request, or the fallback when a styled one
+        // cannot fit) is bounded too, so it always fits one relay frame.
+        var screen = styled ? parts.map { $0.separator + $0.text }.joined() : RemoteScreenBudget.boundPlainRows(parts)
 
         let cursor = terminal.getCursorLocation()
         let cursorRow = min(max(cursor.y, 0), max(rows - 1, 0))
         let cursorCol = min(max(cursor.x, 0), max(cols - 1, 0))
 
-        var screen = "\u{1b}[2J\u{1b}[H"
-        screen += lines.joined(separator: "\r\n")
+        if styled {
+            // A subsequent output chunk can inherit the current rendition.
+            screen += terminal.currentAttribute.remoteSGR
+            screen += "\u{1b}[\(cursorRow + 1);\(cursorCol + 1)H"
+            // The live screen is budgeted first; history fills what is left,
+            // newest rows first, whole rows only (RemoteScreenBudget).
+            var older: [String] = []
+            if live && !terminal.isCurrentBufferAlternate {
+                let first = max(terminal.buffer.totalLinesTrimmed, top - RemoteLimits.historyLines)
+                var size = head.utf8.count + screen.utf8.count
+                if first < top {
+                    for index in (first..<top).reversed() {
+                        guard let line = terminal.getScrollInvariantLine(row: index) else { break }
+                        let wraps = terminal.getScrollInvariantLine(row: index + 1)?.isWrapped == true
+                        let part = line.remoteANSI(in: terminal, trimRight: !wraps) + (wraps ? "" : "\r\n")
+                        size += part.utf8.count
+                        guard size <= RemoteLimits.styledFrameBytes else { break }
+                        older.append(part)
+                    }
+                }
+            }
+            guard let assembled = RemoteScreenBudget.assemble(head: head, historyNewestFirst: older, body: screen) else {
+                return visibleScreenBytes(live: live)
+            }
+            // The rows `assemble` kept are the newest ones, so the oldest of
+            // them is where a viewer's paging starts.
+            let kept = RemoteScreenBudget.keptCount(head: head, historyNewestFirst: older, body: screen)
+            return (cols, rows, Data(assembled.utf8), pagingStart(live: live, top: top, sent: kept))
+        }
+        screen = head + screen
         screen += "\u{1b}[\(cursorRow + 1);\(cursorCol + 1)H"
-        return (cols, rows, Data(screen.utf8))
+        return (cols, rows, Data(screen.utf8), pagingStart(live: live, top: top, sent: 0))
     }
 
     /// FR-61: the LIVE screen (the bottom `rows` lines of the buffer) as
@@ -444,10 +475,9 @@ class PaneView: LocalProcessTerminalView {
     /// history must not make a waiting agent look idle. The buffer's own
     /// line count is internal to SwiftTerm, so the live bottom is found by
     /// probing getScrollInvariantLine (exponential, then binary search).
-    func liveScreenText() -> String {
+    private func liveScreenTop() -> Int {
         let terminal = getTerminal()
-        let rows = terminal.rows
-        guard rows > 0 else { return "" }
+        let rows = max(1, terminal.rows)
         let viewTop = terminal.buffer.totalLinesTrimmed + terminal.buffer.yDisp
         var last = viewTop + rows - 1
         if terminal.getScrollInvariantLine(row: last + 1) != nil {
@@ -465,9 +495,49 @@ class PaneView: LocalProcessTerminalView {
             }
             last = lo
         }
+        return last - rows + 1
+    }
+
+    /// Rows preceding the live screen. Walk backwards so capture cost is
+    /// bounded even if the Mac keeps hundreds of thousands of rows.
+    func remoteScrollback() -> (start: Int?, text: String) {
+        let page = remoteHistoryPage(before: liveScreenTop(), floorBack: RemoteLimits.historyLines)
+        return (getTerminal().isCurrentBufferAlternate ? nil : page.start, page.text)
+    }
+
+    /// Where a viewer that was sent `sent` history rows above the live
+    /// screen starts paging: nil when it is not following the live screen,
+    /// or the alternate screen (which has no history) is up.
+    private func pagingStart(live: Bool, top: Int, sent: Int) -> Int? {
+        guard live, !getTerminal().isCurrentBufferAlternate else { return nil }
+        return top - sent
+    }
+
+    /// Plain history rows older than Mac row `before` (never the live
+    /// screen), for a viewer paging back through what this pane holds.
+    /// `floorBack` limits how far back from `before` one call looks.
+    func remoteHistoryPage(before: Int, floorBack: Int? = nil) -> (start: Int, text: String) {
+        let terminal = getTerminal()
+        guard !terminal.isCurrentBufferAlternate else { return (before, "") }
+        let before = min(before, liveScreenTop())
+        var floor = terminal.buffer.totalLinesTrimmed
+        if let floorBack { floor = max(floor, before - floorBack) }
+        let page = RemoteHistoryPage.take(before: before, floor: floor) { index in
+            terminal.getScrollInvariantLine(row: index).map {
+                ($0.translateToString(trimRight: true, skipNullCellsFollowingWide: true), $0.isWrapped)
+            }
+        }
+        let rows = page.rows.map { ScrollbackText.Row(text: $0.text, isWrapped: $0.isWrapped) }
+        return (page.start, ScrollbackText.assemble(rows: rows, maxLines: rows.count))
+    }
+
+    func liveScreenText() -> String {
+        let terminal = getTerminal()
+        let rows = terminal.rows
+        let top = liveScreenTop()
         var lines: [String] = []
         lines.reserveCapacity(rows)
-        for row in (last - rows + 1)...last {
+        for row in top..<(top + rows) {
             guard let line = terminal.getScrollInvariantLine(row: row) else {
                 lines.append("")
                 continue

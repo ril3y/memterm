@@ -37,5 +37,32 @@ gitignored) `.xcodeproj`.
   state machine, and storage contracts are all shared with (and unit-tested
   by) the Mac app's `swift test` suite, headlessly, with no iOS target
   involved.
-- Links `SwiftTerm` for the terminal view (used starting with the tree/
-  attach screens).
+- Uses SwiftTerm to interpret output at the Mac's grid size. A native iOS
+  text view wraps the resulting lines and retained history to the phone's
+  width. Swiping scrolls the phone. Open the keyboard to send input.
+- The host supplies workspace, tab and group colors. Updating the Mac enables
+  group metadata and history from before attachment on the phone.
+
+## Opening a pairing QR from iPhone Camera
+
+The default Mac QR uses `https://ril3y.github.io/memterm/#pair=…`. The iOS
+target declares `applinks:ril3y.github.io`. Its incoming-link handler opens
+the same confirmation screen as the in-app scanner. The pairing payload
+stays in the URL fragment. The web client remains available on devices that
+open the link in a browser.
+
+Publish the file at `associated-domains/.well-known/apple-app-site-association`
+from the **account site's root**, so it is available at
+`https://ril3y.github.io/.well-known/apple-app-site-association` with HTTP
+200 over HTTPS and no redirect. A copy beneath the memterm project site's
+`/memterm/` directory is insufficient. With a branch-based GitHub Pages
+site include an empty `.nojekyll` at the publish root to retain
+`.well-known`. The association is limited to pairing fragments on
+`/memterm/`.
+
+Verify the served file and Apple's cached copy at
+`https://app-site-association.cdn-apple.com/a/v1/ril3y.github.io`. Install
+a development build whose signed entitlements include the associated domain,
+then scan a fresh code in Camera and tap its banner. The app should show the
+Mac identity for confirmation. A self-hosted pairing page can still be scanned
+inside memterm.

@@ -1,11 +1,13 @@
 import SwiftUI
 import MemtermRemoteApp
+import MemtermRemoteKit
 
 /// The app's home screen: every Mac this device has been allowed into.
 /// Tapping a row starts that Mac's `HostSession` and pushes `TreeView`.
 struct MacsView: View {
     @ObservedObject var model: AppModel
 
+    @State private var navigationID = UUID()
     @State private var isPresentingPair = false
     /// The host a swipe-to-delete is confirming removal of. A sheet/alert
     /// keyed by an optional id, rather than a bare `Bool`, so the
@@ -52,6 +54,10 @@ struct MacsView: View {
                     }
                 }
             }
+            .onAppear {
+                model.stopSession()
+                model.reloadHosts()
+            }
             .navigationTitle("Macs")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -61,9 +67,6 @@ struct MacsView: View {
                         Label("Pair a Mac", systemImage: "plus")
                     }
                 }
-            }
-            .sheet(isPresented: $isPresentingPair) {
-                PairView(model: model)
             }
             .confirmationDialog(
                 "Remove \(pendingRemoval?.name ?? "this Mac")?",
@@ -82,7 +85,19 @@ struct MacsView: View {
                 Text("Removing it here does not revoke it on the Mac. The Mac will still list this device until you remove it there too.")
             }
         }
-        .onAppear { model.reloadHosts() }
+        .id(navigationID)
+        .sheet(isPresented: $isPresentingPair, onDismiss: { model.pairingFlow()?.cancel() }) {
+            PairView(model: model)
+        }
+        .onOpenURL { url in
+            guard RemotePairingPage.isUniversalPairingLink(url) else { return }
+            if !isPresentingPair {
+                pendingRemoval = nil
+                navigationID = UUID()
+            }
+            model.pairingFlow()?.scanned(url)
+            isPresentingPair = true
+        }
     }
 }
 
@@ -104,8 +119,8 @@ private struct MacRow: View {
     }
 }
 
-/// Starts (and tears down) `host`'s one live `HostSession` for exactly as
-/// long as its tree is on screen, and hands that session to the real
+/// Shares one session across the host tree and its terminal destinations.
+/// Returning to the Macs list tears it down. Hands the session to
 /// `TreeView` once it exists. Connecting/handshaking show a spinner rather
 /// than an empty tree — `TreeView` itself only has something to group once
 /// `session.tree` has arrived.
@@ -124,6 +139,5 @@ private struct MacSessionHost: View {
             }
         }
         .onAppear { model.startSession(for: host) }
-        .onDisappear { model.stopSession() }
     }
 }

@@ -58,7 +58,7 @@ public final class SecureEnclaveIdentity: PhoneIdentityStoring {
     }
 
     private func loadOrCreate() throws -> RemoteSigner {
-        let stored = Self.keychainRead()
+        let stored = try DeviceKeychain.read(service: Self.service, account: Self.account)
         if SecureEnclave.isAvailable {
             if let stored {
                 if let key = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: stored) {
@@ -70,7 +70,7 @@ public final class SecureEnclaveIdentity: PhoneIdentityStoring {
                 nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage], nil)
             else { throw IdentityError.accessControl }
             let key = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
-            Self.keychainWrite(key.dataRepresentation)
+            try DeviceKeychain.save(key.dataRepresentation, service: Self.service, account: Self.account)
             return EnclaveSigner(key: key)
         }
         #if targetEnvironment(simulator)
@@ -88,7 +88,7 @@ public final class SecureEnclaveIdentity: PhoneIdentityStoring {
             noteReplacedIdentity()
         }
         let key = P256.Signing.PrivateKey()
-        Self.keychainWrite(key.rawRepresentation)
+        try DeviceKeychain.save(key.rawRepresentation, service: Self.service, account: Self.account)
         return RemoteIdentity(privateKey: key)
         #else
         // A real device that reports no Secure Enclave: refuse rather than
@@ -136,7 +136,7 @@ public final class SecureEnclaveIdentity: PhoneIdentityStoring {
             NSLog("memterm: MEMTERM_SEED_IDENTITY_KEY_B64 did not decode as a P-256 raw key")
             return
         }
-        keychainWrite(raw)
+        try? DeviceKeychain.save(raw, service: service, account: account)
     }
     #endif
 
@@ -165,34 +165,4 @@ public final class SecureEnclaveIdentity: PhoneIdentityStoring {
         }
     }
 
-    // MARK: - Keychain
-
-    private static func keychainQuery() -> [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-    }
-
-    private static func keychainRead() -> Data? {
-        var query = keychainQuery()
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
-        return item as? Data
-    }
-
-    private static func keychainWrite(_ raw: Data) {
-        // A pre-existing item (an old format, or a blob this launch could
-        // not parse) is replaced outright: SecItemAdd on top of it would
-        // only return errSecDuplicateItem.
-        SecItemDelete(keychainQuery() as CFDictionary)
-        var insert = keychainQuery()
-        insert[kSecValueData as String] = raw
-        insert[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        insert[kSecAttrSynchronizable as String] = false
-        SecItemAdd(insert as CFDictionary, nil)
-    }
 }

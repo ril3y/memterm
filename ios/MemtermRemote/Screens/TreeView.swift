@@ -2,13 +2,6 @@ import SwiftUI
 import MemtermRemoteApp
 import MemtermRemoteKit
 
-/// One paired Mac's workspace tree: every pane, grouped by workspace. Serial
-/// panes and panes in a locked workspace are shown disabled, with a footnote
-/// saying why, rather than being filtered out — so the person sees their
-/// whole Mac, not a filtered half of it (task 4 self-review). Tapping an
-/// attachable row attaches and pushes `TerminalScreen`. Nothing here ever
-/// calls `session.resize` — see `TerminalViewHost`'s header comment for where
-/// that rule actually lives.
 struct TreeView: View {
     @ObservedObject var session: HostSession
     let host: PairedHost
@@ -46,20 +39,46 @@ struct TreeView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            ForEach(sections, id: \.workspaceName) { section in
-                Section(section.workspaceName) {
-                    ForEach(section.rows) { row in
-                        Button {
-                            attach(row)
-                        } label: {
-                            TreeRow(row: row, disabledReason: row.attachable ? nil : reason(for: row))
+            ForEach(session.tree?.workspaces ?? [], id: \.id) { workspace in
+                Section {
+                    ForEach(Array(workspace.windows.enumerated()), id: \.element.id) { index, window in
+                        if workspace.windows.count > 1 {
+                            Text("Window \(index + 1)").font(.caption).foregroundStyle(.secondary)
                         }
-                        .disabled(!row.attachable)
-                        .buttonStyle(.plain)
+                        ForEach(window.tabs, id: \.id) { tab in
+                            if let group = tab.group {
+                                if window.tabs.first(where: { $0.group?.id == group.id })?.id == tab.id {
+                                    DisclosureGroup(isExpanded: Binding(
+                                        get: { disclosures[group.id] ?? !group.collapsed },
+                                        set: { disclosures[group.id] = $0 }
+                                    )) {
+                                        ForEach(window.tabs.filter { $0.group?.id == group.id }, id: \.id) { member in
+                                            tabRows(member, locked: workspace.locked)
+                                        }
+                                    } label: {
+                                        HStack {
+                                            swatch(group.color)
+                                            Text(group.name).font(.headline)
+                                        }
+                                    }
+                                    if !(disclosures[group.id] ?? !group.collapsed),
+                                       let active = window.tabs.first(where: { $0.id == window.selectedTabId && $0.group?.id == group.id }) {
+                                        tabRows(active, locked: workspace.locked)
+                                    }
+                                }
+                            } else {
+                                tabRows(tab, locked: workspace.locked)
+                            }
+                        }
                     }
+                    if workspace.windows.isEmpty {
+                        Text(workspace.parked ? "Parked" : "No open windows").foregroundStyle(.secondary)
+                    }
+                } header: {
+                    HStack { swatch(workspace.color); Text(workspace.name) }.textCase(nil)
                 }
             }
-            if sections.isEmpty {
+            if session.tree?.workspaces.isEmpty != false {
                 // "No windows are open" is a CLAIM ABOUT THE MAC, so it waits
                 // until a tree has actually arrived to support it. While the
                 // session is still connecting, handshaking, or waiting for its
@@ -85,7 +104,10 @@ struct TreeView: View {
         }
         .navigationTitle(host.name)
         .navigationDestination(item: $attachedPaneId) { paneId in
-            TerminalScreen(session: session, paneId: paneId, onPaneClosedByHost: {
+            TerminalScreen(session: session, paneId: paneId,
+                           title: session.tree?.workspaces.flatMap(\.windows).flatMap(\.tabs)
+                               .first { $0.panes.contains { $0.id == paneId } }?.title ?? "Terminal",
+                           onPaneClosedByHost: {
                 closedPaneNotice = "That pane was closed on \(host.name)."
                 Task {
                     try? await Task.sleep(nanoseconds: 4_000_000_000)
@@ -101,40 +123,38 @@ struct TreeView: View {
 
     // MARK: - Rows
 
-    private func attach(_ row: ViewerRow) {
-        closedPaneNotice = nil
-        session.attach(paneId: row.id)
-        attachedPaneId = row.id
-    }
+    @State private var disclosures: [String: Bool] = [:]
 
-    private var sections: [(workspaceName: String, rows: [ViewerRow])] {
-        guard let tree = session.tree else { return [] }
-        let rows = ViewerTree.rows(from: tree)
-        var order: [String] = []
-        var grouped: [String: [ViewerRow]] = [:]
-        for row in rows {
-            if grouped[row.workspaceName] == nil { order.append(row.workspaceName) }
-            grouped[row.workspaceName, default: []].append(row)
+    @ViewBuilder
+    private func tabRows(_ tab: RemoteTab, locked: Bool) -> some View {
+        ForEach(Array(tab.panes.enumerated()), id: \.element.id) { index, pane in
+            let disabled = locked || pane.adapter == "serial"
+            Button {
+                closedPaneNotice = nil
+                attachedPaneId = pane.id
+            } label: {
+                HStack {
+                    if let color = tab.color { swatch(color) }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(tab.title).foregroundStyle(.primary)
+                        if tab.panes.count > 1 { Text("Pane \(index + 1)").font(.caption) }
+                        if let cwd = pane.cwd { Text(cwd).font(.caption).foregroundStyle(.secondary) }
+                        if disabled {
+                            Text(locked ? "Workspace locked" : "Serial pane").font(.caption)
+                        }
+                    }
+                }
+            }
+            .disabled(disabled)
         }
-        return order.map { (workspaceName: $0, rows: grouped[$0] ?? []) }
     }
 
-    private var lockedWorkspaceNames: Set<String> {
-        Set((session.tree?.workspaces ?? []).filter(\.locked).map(\.name))
-    }
-
-    /// `ViewerRow` carries no workspace id and no explicit "why disabled"
-    /// flag, only `attachable`. The two reasons `ViewerTree.rows` computes it
-    /// from are each independently recoverable here: a locked workspace from
-    /// `session.tree` by name, and a serial pane from the adapter name
-    /// `subtitle` already carries verbatim. If a workspace is both locked AND
-    /// the pane is serial, the workspace reason wins — it is the broader
-    /// fact, and true of every row in that section.
-    private func reason(for row: ViewerRow) -> String {
-        if lockedWorkspaceNames.contains(row.workspaceName) {
-            return "This workspace is locked."
-        }
-        return "Serial panes can't be attached yet."
+    private func swatch(_ hex: String) -> some View {
+        let value = UInt32(hex.trimmingCharacters(in: CharacterSet(charactersIn: "#")), radix: 16)
+        let color = value.map { Color(red: Double(($0 >> 16) & 255) / 255,
+                                      green: Double(($0 >> 8) & 255) / 255,
+                                      blue: Double($0 & 255) / 255) } ?? .secondary
+        return Circle().fill(color).frame(width: 11, height: 11).accessibilityHidden(true)
     }
 
     /// What this screen is waiting for, when it has no tree to show yet.
@@ -174,27 +194,5 @@ struct TreeView: View {
         case .idle, .connecting, .handshaking, .ready, .attached:
             return nil
         }
-    }
-}
-
-private struct TreeRow: View {
-    let row: ViewerRow
-    let disabledReason: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(row.title)
-                .font(.body)
-            Text(row.subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if let disabledReason {
-                Text(disabledReason)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .padding(.vertical, 2)
-        .opacity(row.attachable ? 1 : 0.5)
     }
 }

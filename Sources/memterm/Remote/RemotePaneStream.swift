@@ -23,6 +23,9 @@ final class RemotePaneStream {
     /// backlog in place without copying it back into the dictionary.
     private final class Viewer {
         let send: (RemoteMessage, @escaping () -> Void) -> Void
+        var styled = false
+        var palette: [UInt32]?
+        var historyGrid: (cols: Int, rows: Int)?
         let backlog: OutputBacklog
 
         init(send: @escaping (RemoteMessage, @escaping () -> Void) -> Void,
@@ -80,13 +83,19 @@ final class RemotePaneStream {
     /// thread, once the transport's send for that message has finished (or
     /// failed) — it is the pump's only signal that a viewer's in-flight
     /// bytes have cleared and the backlog may drain further.
-    func addViewer(_ id: String, send: @escaping (RemoteMessage, @escaping () -> Void) -> Void) {
+    func addViewer(_ id: String, includeHistory: Bool = false, styled: Bool = false, palette: [UInt32]? = nil, send: @escaping (RemoteMessage, @escaping () -> Void) -> Void) {
         viewers[id] = Viewer(send: send, backlogLimit: backlogLimit, inFlightThreshold: inFlightThreshold)
-        let screen = pane.visibleScreenBytes()
+        viewers[id]?.styled = styled
+        viewers[id]?.palette = palette
+        let screen = pane.visibleScreenBytes(live: includeHistory, styled: styled)
+        viewers[id]?.historyGrid = includeHistory ? gridSize : nil
+        let plain = includeHistory && !styled ? pane.remoteScrollback() : nil
         // The initial screen bypasses the backlog/pump entirely: it is a
         // one-off full frame sent once at attach time, not a stream of
         // incremental chunks a slow reader could fall behind on.
-        send(.screen(cols: screen.cols, rows: screen.rows, bytes: screen.bytes)) {}
+        send(.screen(cols: screen.cols, rows: screen.rows, bytes: screen.bytes, history: plain?.text,
+                     palette: styled ? palette : nil,
+                     historyStart: includeHistory ? (plain.map { $0.start } ?? screen.historyStart) : nil)) {}
         installTapIfNeeded()
     }
 
@@ -124,6 +133,19 @@ final class RemotePaneStream {
         // Snapshot the values: a `send` that detaches its own viewer mid-chunk
         // must not invalidate the walk.
         for viewer in Array(viewers.values) {
+            if let previous = viewer.historyGrid, previous != gridSize {
+                // The local user resized the Mac. The tap fires after parsing,
+                // so this fresh screen already includes the current chunk.
+                _ = viewer.backlog.drain()
+                let screen = pane.visibleScreenBytes(live: true, styled: viewer.styled)
+                viewer.historyGrid = gridSize
+                let plain = viewer.styled ? nil : pane.remoteScrollback()
+                viewer.send(.screen(cols: screen.cols, rows: screen.rows,
+                                    bytes: screen.bytes, history: plain?.text,
+                                    palette: viewer.palette,
+                                    historyStart: plain.map { $0.start } ?? screen.historyStart)) {}
+                continue
+            }
             viewer.backlog.append(chunk)
             viewer.backlog.pump { [send = viewer.send] bytes, completion in
                 send(.output(bytes), completion)
@@ -133,54 +155,19 @@ final class RemotePaneStream {
 
     // MARK: - Remote → pane
 
+    /// A page of plain history older than Mac row `before`.
+    func historyPage(before: Int) -> RemoteMessage {
+        let page = pane.remoteHistoryPage(before: before)
+        return .historyPage(before: before, start: page.start, text: page.text)
+    }
+
     /// Remote keystrokes into the pty, via the pane's keyboard path.
     func input(_ bytes: Data) {
         pane.remoteInput(bytes)
     }
 
-    /// Resizes the emulator grid and the pty window, and reports the size the
-    /// pane actually ended up at so the host can answer `.resized`.
-    ///
-    /// Deliberately NOT `TerminalView.resize(cols:rows:)`: that packaged call
-    /// ends in `terminal.softReset()` (AppleTerminalView.swift:2838-2843),
-    /// which clears application keypad/cursor mode, origin and insert mode,
-    /// the charset and the scroll region — a remote resize would break the
-    /// arrow keys under a running vim or htop, which dragging the local window
-    /// never does. The frame-driven local path resizes the emulator with no
-    /// such reset, so this takes the same two steps by hand:
-    ///
-    /// 1. `Terminal.resize(cols:rows:)` (Terminal.swift:6740) — reflows the
-    ///    grid, clamping to SwiftTerm's minimum and returning early when the
-    ///    size is unchanged. No reset.
-    /// 2. `LocalProcessTerminalView.sizeChanged` (MacLocalTerminalView.swift:104)
-    ///    — sets the pty winsize, which `getWindowSize()` reads back off
-    ///    `terminal.cols/rows`, so step 1 must come first. The delegate is
-    ///    notified with the grid's ACTUAL size, not the requested one, so a
-    ///    clamped request doesn't announce a size nothing is at.
-    ///
-    /// The view's own grid stays frame-derived: the local window's next layout
-    /// pass may recompute cols/rows from the pane's frame and overwrite this.
-    /// That is the spec's "host window wins" rule — the returned pair is the
-    /// truth at this moment, not a promise about the next one.
-    /// The sizes a remote viewer may ask for. `Terminal.resize` allocates and
-    /// reflows a grid of whatever it is given, so an unbounded `cols`/`rows`
-    /// off the wire is a way to take the app down — the caps are the same
-    /// order as the largest real display, and the host clamps too (defence in
-    /// depth: this seam must be safe on its own).
-    static let colRange = 2...500
-    static let rowRange = 2...200
-
-    static func clamp(cols: Int, rows: Int) -> (cols: Int, rows: Int) {
-        (cols: min(max(cols, colRange.lowerBound), colRange.upperBound),
-         rows: min(max(rows, rowRange.lowerBound), rowRange.upperBound))
-    }
-
-    @discardableResult
-    func resize(cols: Int, rows: Int) -> (cols: Int, rows: Int) {
+    var gridSize: (cols: Int, rows: Int) {
         let terminal = pane.getTerminal()
-        let safe = Self.clamp(cols: cols, rows: rows)
-        terminal.resize(cols: safe.cols, rows: safe.rows)
-        pane.sizeChanged(source: pane, newCols: terminal.cols, newRows: terminal.rows)
         return (terminal.cols, terminal.rows)
     }
 }

@@ -18,6 +18,16 @@ import Foundation
 /// host.
 public enum RemotePairingPage {
 
+    /// Mirrors the account site's apple-app-site-association rule. Scanning
+    /// inside the app remains available for self-hosted pairing pages.
+    public static func isUniversalPairingLink(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "https", parts.host?.lowercased() == "ril3y.github.io",
+              parts.user == nil, parts.password == nil, parts.port == nil || parts.port == 443,
+              parts.percentEncodedPath == "/memterm/", let fragment = parts.fragment else { return false }
+        return fragment.hasPrefix("pair=") && fragment.count > 5
+    }
+
     /// Whether a configured `web_url` may be used.
     public enum Verdict: Equatable {
         /// Usable as written. Blank is accepted and means the self-hosted
