@@ -19,18 +19,15 @@ extension MemtermAppDelegate {
     func hostConnection(for enrollment: HostEnrollmentRow) -> HostConnection? {
         let directory = Self.hostControlDirectory
         let manager = FileManager.default
-        var isDirectory: ObjCBool = false
-        do {
-            try manager.createDirectory(atPath: directory, withIntermediateDirectories: true,
-                                        attributes: [.posixPermissions: 0o700])
-            try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory)
-            let attributes = try manager.attributesOfItem(atPath: directory)
-            guard manager.fileExists(atPath: directory, isDirectory: &isDirectory), isDirectory.boolValue,
-                  attributes[.type] as? FileAttributeType == .typeDirectory,
-                  (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid() else {
-                throw CocoaError(.fileWriteNoPermission)
-            }
-        } catch {
+        // Validate before touching it: it must be a real directory (not a
+        // symlink) owned by this user; only then is its mode tightened.
+        if !manager.fileExists(atPath: directory) {
+            try? manager.createDirectory(atPath: directory, withIntermediateDirectories: true,
+                                         attributes: [.posixPermissions: 0o700])
+        }
+        var info = stat()
+        guard lstat(directory, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid(),
+              chmod(directory, 0o700) == 0 else {
             hostConnectionFailed("memterm couldn't prepare its private connection folder (\(directory)).")
             return nil
         }
