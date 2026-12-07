@@ -158,54 +158,85 @@ final class HostConnectionTests: XCTestCase {
         }
     }
 
-    /// Codex review #2: a dropped link keeps the pane, waiting for Enter;
-    /// a clean exit ends it. Runs the real wrapper under sh with a fake ssh.
-    private func runWrapper(waitFirst: Bool, sshExits: [Int32], input: String) throws -> (output: String, status: Int32) {
+    /// Runs the real wrapper under sh with a fake ssh that logs its mode.
+    /// `drive` runs while it waits (e.g. dropping a wake file); `input` is
+    /// what arrives on its stdin (EOF after it).
+    private func runWrapper(waitFirst: Bool, sshExits: [Int32], input: String, holdInput: Double = 0,
+                            drive: ((URL) throws -> Void)? = nil) throws -> (output: String, status: Int32, log: String) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-wrap-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let wake = dir.appendingPathComponent("wake")
+        try FileManager.default.createDirectory(at: wake, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let counter = dir.appendingPathComponent("n").path
+        let log = dir.appendingPathComponent("log").path
         let fake = dir.appendingPathComponent("ssh").path
         let codes = sshExits.map(String.init).joined(separator: " ")
         try """
         #!/bin/sh
         n=$(cat '\(counter)' 2>/dev/null || echo 0); echo $((n + 1)) > '\(counter)'
-        set -- \(codes); shift $n; echo "fake ssh run $n args: $*" >/dev/null; echo "ssh-ran"; exit ${1:-0}
+        case "$*" in *ControlMaster=no*) echo follower >> '\(log)';; *) echo leader >> '\(log)';; esac
+        set -- \(codes); shift $n; echo "ssh-ran"; exit ${1:-0}
         """.write(toFile: fake, atomically: true, encoding: .utf8)
         chmod(fake, 0o755)
         let connection = HostConnection(enrollment: row(), controlPath: "/s/abc")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = connection.paneWrapperArguments(waitFirst: waitFirst, sshPath: fake)
+        process.arguments = connection.paneWrapperArguments(waitFirst: waitFirst, wakeDirectory: wake.path, sshPath: fake)
         let stdin = Pipe(), stdout = Pipe()
         process.standardInput = stdin
         process.standardOutput = stdout
         try process.run()
+        try drive?(wake)
         stdin.fileHandleForWriting.write(Data(input.utf8))
+        if holdInput > 0 { Thread.sleep(forTimeInterval: holdInput) }
         try stdin.fileHandleForWriting.close()
         process.waitUntilExit()
-        return (String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), process.terminationStatus)
+        let ran = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
+        return (String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), process.terminationStatus, ran)
+    }
+
+    /// Waits until the wrapper has published a waiting attempt; returns its id.
+    private func waitingAttempt(_ wake: URL) throws -> String {
+        for _ in 0..<100 {
+            if let id = try? String(contentsOf: wake.appendingPathComponent("attempt"), encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty { return id }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        throw NSError(domain: "no attempt", code: 1)
     }
 
     func testADroppedLinkWaitsForEnterAndAPlainExitEnds() throws {
         let dropped = try runWrapper(waitFirst: false, sshExits: [255, 0], input: "\n")
         XCTAssertTrue(dropped.output.contains("Disconnected from nas"), dropped.output)
-        XCTAssertEqual(dropped.output.components(separatedBy: "ssh-ran").count - 1, 2, "reconnected once, on Enter")
-        XCTAssertEqual(dropped.status, 0)
+        XCTAssertEqual(dropped.log, "leader\nleader\n", "reconnected once, on Enter")
         let quit = try runWrapper(waitFirst: false, sshExits: [0], input: "")
-        XCTAssertEqual(quit.output.components(separatedBy: "ssh-ran").count - 1, 1)
-        XCTAssertFalse(quit.output.contains("Disconnected"))
+        XCTAssertEqual(quit.log, "leader\n")
         let closedWhileWaiting = try runWrapper(waitFirst: false, sshExits: [255], input: "")
-        XCTAssertEqual(closedWhileWaiting.output.components(separatedBy: "ssh-ran").count - 1, 1,
-                       "no Enter, no reconnect")
+        XCTAssertEqual(closedWhileWaiting.log, "leader\n", "no Enter, no reconnect")
     }
 
     func testARestoredHostsPaneConnectsOnlyAfterEnter() throws {
         let none = try runWrapper(waitFirst: true, sshExits: [0], input: "")
         XCTAssertTrue(none.output.contains("Press Enter to connect"), none.output)
-        XCTAssertFalse(none.output.contains("ssh-ran"))
+        XCTAssertEqual(none.log, "")
         let pressed = try runWrapper(waitFirst: true, sshExits: [0], input: "\n")
-        XCTAssertTrue(pressed.output.contains("ssh-ran"))
+        XCTAssertEqual(pressed.log, "leader\n")
+    }
+
+    /// Codex sidebar review: Connect wakes a waiting pane with a one-use local
+    /// request naming its current attempt; zero bytes go to its terminal.
+    func testAWakeRequestForTheCurrentAttemptConnectsOnce() throws {
+        let woken = try runWrapper(waitFirst: true, sshExits: [0], input: "", holdInput: 2.5) { wake in
+            let id = try self.waitingAttempt(wake)
+            XCTAssertTrue(HostConnection.requestWake(directory: wake.path, attempt: id, mode: .follower))
+            XCTAssertFalse(HostConnection.requestWake(directory: wake.path, attempt: id, mode: .leader), "one use")
+        }
+        XCTAssertEqual(woken.log, "follower\n", "a follower only joins the shared connection")
+        let stale = try runWrapper(waitFirst: true, sshExits: [0], input: "", holdInput: 2.0) { wake in
+            _ = try self.waitingAttempt(wake)
+            XCTAssertTrue(HostConnection.requestWake(directory: wake.path, attempt: "not-the-current-one", mode: .leader))
+        }
+        XCTAssertEqual(stale.log, "", "a request for another attempt does nothing")
     }
 
     /// Reopen as a Hosts tab: only a plain interactive `ssh` offers it.

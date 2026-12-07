@@ -129,23 +129,64 @@ public struct HostConnection: Equatable, Sendable {
         common + ["-o", "ControlMaster=auto", "-o", "ControlPersist=600", "--", destination]
     }
 
-    /// What a Hosts pane runs: `sh` looping around `ssh` (Codex review
-    /// 2026-12-07). A dropped link (ssh's own exit 255) keeps the pane and
-    /// waits for Enter before reconnecting; any other exit ends it as a
-    /// shell exit would. `waitFirst` (a pane restored at launch) waits for
-    /// Enter before the first connection too. Nothing reconnects unasked.
-    public func paneWrapperArguments(waitFirst: Bool, sshPath: String = "/usr/bin/ssh") -> [String] {
-        let ssh = ([sshPath] + paneArguments()).map(Self.quote).joined(separator: " ")
-        let label = Self.quote(enrollment.label)
-        var script = ""
-        if waitFirst {
-            script += "printf '\\r\\n[memterm] Hosts tab for %s. Press Enter to connect, or close the tab.\\r\\n' \(label); "
-            script += "read _ || exit 0; "
-        }
-        script += "while :; do \(ssh); s=$?; [ \"$s\" -ne 255 ] && exit \"$s\"; "
-        script += "printf '\\r\\n[memterm] Disconnected from %s. Press Enter to reconnect, or close the tab.\\r\\n' \(label); "
-        script += "read _ || exit 0; done"
+    /// A joining pane's ssh: rides the shared connection only. It never
+    /// prompts and never dials a connection of its own.
+    public func followerArguments() -> [String] {
+        common + ["-o", "ControlMaster=no", "-o", "ProxyCommand=/usr/bin/false", "--", destination]
+    }
+
+    public enum WakeMode: String { case leader, follower }
+
+    /// What a Hosts pane runs: local `sh` looping around `ssh` (Codex reviews
+    /// 2026-12-07). A dropped link (ssh's own exit 255) waits instead of
+    /// closing; any other exit ends the pane. `waitFirst` (a pane restored
+    /// at launch) waits before the first connection too. While waiting it
+    /// publishes a fresh attempt id in `wakeDirectory/attempt` and connects on
+    /// the person's Return (as the one who logs in) or on a one-use wake
+    /// request for exactly that attempt (`requestWake`), which says whether
+    /// it logs in or joins. Nothing is ever typed into the terminal to wake it.
+    public func paneWrapperArguments(waitFirst: Bool, wakeDirectory: String,
+                                     sshPath: String = "/usr/bin/ssh") -> [String] {
+        let leader = ([sshPath] + paneArguments()).map(Self.quote).joined(separator: " ")
+        let follower = ([sshPath] + followerArguments()).map(Self.quote).joined(separator: " ")
+        let connect = #"'\r\n[memterm] Hosts tab for %s. Press Enter to connect, or close the tab.\r\n'"#
+        let reconnect = #"'\r\n[memterm] Disconnected from %s. Press Enter to reconnect, or close the tab.\r\n'"#
+        let script = [
+            "d=\(Self.quote(wakeDirectory)); label=\(Self.quote(enrollment.label)); mode=leader",
+            #"waitturn() { rm -f "$d"/wake.* 2>/dev/null; a=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n'); "#
+                + #"printf '%s\n' "$a" > "$d/.attempt" && mv -f "$d/.attempt" "$d/attempt"; printf "$1" "$label"; mode=; "#
+                + #"while [ -z "$mode" ]; do if [ -f "$d/wake.$a" ]; then mode=$(cat "$d/wake.$a"); rm -f "$d/wake.$a"; break; fi; "#
+                // read -t returns 1 for both a timeout and end of input here;
+                // only end of input returns within the same second.
+                + #"t=$SECONDS; read -t 1 _; s=$?; if [ $s -eq 0 ]; then mode=leader; elif [ "$SECONDS" -eq "$t" ]; then rm -f "$d/attempt"; exit 0; fi; done; "#
+                + #"rm -f "$d/attempt"; [ "$mode" = follower ] || mode=leader; }"#,
+            waitFirst ? "waitturn \(connect)" : ":",
+            "while :; do if [ \"$mode\" = follower ]; then \(follower); else \(leader); fi; s=$?; "
+                + "[ \"$s\" -ne 255 ] && exit \"$s\"; waitturn \(reconnect); done",
+        ].joined(separator: "; ")
         return ["-c", script]
+    }
+
+    /// Wakes a waiting Hosts pane: creates `wake.<attempt>` exclusively.
+    /// Returns false if that request already exists (one use). A request for
+    /// any attempt but the one the pane is waiting on does nothing there.
+    public static func requestWake(directory: String, attempt: String, mode: WakeMode) -> Bool {
+        guard !attempt.isEmpty, attempt.count <= 64,
+              attempt.allSatisfy({ $0.isASCII && ($0.isHexDigit || $0 == "-" || $0.isLetter) }) else { return false }
+        let path = directory + "/wake." + attempt
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return false }
+        let bytes = Array(mode.rawValue.utf8)
+        _ = write(fd, bytes, bytes.count)
+        close(fd)
+        return true
+    }
+
+    /// The attempt a waiting pane published (nil when it isn't waiting).
+    public static func waitingAttempt(directory: String) -> String? {
+        guard let text = try? String(contentsOfFile: directory + "/attempt", encoding: .utf8) else { return nil }
+        let id = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return id.isEmpty ? nil : id
     }
 
     /// Whether the shared connection is up (exit 0).

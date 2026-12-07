@@ -543,7 +543,10 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         var shell = app.config.shell ?? ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         if !FileManager.default.isExecutableFile(atPath: shell) { shell = "/bin/zsh" }
         pane.shellPath = shell
-        pane.startProcess(executable: "/bin/sh", args: connection.paneWrapperArguments(waitFirst: restoredId != nil),
+        let wake = app.hostWakeDirectory(paneId: pane.paneId)
+        pane.hostWakeDirectory = wake
+        pane.startProcess(executable: "/bin/sh",
+                          args: connection.paneWrapperArguments(waitFirst: restoredId != nil, wakeDirectory: wake),
                           environment: nil, execName: "sh", currentDirectory: home)
         return pane
     }

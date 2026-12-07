@@ -58,6 +58,13 @@ class PaneView: LocalProcessTerminalView {
     var shellPath: String?
     /// Set on a Hosts pane: the host's shared SSH connection (2026-12-07).
     var hostConnection: HostConnection?
+    /// Its wrapper's private wake folder (Connect asks it to connect here).
+    var hostWakeDirectory: String?
+
+    /// Waiting at memterm's own connect/reconnect prompt.
+    var hostWaitingAttempt: String? {
+        hostWakeDirectory.flatMap { HostConnection.waitingAttempt(directory: $0) }
+    }
 
     // MARK: Reopen as a Hosts tab
 

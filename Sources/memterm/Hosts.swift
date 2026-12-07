@@ -14,6 +14,16 @@ extension MemtermAppDelegate {
         (NSTemporaryDirectory() as NSString).appendingPathComponent("memterm-ssh")
     }
 
+    /// A Hosts pane wrapper's private wake folder (one per pane, 0700).
+    func hostWakeDirectory(paneId: String) -> String {
+        let safe = String(paneId.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }.prefix(64))
+        let path = (Self.hostControlDirectory as NSString).appendingPathComponent("panes/" + safe)
+        try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        chmod(path, 0o700)
+        return path
+    }
+
     /// nil, after telling the person why, when the private socket folder
     /// can't be made or the socket path would not fit (104 bytes).
     func hostConnection(for enrollment: HostEnrollmentRow) -> HostConnection? {
