@@ -253,6 +253,9 @@ extension MemtermAppDelegate {
         // person may have split it meanwhile).
         discardEmptyTab(loginTab)
         source.hostsReopenLogin = nil
+        // Done: the original's own chip has nothing left to offer.
+        source.dismissedHostsOffer = job.sourceIdentity
+        source.setHostsOffer(source.hostsOffer)
         let original = TerminalWindowController(app: self, workspaceId: tab.workspaceId, adoptedPane: source)
         original.customTitle = "Original SSH"
         adoptTab(original, into: host, after: tab)
@@ -262,10 +265,11 @@ extension MemtermAppDelegate {
         let alert = NSAlert()
         alert.messageText = "Close the original \(job.enrollment.label) session?"
         alert.informativeText = "Anything still running in it will stop. Its scrollback stays in Timeline like any closed tab."
-        alert.addButton(withTitle: "Close It")
+        // Keep is the default: Return never closes a session.
         alert.addButton(withTitle: "Keep It in a Tab")
+        alert.addButton(withTitle: "Close It")
         let decide: (NSApplication.ModalResponse) -> Void = { [weak original, weak source] response in
-            guard response == .alertFirstButtonReturn, let original, let source,
+            guard response == .alertSecondButtonReturn, let original, let source,
                   original.allPanes().contains(where: { $0 === source }) else { return }
             // Only the same ssh process the person agreed to close: if it
             // ended (or something else runs there now), leave the tab be.

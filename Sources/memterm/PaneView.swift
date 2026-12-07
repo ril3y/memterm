@@ -64,7 +64,7 @@ class PaneView: LocalProcessTerminalView {
     /// The plain `ssh host` running in this pane right now (and which ssh
     /// process it is), while it qualifies for the offer.
     private(set) var hostsOffer: (endpoint: HostEndpoint, identity: String)?
-    private var dismissedHostsOffer: String?
+    var dismissedHostsOffer: String?
     private var hostsOfferChip: HostsOfferChip?
 
     private var hostsOfferChipIdentity: String?
@@ -158,8 +158,8 @@ class PaneView: LocalProcessTerminalView {
                 NSSound.beep()
                 return
             }
-            self.dismissedHostsOffer = offer.identity
-            self.setHostsOffer(live)
+            // The chip stays while the reopen is pending: clicking it again
+            // returns to the pending tab. A completed Replace silences it.
             app.reopenAsHostsTab(live.endpoint, from: self, sourceIdentity: live.identity)
         }
         addSubview(chip)
