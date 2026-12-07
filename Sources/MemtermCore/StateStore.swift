@@ -53,13 +53,16 @@ public struct WorkspaceRow: Equatable {
     public var color: String  // "#rrggbb"
     public var ord: Int
     public var isParked: Bool
+    /// The host this workspace lives on (nil: this Mac). Hosts sidebar 2026-12-07.
+    public var hostEnrollmentId: String?
 
-    public init(id: String, name: String, color: String, ord: Int, isParked: Bool) {
+    public init(id: String, name: String, color: String, ord: Int, isParked: Bool, hostEnrollmentId: String? = nil) {
         self.id = id
         self.name = name
         self.color = color
         self.ord = ord
         self.isParked = isParked
+        self.hostEnrollmentId = hostEnrollmentId
     }
 }
 
@@ -607,7 +610,12 @@ public final class StateStore {
         CREATE TABLE IF NOT EXISTS host_pane_slots (pane_id TEXT PRIMARY KEY, enrollment_id TEXT,
                                                     host_workspace_id TEXT, slot_id TEXT);
         """)
-        run("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '9')")
+        // v9 → v10 (Hosts sidebar, 2026-12-07): each workspace belongs to
+        // this Mac (NULL) or one enrolled host.
+        if !columnExists("workspaces", "host_enrollment_id") {
+            exec("ALTER TABLE workspaces ADD COLUMN host_enrollment_id TEXT")
+        }
+        run("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '10')")
     }
 
     private func columnExists(_ table: String, _ name: String) -> Bool {
@@ -657,13 +665,14 @@ public final class StateStore {
         cacheLock.unlock()
         let rows: [WorkspaceRow] = writer.sync {
             var rows: [WorkspaceRow] = []
-            query("SELECT id, name, color, ord, is_parked FROM workspaces ORDER BY ord", []) { stmt in
+            query("SELECT id, name, color, ord, is_parked, host_enrollment_id FROM workspaces ORDER BY ord", []) { stmt in
                 guard let id = column(stmt, 0) else { return }
                 rows.append(WorkspaceRow(id: id,
                                          name: column(stmt, 1) ?? "",
                                          color: column(stmt, 2) ?? Self.defaultWorkspaceColor,
                                          ord: Int(sqlite3_column_int64(stmt, 3)),
-                                         isParked: sqlite3_column_int64(stmt, 4) != 0))
+                                         isParked: sqlite3_column_int64(stmt, 4) != 0,
+                                         hostEnrollmentId: column(stmt, 5)))
             }
             return rows
         }
@@ -676,12 +685,12 @@ public final class StateStore {
     /// Appends the workspace at the end of the switcher order. Returns the id.
     @discardableResult
     public func createWorkspace(id: String = UUID().uuidString, name: String,
-                                color: String) -> String {
+                                color: String, hostEnrollmentId: String? = nil) -> String {
         writer.async { [self] in
             run("""
-                INSERT OR REPLACE INTO workspaces (id, name, color, ord, is_parked)
-                VALUES (?,?,?,(SELECT COALESCE(MAX(ord) + 1, 0) FROM workspaces),0)
-                """, [.text(id), .text(name), .text(color)])
+                INSERT OR REPLACE INTO workspaces (id, name, color, ord, is_parked, host_enrollment_id)
+                VALUES (?,?,?,(SELECT COALESCE(MAX(ord) + 1, 0) FROM workspaces),0,?)
+                """, [.text(id), .text(name), .text(color), .textOrNull(hostEnrollmentId)])
         }
         invalidateWorkspaceCache()
         return id
@@ -1598,9 +1607,13 @@ public final class StateStore {
                 ok = run("DELETE FROM host_pane_slots WHERE enrollment_id = ?", [.text(id)]) == SQLITE_OK && ok
                 ok = run("DELETE FROM host_workspace_sync WHERE enrollment_id = ?", [.text(id)]) == SQLITE_OK && ok
                 ok = run("DELETE FROM host_enrollments WHERE id = ?", [.text(id)]) == SQLITE_OK && ok
+                // Its workspaces stay, back on this Mac.
+                ok = run("UPDATE workspaces SET host_enrollment_id = NULL WHERE host_enrollment_id = ?",
+                         [.text(id)]) == SQLITE_OK && ok
                 return ok
             }
         }
+        invalidateWorkspaceCache()
     }
 
     /// Clears everything this Mac holds for the matched sync rows and marks

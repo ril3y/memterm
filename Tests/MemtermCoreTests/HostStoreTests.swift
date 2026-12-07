@@ -33,7 +33,7 @@ final class HostStoreTests: XCTestCase {
 
     func testFreshStoreIsSchemaNine() {
         let store = StateStore(url: dbURL)
-        XCTAssertEqual(store.getMeta("schema_version"), "9")
+        XCTAssertEqual(store.getMeta("schema_version"), "10")
     }
 
     func testEnrollmentRoundTripsAndUpdatesInPlace() {
@@ -164,7 +164,7 @@ final class HostStoreTests: XCTestCase {
         sqlite3_close(db)
 
         let store = StateStore(url: dbURL)
-        XCTAssertEqual(store.getMeta("schema_version"), "9")
+        XCTAssertEqual(store.getMeta("schema_version"), "10")
         XCTAssertEqual(store.loadState().first?.tabs.first?.panes.keys.sorted(), ["p1"])
         XCTAssertEqual(store.hostEnrollments(), [])
         XCTAssertEqual(store.hostPaneSlots(enrollmentId: "e1"), [])

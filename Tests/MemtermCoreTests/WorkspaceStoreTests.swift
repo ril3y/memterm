@@ -58,7 +58,7 @@ final class WorkspaceStoreTests: XCTestCase {
         sqlite3_close(raw)
 
         let store = StateStore(url: dbURL)
-        XCTAssertEqual(store.getMeta("schema_version"), "9")
+        XCTAssertEqual(store.getMeta("schema_version"), "10")
 
         let workspaces = store.listWorkspaces()
         XCTAssertEqual(workspaces.count, 1)
@@ -197,6 +197,42 @@ final class WorkspaceStoreTests: XCTestCase {
                            groups: [], forWorkspaces: nil, hosts: HostTopologyUpdate(slots: [], syncRows: []))
         store.barrier()
         XCTAssertNil(store.hostPaneSlot(paneId: "p1"))
+    }
+
+    /// Hosts sidebar (2026-12-07): each workspace belongs to this Mac or one host.
+    func testAHostWorkspaceRemembersItsHostUntilTheHostIsRemoved() {
+        var store: StateStore? = StateStore(url: dbURL)
+        store!.upsertHostEnrollment(HostEnrollmentRow(id: "E1", label: "snowcrash", user: "", hostname: "snowcrash",
+                                                      port: 0, sshAlias: "snowcrash", storeRoot: "~/.memterm",
+                                                      storeId: nil, reconnectPaused: false))
+        store!.createWorkspace(id: "wsH", name: "Agents", color: "#0a84ff", hostEnrollmentId: "E1")
+        store!.createWorkspace(id: "wsL", name: "Local", color: "#28c840")
+        store!.barrier()
+        var rows = store!.listWorkspaces()
+        XCTAssertNil(rows.first { $0.id == StateStore.defaultWorkspaceId }?.hostEnrollmentId)
+        XCTAssertEqual(rows.first { $0.id == "wsH" }?.hostEnrollmentId, "E1")
+        XCTAssertNil(rows.first { $0.id == "wsL" }?.hostEnrollmentId)
+        store = nil
+        store = StateStore(url: dbURL)
+        XCTAssertEqual(store!.listWorkspaces().first { $0.id == "wsH" }?.hostEnrollmentId, "E1", "persists")
+        store!.removeHostEnrollment("E1")
+        store!.barrier()
+        rows = store!.listWorkspaces()
+        XCTAssertNil(rows.first { $0.id == "wsH" }?.hostEnrollmentId, "back on this Mac, kept")
+        XCTAssertEqual(rows.count, 3)
+    }
+
+    func testSidebarSectionsGroupWorkspacesByPlace() {
+        let rows = [WorkspaceRow(id: "a", name: "A", color: "#000000", ord: 0, isParked: false),
+                    WorkspaceRow(id: "h1", name: "H1", color: "#000000", ord: 1, isParked: false, hostEnrollmentId: "E2"),
+                    WorkspaceRow(id: "b", name: "B", color: "#000000", ord: 2, isParked: false),
+                    WorkspaceRow(id: "x", name: "X", color: "#000000", ord: 3, isParked: false, hostEnrollmentId: "gone")]
+        let hosts = [(id: "E1", label: "nas"), (id: "E2", label: "snowcrash")]
+        let sections = WorkspaceSections.group(rows: rows, hosts: hosts)
+        XCTAssertEqual(sections.map(\.title), ["This Mac", "nas", "snowcrash"])
+        XCTAssertEqual(sections.map { $0.rows.map(\.id) }, [["a", "b", "x"], [], ["h1"]],
+                       "a workspace whose host is gone shows under This Mac; an empty host still shows")
+        XCTAssertEqual(sections.map(\.hostId), [nil, "E1", "E2"])
     }
 
     func testWorkspaceDragTargetFollowsThePointer() {
