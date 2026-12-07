@@ -155,6 +155,13 @@ final class RemotePaneStream {
 
     // MARK: - Remote → pane
 
+    /// An image pasted from a viewer: saved, then pasted into the pane as a
+    /// path (copied to the host first on a Hosts pane).
+    func pasteImage(_ data: Data, fileExtension: String) {
+        guard let path = PaneView.saveImageData(data, fileExtension: fileExtension) else { return }
+        pane.pasteFiles([path])
+    }
+
     /// A page of plain history older than Mac row `before`.
     func historyPage(before: Int) -> RemoteMessage {
         let page = pane.remoteHistoryPage(before: before)

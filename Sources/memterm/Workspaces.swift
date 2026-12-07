@@ -797,6 +797,14 @@ extension MemtermAppDelegate {
 
     // MARK: - Chips
 
+    /// A chip was dragged to a new place in the bar (founder ask 2026-12-07).
+    func reorderWorkspaces(visibleInNewOrder: [String]) {
+        guard let store = memory?.store else { return }
+        let all = store.listWorkspaces().map(\.id)
+        store.reorderWorkspaces(WorkspaceReorder.merge(all: all, visibleInNewOrder: visibleInNewOrder))
+        rebuildWorkspaceMenu()
+    }
+
     func refreshWorkspaceChips() {
         guard let store = memory?.store else { return }
         let list = store.listWorkspaces()

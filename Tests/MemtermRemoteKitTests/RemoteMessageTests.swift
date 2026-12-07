@@ -260,3 +260,45 @@ final class RemoteHistoryPageTests: XCTestCase {
         XCTAssertEqual(page.rows.count, 2)
     }
 }
+
+/// Pasting an image from the phone (2026-12-07): sent in chunks that each
+/// fit a relay frame, reassembled on the Mac, then pasted like a local one.
+final class RemoteImagePasteTests: XCTestCase {
+    func testImageChunksRoundTrip() {
+        let message = RemoteMessage.imageChunk(id: "img-1", index: 2, count: 3, bytes: Data([1, 2, 3]))
+        XCTAssertEqual(RemoteMessage.decode(message.encode()), message)
+        XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"image-chunk","imageId":"x","index":3,"count":3,"b":"AQ=="}"#.utf8)),
+                     "index past the end")
+    }
+
+    func testAnImageIsReassembledInAnyOrderAndOnlyOnce() {
+        var assembler = RemoteImageAssembler()
+        let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) + Data(repeating: 7, count: 10)
+        let parts = [png.prefix(6), png.dropFirst(6).prefix(6), png.dropFirst(12)].map { Data($0) }
+        XCTAssertNil(assembler.add(id: "a", index: 1, count: 3, bytes: parts[1]))
+        XCTAssertNil(assembler.add(id: "a", index: 0, count: 3, bytes: parts[0]))
+        let done = assembler.add(id: "a", index: 2, count: 3, bytes: parts[2])
+        XCTAssertEqual(done?.data, png)
+        XCTAssertEqual(done?.fileExtension, "png")
+        XCTAssertNil(assembler.add(id: "a", index: 2, count: 3, bytes: parts[2]), "finished images are forgotten")
+    }
+
+    func testOnlyImagesWithinLimitsAreAccepted() {
+        var assembler = RemoteImageAssembler(maxBytes: 16)
+        XCTAssertNil(assembler.add(id: "t", index: 0, count: 1, bytes: Data("not an image".utf8)), "text is refused")
+        let jpeg = Data([0xFF, 0xD8, 0xFF]) + Data(repeating: 1, count: 5)
+        XCTAssertEqual(assembler.add(id: "j", index: 0, count: 1, bytes: jpeg)?.fileExtension, "jpg")
+        XCTAssertNil(assembler.add(id: "big", index: 0, count: 2, bytes: Data(repeating: 0, count: 17)), "over the cap")
+        XCTAssertNil(assembler.add(id: "big", index: 1, count: 2, bytes: Data([0xFF, 0xD8, 0xFF])))
+        XCTAssertNil(assembler.add(id: "n", index: 0, count: RemoteImageAssembler.maxChunks + 1, bytes: jpeg))
+    }
+
+    func testAFullChunkFitsOneRelayFrame() {
+        let message = RemoteMessage.imageChunk(id: String(repeating: "x", count: 36), index: 63, count: 64,
+                                               bytes: Data((0..<RemoteImageAssembler.chunkBytes).map { UInt8($0 & 0xFF) }))
+        let sealed = Data((0..<(message.encode().count + 28)).map { _ in UInt8.random(in: 0...255) })
+        let frame = RemoteEnvelope(to: String(repeating: "a", count: 64), from: String(repeating: "b", count: 64),
+                                   payload: sealed).encode()
+        XCTAssertLessThan(frame.count, 1 << 20)
+    }
+}

@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 import MemtermRemoteApp
 
 struct TerminalScreen: View {
@@ -31,6 +32,8 @@ struct TerminalScreen: View {
     /// line's delayed Enter can never land after the next line or key.
     @StateObject private var inputQueue = TerminalInputQueue()
     @FocusState private var fieldFocused: Bool
+    /// A photo chosen to paste into the pane (as a path, on the Mac).
+    @State private var photoItem: PhotosPickerItem?
 
     var body: some View {
         TerminalViewHost(session: session, paneId: paneId, followRequest: followRequest,
@@ -57,6 +60,14 @@ struct TerminalScreen: View {
                                      ("↑", "\u{1b}[A"), ("↓", "\u{1b}[B"), ("⏎", "\r"), ("⌫", "\u{7f}")], id: \.0) { key in
                                 Button(key.0) { send(Data(key.1.utf8)) }.buttonStyle(.bordered)
                             }
+                            PhotosPicker(selection: $photoItem, matching: .images) {
+                                Image(systemName: "photo")
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel("Paste a photo")
+                            Button(action: pasteCopiedImage) { Image(systemName: "doc.on.clipboard") }
+                                .buttonStyle(.bordered)
+                                .accessibilityLabel("Paste a copied image")
                             Toggle(isOn: $rawKeys) { Text("Keys") }
                                 .toggleStyle(.button)
                                 .accessibilityHint("Sends each key as you press it, for prompts that react to a single key")
@@ -88,6 +99,15 @@ struct TerminalScreen: View {
                 .disabled(session.phase != .attached(paneId: paneId))
             }
             .safeAreaInset(edge: .top) { statusBanner }
+            .onChange(of: photoItem) { _, item in
+                guard let item else { return }
+                photoItem = nil
+                Task { @MainActor in
+                    if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
+                        pasteImage(image)
+                    }
+                }
+            }
             .onAppear {
                 inputQueue.deliver = { [weak session] bytes in session?.input(bytes) }
             }
@@ -117,6 +137,18 @@ struct TerminalScreen: View {
                     session.detach()
                 }
             }
+    }
+
+    /// The Mac saves the image and types its path into the pane (copied to
+    /// the host first on a Hosts tab); Claude Code and Codex attach it.
+    private func pasteImage(_ image: UIImage) {
+        guard session.phase == .attached(paneId: paneId), let data = PhoneImage.prepare(image) else { return }
+        session.pasteImage(data)
+        followRequest += 1
+    }
+
+    private func pasteCopiedImage() {
+        if let image = UIPasteboard.general.image { pasteImage(image) }
     }
 
     private func send(_ bytes: Data) {
@@ -266,3 +298,22 @@ struct TerminalKeyboard: UIViewRepresentable {
     func updateUIView(_ view: InputView, context: Context) { view.send = send }
     static func dismantleUIView(_ view: InputView, coordinator: ()) { view.resignFirstResponder() }
 }
+
+/// Readies an image for pasting into a Mac pane: at most 2048 px on its long
+/// side, JPEG, so a typical photo crosses the relay in one or two chunks.
+enum PhoneImage {
+    static func prepare(_ image: UIImage, maxSide: CGFloat = 2048, quality: CGFloat = 0.85) -> Data? {
+        let pixels = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        guard pixels.width > 0, pixels.height > 0 else { return nil }
+        let factor = min(1, maxSide / max(pixels.width, pixels.height))
+        let size = CGSize(width: (pixels.width * factor).rounded(), height: (pixels.height * factor).rounded())
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let resized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        return resized.jpegData(compressionQuality: quality)
+    }
+}
+

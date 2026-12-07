@@ -314,6 +314,21 @@ final class PhoneReaderTests: XCTestCase {
         XCTAssertEqual(view.contentOffset.y, bottom(of: view), accuracy: 1)
     }
 
+    /// Phone image paste (2026-12-07): a photo or copied image is shrunk to
+    /// at most 2048 px on its long side and sent as a JPEG.
+    func testImagesAreShrunkAndSentAsJPEG() throws {
+        let big = UIGraphicsImageRenderer(size: CGSize(width: 4000, height: 1000),
+                                          format: { let f = UIGraphicsImageRendererFormat(); f.scale = 1; return f }())
+            .image { context in UIColor.systemTeal.setFill(); context.fill(CGRect(x: 0, y: 0, width: 4000, height: 1000)) }
+        let data = try XCTUnwrap(PhoneImage.prepare(big))
+        XCTAssertTrue(data.starts(with: [0xFF, 0xD8, 0xFF]))
+        let decoded = try XCTUnwrap(UIImage(data: data))
+        XCTAssertEqual(decoded.size.width * decoded.scale, 2048, accuracy: 1)
+        XCTAssertEqual(decoded.size.height * decoded.scale, 512, accuracy: 1)
+        let small = UIGraphicsImageRenderer(size: CGSize(width: 100, height: 50)).image { _ in }
+        XCTAssertNotNil(PhoneImage.prepare(small))
+    }
+
     func testLinksInTheOutputCanBeTapped() {
         let view = TerminalViewHost.makeTextView()
         XCTAssertTrue(view.dataDetectorTypes.contains(.link))

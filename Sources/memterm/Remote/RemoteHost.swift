@@ -84,6 +84,8 @@ final class RemoteHost {
         let deviceId: String
         let keys: RemoteSessionKeys
         var attachedPaneId: String?
+        /// An image this device is pasting, arriving in chunks.
+        var image = RemoteImageAssembler()
 
         init(deviceId: String, keys: RemoteSessionKeys) {
             self.deviceId = deviceId

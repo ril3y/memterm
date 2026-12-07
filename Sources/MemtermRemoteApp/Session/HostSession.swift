@@ -210,6 +210,18 @@ public final class HostSession: ObservableObject {
         send(.input(bytes))
     }
 
+    /// Pastes an image (PNG or JPEG bytes) into the attached pane: the Mac
+    /// types its path there, as if pasted on the Mac. Sent in chunks.
+    public func pasteImage(_ data: Data) {
+        guard attachedPaneId != nil, !data.isEmpty else { return }
+        let id = UUID().uuidString
+        let chunks = RemoteImageAssembler.chunks(of: data)
+        guard chunks.count <= RemoteImageAssembler.maxChunks else { return }
+        for (index, chunk) in chunks.enumerated() {
+            send(.imageChunk(id: id, index: index, count: chunks.count, bytes: chunk))
+        }
+    }
+
     /// Asks the Mac for the history rows older than row `before`.
     public func requestHistory(before: Int) {
         guard attachedPaneId != nil else { return }
@@ -544,7 +556,7 @@ public final class HostSession: ObservableObject {
         case .historyPage(let before, let start, let text):
             guard attachedPaneId != nil else { return }
             onHistoryPage?(before, start, text)
-        case .list, .attach, .detach, .input, .resize, .newTab, .unlock, .historyRequest:
+        case .list, .attach, .detach, .input, .resize, .newTab, .unlock, .historyRequest, .imageChunk:
             break // client-only: we send these, we never receive them
         }
     }

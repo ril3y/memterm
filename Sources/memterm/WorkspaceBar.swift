@@ -417,6 +417,37 @@ final class WorkspaceBarView: NSVisualEffectView {
             .map { $0.convert($0.bounds, to: self).maxX }.max() ?? 0
     }
 
+    // MARK: Drag to reorder (founder ask 2026-12-07)
+
+    private var chipViews: [WorkspaceChipView] {
+        stack.arrangedSubviews.compactMap { $0 as? WorkspaceChipView }
+    }
+
+    /// Live preview: the dragged chip moves to the slot under the pointer.
+    func dragChip(_ chip: WorkspaceChipView, toWindowPoint windowPoint: NSPoint) {
+        let visible = chipViews.filter { !$0.isHidden }
+        guard let from = visible.firstIndex(of: chip) else { return }
+        let point = stack.convert(windowPoint, from: nil)
+        let vertical = position.axis == .vertical
+        // Down the sidebar y decreases (unflipped), so negate it to keep
+        // "further along" increasing.
+        let along: (NSRect) -> Double = { vertical ? -Double($0.midY) : Double($0.midX) }
+        let to = WorkspaceReorder.targetIndex(midpoints: visible.map { along($0.frame) },
+                                              pointer: vertical ? -Double(point.y) : Double(point.x),
+                                              dragged: from)
+        guard to != from, visible.indices.contains(to) else { return }
+        let anchor = visible[to]
+        stack.removeArrangedSubview(chip)
+        guard let anchorIndex = stack.arrangedSubviews.firstIndex(of: anchor) else { return }
+        stack.insertArrangedSubview(chip, at: to > from ? anchorIndex + 1 : anchorIndex)
+        relayoutChips(force: true)
+    }
+
+    /// The drop: the bar's new order becomes the switcher's.
+    func endChipDrag() {
+        app.reorderWorkspaces(visibleInNewOrder: chipViews.map(\.workspaceId))
+    }
+
     func beginRename(workspaceId: String) {
         chipsById[workspaceId]?.beginRename()
     }
@@ -981,15 +1012,52 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
         return hit == nil ? nil : self
     }
 
+    /// Drag to reorder (founder ask 2026-12-07): where the press began, and
+    /// whether it has moved far enough to be a drag rather than a click.
+    private var pressPoint: NSPoint?
+    private var dragging = false
+
+    private var bar: WorkspaceBarView? {
+        var view = superview
+        while let current = view, !(current is WorkspaceBarView) { view = current.superview }
+        return view as? WorkspaceBarView
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard editor == nil else { super.mouseDown(with: event); return }
         if event.clickCount >= 2 {
             // Rename is DOUBLE-CLICK ONLY (founder polish 2026-09-01).
             // (A double-click on an inactive chip switches on click 1, so
             // click 2 arrives with the chip already active — same path.)
+            pressPoint = nil
             beginRename()
             return
         }
+        // A click switches on release, so a press that turns into a drag
+        // reorders instead.
+        pressPoint = event.locationInWindow
+        dragging = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = pressPoint, editor == nil else { return }
+        let point = event.locationInWindow
+        if !dragging, hypot(point.x - start.x, point.y - start.y) > 4 { dragging = true }
+        if dragging { bar?.dragChip(self, toWindowPoint: point) }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard pressPoint != nil else { return }
+        pressPoint = nil
+        if dragging {
+            dragging = false
+            bar?.endChipDrag()
+            return
+        }
+        click()
+    }
+
+    private func click() {
         // Single click on the active chip: no-op — it is already active, and
         // a single click must never start a rename.
         if isActive { return }

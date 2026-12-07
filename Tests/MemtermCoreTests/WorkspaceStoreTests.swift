@@ -158,6 +158,41 @@ final class WorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(renamed[1].color, "#ff5f57")
     }
 
+    /// Founder ask 2026-12-07: workspaces reorder by dragging their chips.
+    func testReorderingWorkspacesPersistsAcrossReopen() {
+        let store = StateStore(url: dbURL)
+        store.createWorkspace(id: "wsB", name: "B", color: "#0a84ff")
+        store.createWorkspace(id: "wsC", name: "C", color: "#28c840")
+        store.barrier()
+        let defaultId = store.listWorkspaces()[0].id
+        store.reorderWorkspaces(["wsC", defaultId, "wsB"])
+        store.barrier()
+        XCTAssertEqual(store.listWorkspaces().map(\.name), ["C", "Default", "B"])
+        // An id it does not list keeps its place after the listed ones.
+        store.createWorkspace(id: "wsD", name: "D", color: "#28c840")
+        store.barrier()
+        store.reorderWorkspaces(["wsB", "wsC"])
+        store.barrier()
+        XCTAssertEqual(store.listWorkspaces().map(\.name), ["B", "C", "Default", "D"])
+        let reopened = StateStore(url: dbURL)
+        XCTAssertEqual(reopened.listWorkspaces().map(\.name), ["B", "C", "Default", "D"])
+    }
+
+    func testWorkspaceDragTargetFollowsThePointer() {
+        // Three chips centred at 10, 30, 50.
+        let mids: [Double] = [10, 30, 50]
+        XCTAssertEqual(WorkspaceReorder.targetIndex(midpoints: mids, pointer: 55, dragged: 0), 2)
+        XCTAssertEqual(WorkspaceReorder.targetIndex(midpoints: mids, pointer: 31, dragged: 0), 1)
+        XCTAssertEqual(WorkspaceReorder.targetIndex(midpoints: mids, pointer: 25, dragged: 0), 0)
+        XCTAssertEqual(WorkspaceReorder.targetIndex(midpoints: mids, pointer: 0, dragged: 2), 0)
+        XCTAssertEqual(WorkspaceReorder.targetIndex(midpoints: mids, pointer: 29, dragged: 2), 1)
+        XCTAssertEqual(WorkspaceReorder.moved(["a", "b", "c"], from: 0, to: 2), ["b", "c", "a"])
+        XCTAssertEqual(WorkspaceReorder.moved(["a", "b", "c"], from: 2, to: 0), ["c", "a", "b"])
+        // Workspaces hidden from the bar (parked) keep their slots.
+        XCTAssertEqual(WorkspaceReorder.merge(all: ["a", "p", "b", "c"], visibleInNewOrder: ["c", "a", "b"]),
+                       ["c", "p", "a", "b"])
+    }
+
     // MARK: Forget (FR-50/57)
 
     func testForgetWorkspacePurgesRowsAndScrollbackFiles() throws {

@@ -118,3 +118,49 @@ public enum RemoteHistoryPage {
         return (before - kept.count, kept.reversed())
     }
 }
+
+/// Reassembles an image a viewer pasted (2026-12-07). Each chunk fits one
+/// relay frame; only a whole PNG or JPEG within the size cap comes out, and
+/// a finished or abandoned image is forgotten.
+public struct RemoteImageAssembler {
+    /// Raw bytes per chunk: base64 twice plus JSON stays under 1 MiB.
+    public static let chunkBytes = 384 * 1024
+    public static let maxChunks = 64
+
+    public struct Image: Equatable {
+        public let data: Data
+        public let fileExtension: String
+    }
+
+    private let maxBytes: Int
+    private var pending: [String: (count: Int, parts: [Int: Data], size: Int)] = [:]
+
+    public init(maxBytes: Int = 24 * 1024 * 1024) {
+        self.maxBytes = maxBytes
+    }
+
+    public mutating func add(id: String, index: Int, count: Int, bytes: Data) -> Image? {
+        guard count > 0, count <= Self.maxChunks, (0..<count).contains(index),
+              bytes.count <= Self.chunkBytes else { return nil }
+        // One image at a time per viewer: a new id drops an abandoned one.
+        if pending[id] == nil { pending = [:] }
+        var entry = pending[id] ?? (count, [:], 0)
+        guard entry.count == count else { pending[id] = nil; return nil }
+        if entry.parts[index] == nil {
+            entry.parts[index] = bytes
+            entry.size += bytes.count
+        }
+        guard entry.size <= maxBytes else { pending[id] = nil; return nil }
+        guard entry.parts.count == count else { pending[id] = entry; return nil }
+        pending[id] = nil
+        let data = (0..<count).reduce(into: Data()) { $0.append(entry.parts[$1] ?? Data()) }
+        if data.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return Image(data: data, fileExtension: "png") }
+        if data.starts(with: [0xFF, 0xD8, 0xFF]) { return Image(data: data, fileExtension: "jpg") }
+        return nil
+    }
+
+    /// Splits an image for sending.
+    public static func chunks(of data: Data) -> [Data] {
+        stride(from: 0, to: data.count, by: chunkBytes).map { data.subdata(in: $0..<min($0 + chunkBytes, data.count)) }
+    }
+}

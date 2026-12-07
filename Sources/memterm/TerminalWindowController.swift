@@ -91,7 +91,8 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     /// Connection…). Mutually exclusive with restoredTab/initialCwd.
     init(app: MemtermAppDelegate, workspaceId: String = StateStore.defaultWorkspaceId,
          restoredTab: TabRestore? = nil,
-         initialCwd: String? = nil, initialSerial: SerialPaneView.Setup? = nil) {
+         initialCwd: String? = nil, initialSerial: SerialPaneView.Setup? = nil,
+         initialHost: HostConnection? = nil) {
         self.app = app
         self.workspaceId = workspaceId
         super.init()
@@ -114,6 +115,8 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         } else if let initialSerial {
             root = makeSerialPane(frame: contentFrame, setup: initialSerial,
                                   connectNow: true)
+        } else if let initialHost {
+            root = makeHostPane(frame: contentFrame, connection: initialHost)
         } else {
             // A vanished inherited cwd falls back like a restore would —
             // never a broken pane (FR-25 spirit).
@@ -512,6 +515,19 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         let pane = constructPane(frame: frame)
         pane.lastKnownCwd = cwd ?? FileManager.default.homeDirectoryForCurrentUser.path
         startShell(in: pane, cwd: cwd)
+        return pane
+    }
+
+    /// A Hosts pane: `ssh` on the host's shared memterm connection. It
+    /// starts no local shell; the person logs in (if needed) right here.
+    private func makeHostPane(frame: NSRect, connection: HostConnection) -> PaneView {
+        let pane = constructPane(frame: frame)
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        pane.hostConnection = connection
+        pane.lastKnownCwd = home
+        pane.shellPath = "/usr/bin/ssh"
+        pane.startProcess(executable: "/usr/bin/ssh", args: connection.paneArguments(),
+                          environment: nil, execName: "ssh", currentDirectory: home)
         return pane
     }
 
@@ -960,8 +976,9 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         // Kernel-truth cwd first (works without shell integration), OSC 7 as
         // the fallback for a pane the 2 s poll hasn't visited yet.
         let inherited = pane.lastKnownCwd ?? pane.currentLocalDirectory
-        let newPane = makePane(frame: oldFrame,
-                               cwd: inherited.map { CwdFallback.resolve($0).path })
+        // Splitting a Hosts pane opens another pane on the same host.
+        let newPane = pane.hostConnection.map { makeHostPane(frame: oldFrame, connection: $0) }
+            ?? makePane(frame: oldFrame, cwd: inherited.map { CwdFallback.resolve($0).path })
         let split = ThemedSplitView(frame: oldFrame)
         split.themeDividerColor = ThemedSplitView.resolvedDividerColor(app.config)
         split.isVertical = vertical  // vertical divider = panes side by side

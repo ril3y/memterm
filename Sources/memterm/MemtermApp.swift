@@ -1117,6 +1117,20 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         return controller
     }
 
+    /// Adds a freshly built tab to the key host (or a new window), like ⌘T.
+    func adoptNewTab(_ controller: TerminalWindowController) {
+        controllers.append(controller)
+        if let host = keyHost() {
+            host.attach(controller, select: true)
+        } else {
+            let fresh = makeHost(frame: nil)
+            fresh.attach(controller, select: true)
+            fresh.showWindow(nil)
+        }
+        memory?.scheduleTopologySave()
+        refreshWorkspaceChips()
+    }
+
     /// View ▸ Hex View (⌘⇧X) — the per-pane hex lens; serial panes only.
     @objc func toggleHexView(_ sender: Any?) {
         guard let serial = keyController()?.currentPane() as? SerialPaneView else {

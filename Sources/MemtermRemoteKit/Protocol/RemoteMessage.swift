@@ -24,6 +24,9 @@ public enum RemoteMessage: Equatable {
     /// Mac → viewer: rows `start..<before` as plain text (empty when there
     /// is nothing older; `start == before` then).
     case historyPage(before: Int, start: Int, text: String)
+    /// Viewer → Mac: one piece of an image to paste into the attached pane
+    /// (`RemoteImageAssembler` puts them back together).
+    case imageChunk(id: String, index: Int, count: Int, bytes: Data)
     case output(Data)
     case treeChanged
     case refused(reason: String)
@@ -47,6 +50,7 @@ public enum RemoteMessage: Equatable {
         case .resized: return "resized"
         case .historyRequest: return "history-request"
         case .historyPage: return "history-page"
+        case .imageChunk: return "image-chunk"
         }
     }
 
@@ -63,6 +67,9 @@ public enum RemoteMessage: Equatable {
         var historyStart: Int?
         var before: Int?
         var start: Int?
+        var imageId: String?
+        var index: Int?
+        var count: Int?
         var b: Data?
         var cols: Int?
         var rows: Int?
@@ -126,6 +133,12 @@ public enum RemoteMessage: Equatable {
             var request = Wire(t: "history-request")
             request.before = before
             wire = request
+        case .imageChunk(let id, let index, let count, let bytes):
+            var chunk = Wire(t: "image-chunk", b: bytes)
+            chunk.imageId = id
+            chunk.index = index
+            chunk.count = count
+            wire = chunk
         case .historyPage(let before, let start, let text):
             var page = Wire(t: "history-page")
             page.before = before
@@ -186,6 +199,10 @@ public enum RemoteMessage: Equatable {
         case "history-request":
             guard let before = wire.before else { return nil }
             return .historyRequest(before: before)
+        case "image-chunk":
+            guard let id = wire.imageId, let index = wire.index, let count = wire.count, let b = wire.b,
+                  count > 0, count <= RemoteImageAssembler.maxChunks, (0..<count).contains(index) else { return nil }
+            return .imageChunk(id: id, index: index, count: count, bytes: b)
         case "history-page":
             guard let before = wire.before, let start = wire.start, let text = wire.history,
                   start <= before else { return nil }

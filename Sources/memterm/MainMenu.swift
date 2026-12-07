@@ -68,6 +68,9 @@ func buildMainMenu(for app: MemtermAppDelegate) -> NSMenu {
     add("New Serial Connection…", to: shellMenu,
         #selector(MemtermAppDelegate.newSerialConnection(_:)), "k",
         modifiers: [.command, .shift], target: app)
+    // Hosts (2026-12-07 slice): a tab on a memterm-owned SSH connection.
+    add("New Hosts Tab…", to: shellMenu,
+        #selector(MemtermAppDelegate.newHostsTab(_:)), "", modifiers: [], target: app)
     shellMenu.addItem(.separator())
     add("Split Right", to: shellMenu, #selector(MemtermAppDelegate.splitRight(_:)), "d",
         target: app)

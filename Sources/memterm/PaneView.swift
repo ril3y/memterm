@@ -56,6 +56,8 @@ class PaneView: LocalProcessTerminalView {
     var restoredDividerCount = 0
     /// Shell executable this pane spawned; restored panes respawn the same one.
     var shellPath: String?
+    /// Set on a Hosts pane: the host's shared SSH connection (2026-12-07).
+    var hostConnection: HostConnection?
     /// Set by the host controller: pty output arrived (tab activity
     /// indicator). Fired from dataReceived on the main thread; the controller
     /// coalesces, so this stays cheap per chunk.
@@ -320,6 +322,117 @@ class PaneView: LocalProcessTerminalView {
             return
         }
         super.otherMouseDown(with: event)
+    }
+
+    // MARK: - Pasting images and files (founder ask 2026-12-07)
+
+    private static var pastedImageCounter = 0
+
+    /// Claude Code and Codex attach an image whose path is pasted, so an
+    /// image on the clipboard is saved and its path pasted, and files copied
+    /// in Finder paste their paths. Text pastes exactly as before.
+    override func paste(_ sender: Any) {
+        let board = NSPasteboard.general
+        let urls = (board.readObjects(forClasses: [NSURL.self],
+                                      options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        let hasText = board.string(forType: .string) != nil
+        let hasImage = board.canReadObject(forClasses: [NSImage.self], options: nil)
+        switch ImagePaste.classify(hasText: hasText, fileURLs: urls, hasImage: hasImage) {
+        case .text:
+            super.paste(sender)
+        case .paths:
+            pasteFiles(urls.filter(\.isFileURL).map(\.path))
+        case .image:
+            guard let path = Self.savePastedImage(from: board) else { NSSound.beep(); return }
+            pasteFiles([path])
+        }
+    }
+
+    /// Pastes files as paths: here, their local paths; on a Hosts pane, the
+    /// paths of copies made on the host (a local path means nothing there).
+    func pasteFiles(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        if let connection = hostConnection {
+            upload(paths, over: connection)
+        } else {
+            pasteAsTyped(paths.map(ImagePaste.escapePath).joined(separator: " "))
+        }
+    }
+
+    /// Hosts pane: copies each file into the host's store over the shared
+    /// connection, then pastes the paths there. It never opens a new
+    /// connection or prompts; if the connection is gone, it beeps.
+    private func upload(_ paths: [String], over connection: HostConnection) {
+        let limit = 64 * 1024 * 1024
+        Task.detached(priority: .userInitiated) {
+            var remote: [String] = []
+            for path in paths {
+                let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
+                guard size > 0, size <= limit else { continue }
+                if let copied = Self.runUpload(path: path, connection: connection) { remote.append(copied) }
+            }
+            let pasted = remote
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if pasted.isEmpty { NSSound.beep(); return }
+                self.pasteAsTyped(pasted.map(ImagePaste.escapePath).joined(separator: " "))
+            }
+        }
+    }
+
+    nonisolated private static func runUpload(path: String, connection: HostConnection) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.arguments = connection.uploadArguments(fileName: ImagePaste.remoteFileName(forLocalPath: path))
+        guard let input = FileHandle(forReadingAtPath: path) else { return nil }
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        do { try process.run() } catch { return nil }
+        if done.wait(timeout: .now() + 60) == .timedOut { process.terminate(); return nil }
+        guard process.terminationStatus == 0 else { return nil }
+        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.hasPrefix("/") && !text.contains("\n") ? text : nil
+    }
+
+    /// A paste the program sees as one (bracketed when it asked for that).
+    func pasteAsTyped(_ text: String) {
+        send(data: ArraySlice(ImagePaste.payload(text, bracketed: getTerminal().bracketedPasteMode)))
+    }
+
+    /// Writes the clipboard's image as a PNG in a private temporary folder
+    /// (no spaces in the path; the system clears it after a few days unused).
+    static func savePastedImage(from board: NSPasteboard) -> String? {
+        var png = board.data(forType: .png)
+        if png == nil, let image = NSImage(pasteboard: board), let tiff = image.tiffRepresentation,
+           let bitmap = NSBitmapImageRep(data: tiff) {
+            png = bitmap.representation(using: .png, properties: [:])
+        }
+        guard let png else { return nil }
+        return saveImageData(png, fileExtension: "png")
+    }
+
+    /// Saves image bytes in the private paste folder; returns the path.
+    static func saveImageData(_ data: Data, fileExtension: String) -> String? {
+        let manager = FileManager.default
+        let folder = manager.temporaryDirectory.appendingPathComponent("memterm-pasted", isDirectory: true)
+        do {
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+            pastedImageCounter += 1
+            let name = (ImagePaste.fileName(date: Date(), counter: pastedImageCounter) as NSString)
+                .deletingPathExtension + "." + fileExtension
+            let file = folder.appendingPathComponent(name)
+            try data.write(to: file, options: .atomic)
+            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            return file.path
+        } catch {
+            return nil
+        }
     }
 
     // MARK: - Remote attach (Task 8)

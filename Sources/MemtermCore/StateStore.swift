@@ -687,6 +687,27 @@ public final class StateStore {
         return id
     }
 
+    /// Puts the listed workspaces first, in that order (a drag in the
+    /// switcher); any not listed keep their relative order after them.
+    public func reorderWorkspaces(_ ids: [String]) {
+        writer.async { [self] in
+            var current: [String] = []
+            query("SELECT id FROM workspaces ORDER BY ord", []) { stmt in
+                if let id = column(stmt, 0) { current.append(id) }
+            }
+            let listed = ids.filter(current.contains)
+            let order = listed + current.filter { !listed.contains($0) }
+            inTransaction {
+                for (index, id) in order.enumerated()
+                where run("UPDATE workspaces SET ord = ? WHERE id = ?", [.int(index), .text(id)]) != SQLITE_OK {
+                    return false
+                }
+                return true
+            }
+        }
+        invalidateWorkspaceCache()
+    }
+
     public func renameWorkspace(_ id: String, name: String) {
         writer.async { [self] in
             run("UPDATE workspaces SET name = ? WHERE id = ?", [.text(name), .text(id)])

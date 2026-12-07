@@ -71,6 +71,17 @@ extension RemoteHost {
             }
             send(stream.historyPage(before: before), to: session.deviceId)
 
+        case .imageChunk(let id, let index, let count, let bytes):
+            // Pasted from the phone: typed into the attached pane as a path
+            // (never submitted), exactly like an image pasted on the Mac.
+            guard let paneId = session.attachedPaneId, let stream = streams[paneId] else {
+                send(.refused(reason: "unknown-pane"), to: session.deviceId)
+                return
+            }
+            if let image = session.image.add(id: id, index: index, count: count, bytes: bytes) {
+                stream.pasteImage(image.data, fileExtension: image.fileExtension)
+            }
+
         case .tree, .screen, .output, .treeChanged, .refused, .resized, .historyPage:
             // Host→client messages. A client sending one is confused or
             // hostile; either way there is nothing to do with it.
