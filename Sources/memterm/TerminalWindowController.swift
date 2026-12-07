@@ -988,7 +988,8 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     func currentPane() -> PaneView? {
         if let pane = window?.firstResponder as? PaneView,
            allPanes().contains(where: { $0 === pane }) { return pane }
-        if let pane = focusedPane { return pane }
+        // A cached focus must still be ours (a pane can move to another tab).
+        if let pane = focusedPane, allPanes().contains(where: { $0 === pane }) { return pane }
         return allPanes().first
     }
 

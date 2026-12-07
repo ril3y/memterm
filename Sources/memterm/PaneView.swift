@@ -71,11 +71,13 @@ class PaneView: LocalProcessTerminalView {
     /// A Reopen's temporary tab, while it exists: a second click does nothing.
     weak var hostsReopenLogin: TerminalWindowController?
     private var replaceOriginalChip: HostsOfferChip?
+    private var replaceOriginalAction: (label: String, action: () -> Void)?
 
     /// On a Reopen's temporary pane: the person confirms the new session
     /// works, and it replaces the original pane.
     func showReplaceOriginal(label: String, action: @escaping () -> Void) {
         hideReplaceOriginal()
+        replaceOriginalAction = (label, action)
         let chip = HostsOfferChip(title: "Replace the original pane", symbol: "arrow.left.arrow.right",
                                   tooltip: "Once you're logged in to \(label): this session takes the original pane's place, "
                                       + "and the original moves to an \"Original SSH\" tab.")
@@ -93,6 +95,12 @@ class PaneView: LocalProcessTerminalView {
     func hideReplaceOriginal() {
         replaceOriginalChip?.removeFromSuperview()
         replaceOriginalChip = nil
+    }
+
+    /// Brings back a dismissed Replace button (Reopen clicked again).
+    func restoreReplaceOriginal() {
+        guard replaceOriginalChip == nil, let saved = replaceOriginalAction else { return }
+        showReplaceOriginal(label: saved.label, action: saved.action)
     }
 
     /// Read now, not from the last poll: the pane's true foreground job (never

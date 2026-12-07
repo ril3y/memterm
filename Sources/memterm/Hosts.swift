@@ -189,7 +189,12 @@ extension MemtermAppDelegate {
     /// memterm can't yet prove on its own that the new channel reached a
     /// shell (the helper's per-pane receipt will), so the person confirms.
     func reopenAsHostsTab(_ endpoint: HostEndpoint, from source: PaneView, sourceIdentity: String) {
-        if let pending = source.hostsReopenLogin, controllers.contains(where: { $0 === pending }) { return }
+        // Already pending: go to that tab and bring its Replace button back.
+        if let pending = source.hostsReopenLogin, controllers.contains(where: { $0 === pending }) {
+            pending.host?.select(pending, revealing: true)
+            pending.allPanes().first?.restoreReplaceOriginal()
+            return
+        }
         guard let enrollment = enrollment(for: endpoint),
               let connection = hostConnection(for: enrollment),
               let host = hosts.first(where: { $0.tab(containing: source) != nil }),
@@ -216,6 +221,20 @@ extension MemtermAppDelegate {
     }
 
     private func commitReopen(_ job: ReopenJob, pane: PaneView, loginTab: TerminalWindowController, source: PaneView) {
+        // A split temporary tab: moving one pane out of it is declined, so
+        // every session stays exactly where it is (Codex review 5).
+        if loginTab.allPanes().count != 1 {
+            let alert = NSAlert()
+            alert.messageText = "Close the extra panes first"
+            alert.informativeText = "This tab has been split. Close the other panes in it, then click Replace again."
+            if let window = loginTab.window { alert.beginSheetModal(for: window) } else { alert.runModal() }
+            return
+        }
+        // At a "press Enter to reconnect" prompt there is no session to move.
+        guard pane.hostSessionIdentity() != nil else {
+            NSSound.beep()
+            return
+        }
         let live = source.liveHostsOfferCandidate()
         guard pane.process?.running == true, loginTab.allPanes().contains(where: { $0 === pane }),
               live?.identity == job.sourceIdentity, live?.endpoint == job.endpoint,
@@ -232,12 +251,25 @@ extension MemtermAppDelegate {
         guard tab.swap(source, with: pane) else { NSSound.beep(); return }
         // The temporary tab only goes if moving its pane emptied it (the
         // person may have split it meanwhile).
-        if loginTab.allPanes().isEmpty { discardEmptyTab(loginTab) }
+        discardEmptyTab(loginTab)
         source.hostsReopenLogin = nil
         let original = TerminalWindowController(app: self, workspaceId: tab.workspaceId, adoptedPane: source)
         original.customTitle = "Original SSH"
         adoptTab(original, into: host, after: tab)
         host.select(tab, revealing: true)
+        // Founder 2026-12-07: two tabs to one host is clutter. Offer to close
+        // the original (never silently: something may still run in it).
+        let alert = NSAlert()
+        alert.messageText = "Close the original \(job.enrollment.label) session?"
+        alert.informativeText = "Anything still running in it will stop. Its scrollback stays in Timeline like any closed tab."
+        alert.addButton(withTitle: "Close It")
+        alert.addButton(withTitle: "Keep It in a Tab")
+        let decide: (NSApplication.ModalResponse) -> Void = { [weak original, weak source] response in
+            guard response == .alertFirstButtonReturn, let original, let source,
+                  original.allPanes().contains(where: { $0 === source }) else { return }
+            original.close(pane: source)
+        }
+        if let window = tab.window { alert.beginSheetModal(for: window, completionHandler: decide) } else { decide(alert.runModal()) }
     }
 
     nonisolated static func connectionAnswers(_ connection: HostConnection) -> Bool {
