@@ -87,10 +87,17 @@ final class BoundedProcessTests: XCTestCase {
 
     /// Ownership gone (ECHILD): never a numeric TERM or KILL.
     func testLostOwnershipSendsNoSignal() {
-        BoundedProcess.Hooks.wait = { _, _, _ in errno = ECHILD; return -1 }
+        // Reaps the real (short-lived) child first, then reports ECHILD, so
+        // the fixture leaves no zombie behind.
+        BoundedProcess.Hooks.wait = { pid, _, _ in
+            var real: Int32 = 0
+            _ = waitpid(pid, &real, 0)
+            errno = ECHILD
+            return -1
+        }
         var signals: [Int32] = []
         BoundedProcess.Hooks.signal = { _, sig in signals.append(sig); return 0 }
-        let outcome = sh("sleep 2", deadline: 0.5)
+        let outcome = sh("exit 0", deadline: 0.5)
         XCTAssertTrue(outcome.ownershipLost)
         XCTAssertEqual(signals, [], "no signal once the child isn't ours")
         XCTAssertFalse(outcome.succeeded)
