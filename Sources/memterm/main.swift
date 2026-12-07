@@ -17,6 +17,13 @@ if arguments.first == "agent" {
     exit(AgentCLI.run(Array(arguments.dropFirst())))
 }
 
+// Hosts login election (Codex review 2026-12-07): take the host's lock and
+// become the command, keeping the locked descriptor open, so the lock lives
+// exactly as long as the login it guards (the dialing ssh holds it).
+if arguments.first == "--hosts-lock" {
+    exit(HostsLockCommand.run(Array(arguments.dropFirst())))
+}
+
 if arguments.contains("--bench") {
     runBench()
     exit(0)

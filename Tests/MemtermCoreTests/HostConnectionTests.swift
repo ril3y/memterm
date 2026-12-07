@@ -4,6 +4,15 @@ import XCTest
 /// Hosts tabs (2026-12-07 slice): one memterm-owned SSH connection per
 /// enrolled host, which panes and helper jobs (image paste) share.
 final class HostConnectionTests: XCTestCase {
+    /// The real lock helper: the memterm binary `swift build` produced.
+    static let memtermBinary = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/debug/memterm").path
+    static var lockCommand: [String] { [memtermBinary, "--hosts-lock"] }
+
+    override func setUpWithError() throws {
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: Self.memtermBinary), "build memterm first")
+    }
+
     private func row(user: String = "root", host: String = "192.168.1.113", port: Int = 22,
                      alias: String? = nil, root: String = "~/.memterm") -> HostEnrollmentRow {
         HostEnrollmentRow(id: "E1", label: "nas", user: user, hostname: host, port: port, sshAlias: alias,
@@ -188,7 +197,7 @@ final class HostConnectionTests: XCTestCase {
         lastConnection = connection
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = connection.paneWrapperArguments(waitFirst: waitFirst, wakeDirectory: wake.path, sshPath: fake)
+        process.arguments = connection.paneWrapperArguments(waitFirst: waitFirst, wakeDirectory: wake.path, sshPath: fake, lockCommand: Self.lockCommand)
         let stdin = Pipe(), stdout = Pipe()
         process.standardInput = stdin
         process.standardOutput = stdout
@@ -378,7 +387,7 @@ final class HostConnectionTests: XCTestCase {
             try FileManager.default.createDirectory(at: wake, withIntermediateDirectories: true)
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = connection.paneWrapperArguments(waitFirst: false, wakeDirectory: wake.path, sshPath: fake)
+            process.arguments = connection.paneWrapperArguments(waitFirst: false, wakeDirectory: wake.path, sshPath: fake, lockCommand: Self.lockCommand)
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = FileHandle.nullDevice
             processes.append(process)
@@ -390,8 +399,8 @@ final class HostConnectionTests: XCTestCase {
         XCTAssertEqual(text.components(separatedBy: "dial").count - 1, 2, "each logged in, one after the other")
         // The kernel lock is free again (the file itself stays, by design).
         let probe = Process()
-        probe.executableURL = URL(fileURLWithPath: "/usr/bin/lockf")
-        probe.arguments = ["-k", "-t", "0", connection.controlPath + ".lock", "true"]
+        probe.executableURL = URL(fileURLWithPath: Self.memtermBinary)
+        probe.arguments = ["--hosts-lock", connection.controlPath + ".lock", "/usr/bin/true"]
         try probe.run()
         probe.waitUntilExit()
         XCTAssertEqual(probe.terminationStatus, 0, "lock released")
@@ -430,8 +439,8 @@ final class HostConnectionTests: XCTestCase {
         let run = try runWrapper(waitFirst: true, sshExits: [0], input: "\n") { wake in
             let lock = wake.deletingLastPathComponent().appendingPathComponent("sock").path + ".lock"
             let holder = Process()
-            holder.executableURL = URL(fileURLWithPath: "/usr/bin/lockf")
-            holder.arguments = ["-k", "-t", "0", lock, "sleep", "30"]
+            holder.executableURL = URL(fileURLWithPath: Self.memtermBinary)
+            holder.arguments = ["--hosts-lock", lock, "/bin/sleep", "30"]
             try holder.run()
             Thread.sleep(forTimeInterval: 0.3)
             kill(holder.processIdentifier, SIGKILL)  // dies holding it
@@ -449,7 +458,7 @@ final class HostConnectionTests: XCTestCase {
         let connection = HostConnection(enrollment: row(), controlPath: "/nonexistent/memterm/sock")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = connection.paneWrapperArguments(waitFirst: false, wakeDirectory: dir.path, sshPath: "/usr/bin/false")
+        process.arguments = connection.paneWrapperArguments(waitFirst: false, wakeDirectory: dir.path, sshPath: "/usr/bin/false", lockCommand: Self.lockCommand)
         let out = Pipe()
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = out
@@ -507,51 +516,51 @@ final class HostConnectionTests: XCTestCase {
         XCTAssertTrue(run.paths[0].hasSuffix("sock-0a1b2c3d4e5f6a7b"), run.paths.joined(separator: ","))
     }
 
-    /// The lock holder dies while its login is still going: that login is
-    /// stopped, so it can't run beside the next one.
-    func testALoginWhoseLockHolderDiesIsStopped() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-orphan-\(UUID().uuidString)")
-        let wake = dir.appendingPathComponent("wake")
-        try FileManager.default.createDirectory(at: wake, withIntermediateDirectories: true)
+    /// The first login's wrapper is killed while it is still logging in:
+    /// its ssh keeps the lock, so the second waits until that login ends.
+    /// Start and end of each login are recorded; they never overlap.
+    func testALoginKeepsTheLockEvenIfItsWrapperDies() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-own-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let log = dir.appendingPathComponent("log").path
         let fake = dir.appendingPathComponent("ssh").path
         try """
         #!/bin/sh
         case "$*" in *"-O check"*) exit 1;; esac
-        trap 'echo stopped >> \(log); exit 1' TERM
-        echo dialing >> '\(log)'
-        i=0; while [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+        mkdir '\(dir.path)/dialing' 2>/dev/null || echo OVERLAP >> '\(log)'
+        echo "start $PPID" >> '\(log)'
+        sleep 2
+        echo end >> '\(log)'
+        rmdir '\(dir.path)/dialing'
+        exit 0
         """.write(toFile: fake, atomically: true, encoding: .utf8)
         chmod(fake, 0o755)
         let connection = HostConnection(enrollment: row(), controlPath: dir.appendingPathComponent("sock").path)
-        let wrapper = Process()
-        wrapper.executableURL = URL(fileURLWithPath: "/bin/sh")
-        wrapper.arguments = connection.paneWrapperArguments(waitFirst: false, wakeDirectory: wake.path, sshPath: fake)
-        wrapper.standardInput = FileHandle.nullDevice
-        wrapper.standardOutput = FileHandle.nullDevice
-        try wrapper.run()
-        defer { wrapper.terminate() }
-        // Wait for the login to start, then kill the lock holder (lockf).
-        for _ in 0..<50 where !((try? String(contentsOfFile: log, encoding: .utf8))?.contains("dialing") ?? false) {
-            Thread.sleep(forTimeInterval: 0.1)
+        func wrapper(_ n: Int) throws -> Process {
+            let wake = dir.appendingPathComponent("wake\(n)")
+            try FileManager.default.createDirectory(at: wake, withIntermediateDirectories: true)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = connection.paneWrapperArguments(waitFirst: false, wakeDirectory: wake.path,
+                                                                sshPath: fake, lockCommand: Self.lockCommand)
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            return process
         }
-        let pgrep = Process()
-        pgrep.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        pgrep.arguments = ["-P", String(wrapper.processIdentifier), "lockf"]
-        let out = Pipe()
-        pgrep.standardOutput = out
-        try pgrep.run()
-        pgrep.waitUntilExit()
-        let holder = try XCTUnwrap(Int32(String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)))
-        kill(holder, SIGKILL)
-        var stopped = false
-        for _ in 0..<40 {
-            if (try? String(contentsOfFile: log, encoding: .utf8))?.contains("stopped") == true { stopped = true; break }
-            Thread.sleep(forTimeInterval: 0.1)
+        let first = try wrapper(0)
+        try first.run()
+        for _ in 0..<50 where !((try? String(contentsOfFile: log, encoding: .utf8))?.contains("start") ?? false) {
+            Thread.sleep(forTimeInterval: 0.05)
         }
-        XCTAssertTrue(stopped, "the orphaned login was stopped")
+        kill(first.processIdentifier, SIGKILL)  // its wrapper dies mid-login
+        let second = try wrapper(1)
+        try second.run()
+        second.waitUntilExit()
+        let text = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
+        XCTAssertFalse(text.contains("OVERLAP"), text)
+        let events = text.split(separator: "\n").map { $0.hasPrefix("start") ? "start" : String($0) }
+        XCTAssertEqual(events, ["start", "end", "start", "end"], text)
     }
 
     /// A valid selector behind a symlink is refused by both readers.

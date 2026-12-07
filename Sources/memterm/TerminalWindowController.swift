@@ -576,7 +576,9 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         // write to, so only the person's Return wakes it.
         pane.startProcess(executable: "/bin/sh",
                           args: connection.paneWrapperArguments(waitFirst: restoredId != nil,
-                                                                wakeDirectory: wake ?? "/nonexistent/memterm-wake"),
+                                                                wakeDirectory: wake ?? "/nonexistent/memterm-wake",
+                                                                lockCommand: [Bundle.main.executablePath ?? CommandLine.arguments[0],
+                                                                              "--hosts-lock"]),
                           environment: nil, execName: "sh", currentDirectory: home)
         return pane
     }

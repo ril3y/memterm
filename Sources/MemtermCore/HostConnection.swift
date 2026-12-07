@@ -202,7 +202,7 @@ public struct HostConnection: Equatable, Sendable {
     /// request for exactly that attempt (`requestWake`), which says whether
     /// it logs in or joins. Nothing is ever typed into the terminal to wake it.
     public func paneWrapperArguments(waitFirst: Bool, wakeDirectory: String,
-                                     sshPath: String = "/usr/bin/ssh", lockfPath: String = "/usr/bin/lockf") -> [String] {
+                                     sshPath: String = "/usr/bin/ssh", lockCommand: [String]) -> [String] {
         // The socket is chosen per attempt: "$p" is the generation in use.
         let ssh = ([sshPath] + base).map(Self.quote).joined(separator: " ") + #" -o "ControlPath=$p""#
         let dest = "-- " + Self.quote(destination)
@@ -217,10 +217,9 @@ public struct HostConnection: Equatable, Sendable {
             // "join <id>": the exact generation that answered.
             #"curgen; if answers; then echo "join $g" > "$M"; exit 0; fi"#,
             #"if ! newgen; then echo fail > "$M"; exit 0; fi"#,
-            // If the lock holder (lockf, our parent) dies, this login stops
-            // too: a watchdog ends ssh, so no second login runs beside it.
-            #"echo dial > "$M"; L=$PPID; S=$$; ( while kill -0 "$L" 2>/dev/null && kill -0 "$S" 2>/dev/null; do sleep 1; done; "#
-                + #"kill -0 "$L" 2>/dev/null || kill "$S" 2>/dev/null ) </dev/null >/dev/null 2>&1 & exec \#(leader)"#,
+            // exec keeps the locked descriptor: the dialing ssh itself holds
+            // the lock (and hands it to its shared-connection process).
+            #"echo dial > "$M"; exec \#(leader)"#,
         ].joined(separator: "; ")
         let connect = #"'\r\n[memterm] Hosts tab for %s. Press Enter to connect, or close the tab.\r\n'"#
         let reconnect = #"'\r\n[memterm] Disconnected from %s. Press Enter to reconnect, or close the tab.\r\n'"#
@@ -231,14 +230,15 @@ public struct HostConnection: Equatable, Sendable {
             // and published atomically, or the attempt is abandoned.
             Self.generationShellFunctions(controlPath: controlPath),
             "lk=\"$b.lock\"; answers() { [ -n \"$p\" ] && \(check); }",
-            // One login at a time per host, across every pane: a kernel lock
-            // (lockf) held by the elected attempt for its whole login and
-            // session, released by the kernel if it dies. The elected body
+            // One login at a time per host, across every pane: a kernel flock
+            // taken by `lockCommand` (memterm --hosts-lock) and kept by the
+            // elected attempt itself through exec, so it lasts exactly as long
+            // as the dialing ssh, whoever else dies. The elected body
             // says what it did in a marker before any ssh runs: "join" (a
             // generation answered), "fail" (couldn't publish one) or "dial".
             "elect=\(Self.quote(electedBody))",
             #"leaderturn() { w=; while :; do M="$b.elect.$$"; rm -f "$M"; "#
-                + #"M="$M" \#(Self.quote(lockfPath)) -k -t 0 "$lk" /bin/sh -c "$elect"; r=$?; m=; [ -f "$M" ] && m=$(cat "$M"); rm -f "$M"; "#
+                + #"M="$M" \#(lockCommand.map(Self.quote).joined(separator: " ")) "$lk" /bin/sh -c "$elect"; r=$?; m=; [ -f "$M" ] && m=$(cat "$M"); rm -f "$M"; "#
                 + #"if [ -z "$m" ] && [ "$r" -eq 75 ]; then curgen; if answers; then m="join $g"; else "#
                 + #"[ -n "$w" ] || { printf '\r\n[memterm] Waiting for the login in another tab...\r\n'; w=1; }; sleep 1; continue; fi; fi; "#
                 // Join exactly the generation that answered (re-derived from
