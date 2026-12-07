@@ -432,22 +432,25 @@ final class HostConnectionTests: XCTestCase {
         XCTAssertEqual(run.log, "")
     }
 
-    /// A lock left by a holder that died (kernel-released) never blocks the
-    /// next login.
-    func testALockHolderThatDiedDoesNotBlockTheNextLogin() throws {
+    /// A supervisor that died mid-login: its login (here a 2 s stand-in) is
+    /// still running, so the next pane waits for it rather than dialing
+    /// beside it, then logs in once it has ended. No signal is sent to it.
+    func testADeadSupervisorsLoginIsWaitedFor() throws {
         let start = Date()
-        let run = try runWrapper(waitFirst: true, sshExits: [0], input: "\n") { wake in
+        let run = try runWrapper(waitFirst: true, sshExits: [0], input: "\n", holdInput: 0) { wake in
             let lock = wake.deletingLastPathComponent().appendingPathComponent("sock").path + ".lock"
             let holder = Process()
             holder.executableURL = URL(fileURLWithPath: Self.memtermBinary)
-            holder.arguments = ["--hosts-lock", lock, "/bin/sleep", "30"]
+            holder.arguments = ["--hosts-lock", lock, "/bin/sleep", "2"]
             try holder.run()
             Thread.sleep(forTimeInterval: 0.3)
-            kill(holder.processIdentifier, SIGKILL)  // dies holding it
+            kill(holder.processIdentifier, SIGKILL)  // the supervisor dies; its login lives on
             holder.waitUntilExit()
         }
         XCTAssertEqual(run.log, "leader\n")
-        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
+        XCTAssertTrue(run.output.contains("Waiting for the login in another tab"), run.output)
+        XCTAssertGreaterThan(Date().timeIntervalSince(start), 1.5, "waited for the earlier login to end")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 15)
     }
 
     /// A lock path that can't be used is a visible failure, never a wait.
@@ -582,5 +585,57 @@ final class HostConnectionTests: XCTestCase {
         try process.run()
         process.waitUntilExit()
         XCTAssertEqual(String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), "")
+    }
+
+    /// Codex acceptance (real client): while a real ssh is still connecting
+    /// (a local stand-in for the network that hangs), the lock stays taken;
+    /// if its supervisor dies, the next attempt is told a login is still
+    /// running until that ssh ends. No host is contacted.
+    func testTheRealSSHKeepsTheLoginExclusive() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-real-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let lock = dir.appendingPathComponent("lock").path
+        func sshLogin(_ ready: String) -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: Self.memtermBinary)
+            process.arguments = ["--hosts-lock", lock, "/usr/bin/ssh", "-F", "/dev/null", "-o", "BatchMode=yes",
+                                 "-o", "ProxyCommand=/bin/sh -c 'touch \(ready); sleep 3'",
+                                 "-o", "ControlMaster=yes", "-o", "ControlPersist=600",
+                                 "-o", "ControlPath=\(dir.path)/s-0a1b2c3d4e5f6a7b", "-T", "memterm-test-nohost"]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            return process
+        }
+        func contend() throws -> Int32 {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: Self.memtermBinary)
+            process.arguments = ["--hosts-lock", lock, "/usr/bin/true"]
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
+        func waitFor(_ path: String) {
+            for _ in 0..<60 where !FileManager.default.fileExists(atPath: path) { Thread.sleep(forTimeInterval: 0.05) }
+        }
+        // 1. The lock is held while the real ssh is connecting.
+        let readyA = dir.appendingPathComponent("readyA").path
+        let first = sshLogin(readyA)
+        try first.run()
+        waitFor(readyA)
+        XCTAssertEqual(try contend(), 75, "another login holds the lock")
+        first.waitUntilExit()
+        XCTAssertEqual(try contend(), 0, "free once it ended")
+        // 2. Its supervisor dies mid-login: still pending until that ssh ends.
+        let readyB = dir.appendingPathComponent("readyB").path
+        let second = sshLogin(readyB)
+        try second.run()
+        waitFor(readyB)
+        kill(second.processIdentifier, SIGKILL)
+        second.waitUntilExit()
+        XCTAssertEqual(try contend(), 76, "its login is still running")
+        Thread.sleep(forTimeInterval: 3.5)
+        XCTAssertEqual(try contend(), 0, "free once that ssh ended")
     }
 }

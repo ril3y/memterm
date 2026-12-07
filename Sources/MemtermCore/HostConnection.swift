@@ -217,8 +217,8 @@ public struct HostConnection: Equatable, Sendable {
             // "join <id>": the exact generation that answered.
             #"curgen; if answers; then echo "join $g" > "$M"; exit 0; fi"#,
             #"if ! newgen; then echo fail > "$M"; exit 0; fi"#,
-            // exec keeps the locked descriptor: the dialing ssh itself holds
-            // the lock (and hands it to its shared-connection process).
+            // The supervisor (memterm --hosts-lock) holds the lock until this
+            // login exits; ssh needn't keep any descriptor.
             #"echo dial > "$M"; exec \#(leader)"#,
         ].joined(separator: "; ")
         let connect = #"'\r\n[memterm] Hosts tab for %s. Press Enter to connect, or close the tab.\r\n'"#
@@ -230,16 +230,18 @@ public struct HostConnection: Equatable, Sendable {
             // and published atomically, or the attempt is abandoned.
             Self.generationShellFunctions(controlPath: controlPath),
             "lk=\"$b.lock\"; answers() { [ -n \"$p\" ] && \(check); }",
-            // One login at a time per host, across every pane: a kernel flock
-            // taken by `lockCommand` (memterm --hosts-lock) and kept by the
-            // elected attempt itself through exec, so it lasts exactly as long
-            // as the dialing ssh, whoever else dies. The elected body
+            // One login at a time per host, across every pane: `lockCommand`
+            // (memterm --hosts-lock) supervises the elected attempt, holding a
+            // kernel flock until it exits and recording it so a successor
+            // never dials beside a login whose supervisor died. The elected body
             // says what it did in a marker before any ssh runs: "join" (a
             // generation answered), "fail" (couldn't publish one) or "dial".
             "elect=\(Self.quote(electedBody))",
             #"leaderturn() { w=; while :; do M="$b.elect.$$"; rm -f "$M"; "#
                 + #"M="$M" \#(lockCommand.map(Self.quote).joined(separator: " ")) "$lk" /bin/sh -c "$elect"; r=$?; m=; [ -f "$M" ] && m=$(cat "$M"); rm -f "$M"; "#
-                + #"if [ -z "$m" ] && [ "$r" -eq 75 ]; then curgen; if answers; then m="join $g"; else "#
+                // 75: another login holds the lock; 76: an earlier login is
+                // still running without its supervisor. Either way: wait or join.
+                + #"if [ -z "$m" ] && { [ "$r" -eq 75 ] || [ "$r" -eq 76 ]; }; then curgen; if answers; then m="join $g"; else "#
                 + #"[ -n "$w" ] || { printf '\r\n[memterm] Waiting for the login in another tab...\r\n'; w=1; }; sleep 1; continue; fi; fi; "#
                 // Join exactly the generation that answered (re-derived from
                 // its id, never whatever the caller had in p).
