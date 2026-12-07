@@ -683,6 +683,26 @@ final class HostConnectionTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.5)
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker), "no login started")
     }
+    /// A recorded child whose start time can't be read but whose pid still
+    /// exists: pending, and zero commands start.
+    func testAnUndeterminableEarlierLoginStaysPending() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-unk-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let lock = dir.appendingPathComponent("lock").path
+        let alive = Process()
+        alive.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        alive.arguments = ["5"]
+        try alive.run()
+        defer { alive.terminate() }
+        // A dead supervisor and a live child (start times as recorded earlier).
+        try "999999 1 \(alive.processIdentifier) 12345\n".write(toFile: lock + ".attempt", atomically: true, encoding: .utf8)
+        let marker = dir.appendingPathComponent("ran").path
+        let process = try lockRun(lock, ["/usr/bin/touch", marker], env: ["MEMTERM_HOSTS_LOCK_TEST_NO_START": "1"])
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 76)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker))
+    }
 }
 
 /// Reads the supervisor's record format in tests (the same grammar).

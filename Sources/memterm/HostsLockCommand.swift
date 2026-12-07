@@ -35,9 +35,10 @@ enum HostsLockCommand {
             diagnose("an earlier login's record can't be read (\(recordPath)); not starting another")
             return 76
         case .record(let supervisor, let child):
-            // A live child, or a live supervisor: a login may be running.
-            // A dead supervisor whose child was never sent "go" never dialed.
-            if (child.map(stillRunning) ?? false) || stillRunning(supervisor) { return 76 }
+            // A live (or undeterminable) child or supervisor: a login may be
+            // running. A dead supervisor whose child was never sent "go"
+            // never dialed.
+            if child.map({ liveness($0) != .gone }) ?? false || liveness(supervisor) != .gone { return 76 }
         }
         guard unlink(recordPath) == 0 || errno == ENOENT else {
             diagnose("can't clear \(recordPath)")
@@ -153,8 +154,16 @@ enum HostsLockCommand {
         return .record(supervisor: (supervisorPid, ss), child: child)
     }
 
-    /// Same pid *and* same start time: that very process is still running.
-    private static func stillRunning(_ identity: Identity) -> Bool {
-        ProcessInspector.startTime(of: identity.pid) == identity.start
+    enum Liveness { case live, gone, unknown }
+
+    /// The same start time: live. A different known start, or no such
+    /// process (kill 0 → ESRCH, no signal sent): gone. Anything that can't be
+    /// determined stays unknown (treated as a login that may be running).
+    static func liveness(_ identity: Identity) -> Liveness {
+        let start = ProcessInfo.processInfo.environment["MEMTERM_HOSTS_LOCK_TEST_NO_START"] == nil
+            ? ProcessInspector.startTime(of: identity.pid) : nil
+        if let start { return start == identity.start ? .live : .gone }
+        if kill(identity.pid, 0) == -1 && errno == ESRCH { return .gone }
+        return .unknown
     }
 }
