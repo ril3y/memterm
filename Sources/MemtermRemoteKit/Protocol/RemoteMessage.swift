@@ -193,11 +193,12 @@ public enum RemoteMessage: Equatable {
             guard let tree = wire.tree else { return nil }
             return .tree(tree)
         case "screen":
-            guard let cols = wire.cols, let rows = wire.rows, let b = wire.b else { return nil }
+            guard let cols = wire.cols, let rows = wire.rows, let b = wire.b,
+                  (wire.historyStart ?? 0) >= 0 else { return nil }
             return .screen(cols: cols, rows: rows, bytes: b, history: wire.history, palette: wire.palette,
                            historyStart: wire.historyStart)
         case "history-request":
-            guard let before = wire.before else { return nil }
+            guard let before = wire.before, before >= 0 else { return nil }
             return .historyRequest(before: before)
         case "image-chunk":
             guard let id = wire.imageId, let index = wire.index, let count = wire.count, let b = wire.b,
@@ -205,7 +206,7 @@ public enum RemoteMessage: Equatable {
             return .imageChunk(id: id, index: index, count: count, bytes: b)
         case "history-page":
             guard let before = wire.before, let start = wire.start, let text = wire.history,
-                  start <= before else { return nil }
+                  start >= 0, start <= before else { return nil }
             return .historyPage(before: before, start: start, text: text)
         case "output":
             guard let b = wire.b else { return nil }

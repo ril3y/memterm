@@ -98,6 +98,8 @@ public enum RemoteHistoryPage {
     public static func take(before: Int, floor: Int, limit: Int = RemoteLimits.plainHistoryBytes,
                             row: (Int) -> (text: String, isWrapped: Bool)?)
         -> (start: Int, rows: [(text: String, isWrapped: Bool)]) {
+        // Nothing older (and no arithmetic on an extreme cursor).
+        guard before > floor else { return (before, []) }
         var taken: [(text: String, isWrapped: Bool)] = []
         var size = 0
         var index = before - 1

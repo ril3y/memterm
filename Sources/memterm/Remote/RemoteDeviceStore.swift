@@ -51,7 +51,9 @@ final class RemoteDeviceStore {
         guard let dir = ProcessInfo.processInfo.environment["MEMTERM_STATE_DIR"], !dir.isEmpty else {
             return "host-identity"
         }
-        return "host-identity-" + String(HostRecord.digest(of: Data(dir.utf8)).suffix(12))
+        // Resolved, so two spellings of one folder share one identity.
+        let resolved = URL(fileURLWithPath: dir).standardizedFileURL.resolvingSymlinksInPath().path
+        return "host-identity-" + String(HostRecord.digest(of: Data(resolved.utf8)).suffix(12))
     }()
 
     private let devicesURL: URL

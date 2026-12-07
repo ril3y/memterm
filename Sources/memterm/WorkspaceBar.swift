@@ -247,6 +247,12 @@ final class WorkspaceBarView: NSVisualEffectView {
 
     func update(workspaces: [WorkspaceRow], activeId: String,
                 activity: [String: TabActivityState] = [:]) {
+        // A chip is being dragged: the preview is the truth until release
+        // (Codex review 2026-12-07), so refreshes wait.
+        if chipDragParticipants != nil {
+            pendingUpdate = (workspaces, activeId, activity)
+            return
+        }
         let metrics = app.chromeMetrics
         if metrics != self.metrics { applyMetrics(metrics) }
         // Same workspaces in the same order: reconfigure the chips IN PLACE.
@@ -423,8 +429,15 @@ final class WorkspaceBarView: NSVisualEffectView {
         stack.arrangedSubviews.compactMap { $0 as? WorkspaceChipView }
     }
 
+    /// The chips visible when the drag began; only they change places
+    /// (chips hidden by overflow keep their slots).
+    private var chipDragParticipants: [String]?
+
     /// Live preview: the dragged chip moves to the slot under the pointer.
     func dragChip(_ chip: WorkspaceChipView, toWindowPoint windowPoint: NSPoint) {
+        if chipDragParticipants == nil {
+            chipDragParticipants = chipViews.filter { !$0.isHidden }.map(\.workspaceId)
+        }
         let visible = chipViews.filter { !$0.isHidden }
         guard let from = visible.firstIndex(of: chip) else { return }
         let point = stack.convert(windowPoint, from: nil)
@@ -445,7 +458,13 @@ final class WorkspaceBarView: NSVisualEffectView {
 
     /// The drop: the bar's new order becomes the switcher's.
     func endChipDrag() {
-        app.reorderWorkspaces(visibleInNewOrder: chipViews.map(\.workspaceId))
+        guard let participants = chipDragParticipants.map(Set.init) else { return }
+        chipDragParticipants = nil
+        let order = chipViews.map(\.workspaceId).filter(participants.contains)
+        // A refresh that waited holds the old order; the reorder below
+        // refreshes every bar with the new one, which supersedes it.
+        pendingUpdate = nil
+        app.reorderWorkspaces(visibleInNewOrder: order)
     }
 
     func beginRename(workspaceId: String) {

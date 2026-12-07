@@ -35,6 +35,24 @@ public enum ImagePaste {
         return out
     }
 
+    /// A path safe to type into a terminal: no C0/C1 controls, DEL, line
+    /// or paragraph separators, or bidirectional overrides (Codex review
+    /// 2026-12-07: a Finder name may legally hold a line break).
+    public static func isSafePath(_ path: String) -> Bool {
+        !path.isEmpty && path.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return !(v < 0x20 || (0x7F...0x9F).contains(v) || v == 0x2028 || v == 0x2029
+                     || (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v))
+        }
+    }
+
+    /// The text for pasting these paths, or nil (refuse the whole paste)
+    /// if any of them is unsafe.
+    public static func pasteText(forPaths paths: [String]) -> String? {
+        guard !paths.isEmpty, paths.allSatisfy(isSafePath) else { return nil }
+        return paths.map(escapePath).joined(separator: " ")
+    }
+
     private static let start = "\u{1b}[200~"
     private static let end = "\u{1b}[201~"
 
@@ -58,7 +76,7 @@ public enum ImagePaste {
     /// The name a file gets in a host's store: its own name made shell- and
     /// path-safe, plus a tag so two pastes of one name never collide.
     public static func remoteFileName(forLocalPath path: String,
-                                      tag: String = String(UUID().uuidString.prefix(6)).lowercased()) -> String {
+                                      tag: String = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)).lowercased()) -> String {
         let name = (path as NSString).lastPathComponent
         let ext = String((name as NSString).pathExtension.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(8))
         let stemSource = ext.isEmpty ? name : (name as NSString).deletingPathExtension

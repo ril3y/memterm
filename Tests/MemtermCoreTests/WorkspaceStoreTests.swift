@@ -178,6 +178,27 @@ final class WorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(reopened.listWorkspaces().map(\.name), ["B", "C", "Default", "D"])
     }
 
+    /// Codex review #2: a Hosts pane's host is found again at launch.
+    func testAHostsPaneSlotIsFoundByPane() {
+        let store = StateStore(url: dbURL)
+        store.upsertHostEnrollment(HostEnrollmentRow(id: "E1", label: "nas", user: "root", hostname: "nas", port: 22,
+                                                     sshAlias: nil, storeRoot: "~/.memterm", storeId: nil,
+                                                     reconnectPaused: false))
+        store.saveTopology([snap(windowId: "w", tabId: "t", paneId: "p1", cwd: "/tmp", workspaceId: StateStore.defaultWorkspaceId)],
+                           groups: [], forWorkspaces: nil,
+                           hosts: HostTopologyUpdate(slots: [HostPaneSlotRow(paneId: "p1", enrollmentId: "E1",
+                                                                             hostWorkspaceId: "", slotId: "p1")],
+                                                     syncRows: []))
+        store.barrier()
+        XCTAssertEqual(store.hostPaneSlot(paneId: "p1")?.enrollmentId, "E1")
+        XCTAssertNil(store.hostPaneSlot(paneId: "nope"))
+        // A later capture without the mapping (the pane is no longer a Hosts pane) clears it.
+        store.saveTopology([snap(windowId: "w", tabId: "t", paneId: "p1", cwd: "/tmp", workspaceId: StateStore.defaultWorkspaceId)],
+                           groups: [], forWorkspaces: nil, hosts: HostTopologyUpdate(slots: [], syncRows: []))
+        store.barrier()
+        XCTAssertNil(store.hostPaneSlot(paneId: "p1"))
+    }
+
     func testWorkspaceDragTargetFollowsThePointer() {
         // Three chips centred at 10, 30, 50.
         let mids: [Double] = [10, 30, 50]

@@ -271,6 +271,17 @@ final class RemoteImagePasteTests: XCTestCase {
                      "index past the end")
     }
 
+    /// Codex review #4: a cursor below zero never reaches the Mac's arithmetic.
+    func testNegativeHistoryCursorsAreRefused() {
+        XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"history-request","before":-1}"#.utf8)))
+        XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"history-request","before":-9223372036854775808}"#.utf8)))
+        XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"history-page","before":5,"start":-1,"history":""}"#.utf8)))
+        XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"screen","cols":1,"rows":1,"b":"","historyStart":-4}"#.utf8)))
+        let page = RemoteHistoryPage.take(before: Int.min, floor: 0) { _ in ("x", false) }
+        XCTAssertEqual(page.start, Int.min)
+        XCTAssertTrue(page.rows.isEmpty)
+    }
+
     func testAnImageIsReassembledInAnyOrderAndOnlyOnce() {
         var assembler = RemoteImageAssembler()
         let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) + Data(repeating: 7, count: 10)

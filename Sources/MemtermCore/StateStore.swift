@@ -1713,6 +1713,19 @@ public final class StateStore {
         }
     }
 
+    public func hostPaneSlot(paneId: String) -> HostPaneSlotRow? {
+        writer.sync {
+            var found: HostPaneSlotRow?
+            query("SELECT pane_id, enrollment_id, host_workspace_id, slot_id FROM host_pane_slots WHERE pane_id = ?",
+                  [.text(paneId)]) { stmt in
+                guard let p = column(stmt, 0), let e = column(stmt, 1) else { return }
+                found = HostPaneSlotRow(paneId: p, enrollmentId: e, hostWorkspaceId: column(stmt, 2) ?? "",
+                                        slotId: column(stmt, 3) ?? p)
+            }
+            return found
+        }
+    }
+
     public func hostPaneSlots(enrollmentId: String) -> [HostPaneSlotRow] {
         writer.sync {
             var rows: [HostPaneSlotRow] = []

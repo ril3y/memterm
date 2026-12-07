@@ -83,7 +83,12 @@ final class RemoteHost {
     final class Session {
         let deviceId: String
         let keys: RemoteSessionKeys
-        var attachedPaneId: String?
+        /// Any change of attachment (attach, detach, the pane closing, even
+        /// re-attaching the same pane) drops a partly received image, so an
+        /// image only ever lands in the attachment it was sent to.
+        var attachedPaneId: String? {
+            didSet { image = RemoteImageAssembler() }
+        }
         /// An image this device is pasting, arriving in chunks.
         var image = RemoteImageAssembler()
 

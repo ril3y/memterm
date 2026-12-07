@@ -58,6 +58,48 @@ class PaneView: LocalProcessTerminalView {
     var shellPath: String?
     /// Set on a Hosts pane: the host's shared SSH connection (2026-12-07).
     var hostConnection: HostConnection?
+
+    // MARK: Reopen as a Hosts tab
+
+    /// The plain `ssh host` running in this pane right now (and which ssh
+    /// process it is), while it qualifies for the offer.
+    private(set) var hostsOffer: (endpoint: HostEndpoint, identity: String)?
+    private var dismissedHostsOffer: String?
+    private var hostsOfferChip: HostsOfferChip?
+
+    /// Called by the 2 s poll. The chip shows for a qualifying ssh process
+    /// until it exits or is dismissed (dismissal lasts for that process).
+    func setHostsOffer(_ offer: (endpoint: HostEndpoint, identity: String)?) {
+        let offer = hostConnection == nil ? offer : nil
+        hostsOffer = offer
+        guard let offer, offer.identity != dismissedHostsOffer else {
+            hostsOfferChip?.removeFromSuperview()
+            hostsOfferChip = nil
+            return
+        }
+        guard hostsOfferChip == nil else { return }
+        let account = offer.endpoint.alias ?? (offer.endpoint.user.isEmpty ? offer.endpoint.hostname
+                                               : "\(offer.endpoint.user)@\(offer.endpoint.hostname)")
+        let chip = HostsOfferChip(account: account)
+        chip.translatesAutoresizingMaskIntoConstraints = false
+        chip.onDismiss = { [weak self] in
+            self?.dismissedHostsOffer = offer.identity
+            self?.setHostsOffer(self?.hostsOffer)
+        }
+        chip.onOpen = { [weak self] in
+            guard let self, let current = self.hostsOffer, current.identity == offer.identity,
+                  let app = NSApp.delegate as? MemtermAppDelegate else { return }
+            self.dismissedHostsOffer = offer.identity
+            self.setHostsOffer(current)
+            app.reopenAsHostsTab(current.endpoint, from: self)
+        }
+        addSubview(chip)
+        NSLayoutConstraint.activate([
+            chip.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            chip.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+        ])
+        hostsOfferChip = chip
+    }
     /// Set by the host controller: pty output arrived (tab activity
     /// indicator). Fired from dataReceived on the main thread; the controller
     /// coalesces, so this stays cheap per chunk.
@@ -352,10 +394,18 @@ class PaneView: LocalProcessTerminalView {
     /// paths of copies made on the host (a local path means nothing there).
     func pasteFiles(_ paths: [String]) {
         guard !paths.isEmpty else { return }
+        if hostConnection == nil, let offer = hostsOffer {
+            // A plain `ssh host` pane: a Mac path means nothing over there,
+            // and only a Hosts connection can copy the file across.
+            offerHostsTabForPaste(offer.endpoint)
+            return
+        }
         if let connection = hostConnection {
             upload(paths, over: connection)
+        } else if let text = ImagePaste.pasteText(forPaths: paths) {
+            pasteAsTyped(text)
         } else {
-            pasteAsTyped(paths.map(ImagePaste.escapePath).joined(separator: " "))
+            NSSound.beep()  // a name with control characters: refuse it all
         }
     }
 
@@ -363,40 +413,91 @@ class PaneView: LocalProcessTerminalView {
     /// connection, then pastes the paths there. It never opens a new
     /// connection or prompts; if the connection is gone, it beeps.
     private func upload(_ paths: [String], over connection: HostConnection) {
-        let limit = 64 * 1024 * 1024
+        let host = connection.enrollment.label
         Task.detached(priority: .userInitiated) {
+            // All or nothing: a paste that silently drops some files would
+            // hand the agent a different set than the person chose.
             var remote: [String] = []
+            var failures: [String] = []
             for path in paths {
-                let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
-                guard size > 0, size <= limit else { continue }
-                if let copied = Self.runUpload(path: path, connection: connection) { remote.append(copied) }
+                switch Self.runUpload(path: path, connection: connection) {
+                case .success(let copied): remote.append(copied)
+                case .failure(let reason): failures.append("\((path as NSString).lastPathComponent): \(reason.text)")
+                }
             }
-            let pasted = remote
+            let pasted = remote, failed = failures
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                if pasted.isEmpty { NSSound.beep(); return }
-                self.pasteAsTyped(pasted.map(ImagePaste.escapePath).joined(separator: " "))
+                if failed.isEmpty, let text = ImagePaste.pasteText(forPaths: pasted) {
+                    self.pasteAsTyped(text)
+                    return
+                }
+                NSSound.beep()
+                let alert = NSAlert()
+                alert.messageText = "Couldn't copy to \(host)"
+                alert.informativeText = (failed.isEmpty ? ["The host's reply was not a usable path."] : failed)
+                    .joined(separator: "\n") + "\n\nNothing was pasted."
+                if let window = self.window { alert.beginSheetModal(for: window) } else { alert.runModal() }
             }
         }
     }
 
-    nonisolated private static func runUpload(path: String, connection: HostConnection) -> String? {
+    enum UploadFailure: Error {
+        case notAFile, empty, tooLarge, unreadable, disconnected, refused
+        var text: String {
+            switch self {
+            case .notAFile: return "not a regular file"
+            case .empty: return "the file is empty"
+            case .tooLarge: return "larger than 64 MB"
+            case .unreadable: return "couldn't be read"
+            case .disconnected: return "not connected (log in to the host in this tab first)"
+            case .refused: return "the host refused it"
+            }
+        }
+    }
+
+    nonisolated private static func runUpload(path: String, connection: HostConnection) -> Result<String, UploadFailure> {
+        // Checked on the opened file, so what is sent is what was checked.
+        guard let input = FileHandle(forReadingAtPath: path) else { return .failure(.unreadable) }
+        defer { try? input.close() }
+        var info = stat()
+        guard fstat(input.fileDescriptor, &info) == 0 else { return .failure(.unreadable) }
+        guard (info.st_mode & S_IFMT) == S_IFREG else { return .failure(.notAFile) }
+        guard info.st_size > 0 else { return .failure(.empty) }
+        guard info.st_size <= 64 * 1024 * 1024 else { return .failure(.tooLarge) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         process.arguments = connection.uploadArguments(fileName: ImagePaste.remoteFileName(forLocalPath: path))
-        guard let input = FileHandle(forReadingAtPath: path) else { return nil }
         let output = Pipe()
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         let done = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in done.signal() }
-        do { try process.run() } catch { return nil }
-        if done.wait(timeout: .now() + 60) == .timedOut { process.terminate(); return nil }
-        guard process.terminationStatus == 0 else { return nil }
-        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.hasPrefix("/") && !text.contains("\n") ? text : nil
+        do { try process.run() } catch { return .failure(.refused) }
+        if done.wait(timeout: .now() + 60) == .timedOut { process.terminate(); return .failure(.disconnected) }
+        // 255 is ssh's own failure: here, no shared connection to ride.
+        if process.terminationStatus == 255 { return .failure(.disconnected) }
+        guard process.terminationStatus == 0,
+              let path = HostConnection.parseUploadReply(output.fileHandleForReading.readDataToEndOfFile())
+        else { return .failure(.refused) }
+        return .success(path)
+    }
+
+    private func offerHostsTabForPaste(_ endpoint: HostEndpoint) {
+        let name = endpoint.alias ?? endpoint.hostname
+        let alert = NSAlert()
+        alert.messageText = "Copy this to \(name)?"
+        alert.informativeText = "This pane is a plain SSH session, so memterm can't copy files to \(name) from here. "
+            + "Open \(name) as a Hosts tab, log in there, and paste again: memterm copies the file over and pastes its path on \(name)."
+        alert.addButton(withTitle: "Open Hosts Tab")
+        alert.addButton(withTitle: "Cancel")
+        let handle: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn,
+                  let app = NSApp.delegate as? MemtermAppDelegate else { return }
+            app.reopenAsHostsTab(endpoint, from: self)
+        }
+        if let window { alert.beginSheetModal(for: window, completionHandler: handle) } else { handle(alert.runModal()) }
     }
 
     /// A paste the program sees as one (bracketed when it asked for that).
@@ -423,13 +524,19 @@ class PaneView: LocalProcessTerminalView {
         do {
             try manager.createDirectory(at: folder, withIntermediateDirectories: true,
                                         attributes: [.posixPermissions: 0o700])
-            pastedImageCounter += 1
-            let name = (ImagePaste.fileName(date: Date(), counter: pastedImageCounter) as NSString)
-                .deletingPathExtension + "." + fileExtension
-            let file = folder.appendingPathComponent(name)
-            try data.write(to: file, options: .atomic)
-            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-            return file.path
+            // The folder is shared by every memterm copy on this Mac: a random
+            // part in the name, and a write that never replaces a file.
+            for _ in 0..<5 {
+                pastedImageCounter += 1
+                let tag = UInt32.random(in: 0...UInt32.max)
+                let name = (ImagePaste.fileName(date: Date(), counter: pastedImageCounter) as NSString)
+                    .deletingPathExtension + "-" + String(tag, radix: 16) + "." + fileExtension
+                let file = folder.appendingPathComponent(name)
+                guard (try? data.write(to: file, options: .withoutOverwriting)) != nil else { continue }
+                try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                return file.path
+            }
+            return nil
         } catch {
             return nil
         }

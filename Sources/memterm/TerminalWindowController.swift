@@ -520,14 +520,25 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
 
     /// A Hosts pane: `ssh` on the host's shared memterm connection. It
     /// starts no local shell; the person logs in (if needed) right here.
-    private func makeHostPane(frame: NSRect, connection: HostConnection) -> PaneView {
+    /// The pane runs `sh` looping around `ssh` (HostConnection.paneWrapperArguments):
+    /// a dropped link waits for Enter instead of closing the tab, and a pane
+    /// restored at launch (`waitFirst`) connects only when Enter is pressed.
+    private func makeHostPane(frame: NSRect, connection: HostConnection, restoredId: String? = nil) -> PaneView {
         let pane = constructPane(frame: frame)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if let restoredId {
+            pane.paneId = restoredId
+            feedRestoredPreamble(into: pane, paneId: restoredId)
+        }
         pane.hostConnection = connection
         pane.lastKnownCwd = home
-        pane.shellPath = "/usr/bin/ssh"
-        pane.startProcess(executable: "/usr/bin/ssh", args: connection.paneArguments(),
-                          environment: nil, execName: "ssh", currentDirectory: home)
+        // Journaled as the person's own shell, so if this host is ever
+        // removed the pane still restores as a working local shell.
+        var shell = app.config.shell ?? ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        if !FileManager.default.isExecutableFile(atPath: shell) { shell = "/bin/zsh" }
+        pane.shellPath = shell
+        pane.startProcess(executable: "/bin/sh", args: connection.paneWrapperArguments(waitFirst: restoredId != nil),
+                          environment: nil, execName: "sh", currentDirectory: home)
         return pane
     }
 
@@ -826,6 +837,12 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     }
 
     private func makeRestoredPane(frame: NSRect, id: String, restore: PaneRestore?) -> PaneView {
+        // A Hosts pane comes back as one, waiting for Enter to connect.
+        if let store = app.memory?.store, let slot = store.hostPaneSlot(paneId: id),
+           let enrollment = store.hostEnrollments().first(where: { $0.id == slot.enrollmentId }),
+           let connection = app.hostConnection(for: enrollment) {
+            return makeHostPane(frame: frame, connection: connection, restoredId: id)
+        }
         if let snap = restore?.snapshot, snap.adapter == SerialAdapter.name,
            let offer = SerialAdapter.reconnectOffer(from: snap.adapterState) {
             return makeRestoredSerialPane(frame: frame, id: id, offer: offer)

@@ -142,7 +142,8 @@ final class MemoryEngine {
     /// a capture never erases a parked / switched-away workspace's rows.
     func saveTopologyNow() {
         guard !app.isTerminating, !app.isSwitchingWorkspaces else { return }
-        store.saveTopology(snapshotTopology(), groups: Array(app.tabGroups.values), forWorkspaces: app.captureScope())
+        store.saveTopology(snapshotTopology(), groups: Array(app.tabGroups.values), forWorkspaces: app.captureScope(),
+                           hosts: hostTopology())
     }
 
     /// FR-59: grouping and focus come from app.captureGroups() — first-class
@@ -150,6 +151,17 @@ final class MemoryEngine {
     /// for visible hosts and hidden holders. The journal's tab/pane ids are
     /// the controllers' own, unchanged across the custom-chrome migration, so
     /// a pre-migration state.db restores as-is (PreMigrationRestoreTests).
+    /// Which live panes are Hosts panes, saved with the panes in one
+    /// transaction so a Hosts tab comes back as one (Codex review 2026-12-07).
+    private func hostTopology() -> HostTopologyUpdate {
+        let slots = app.controllers.flatMap { $0.allPanes() }.compactMap { pane -> HostPaneSlotRow? in
+            guard let connection = pane.hostConnection else { return nil }
+            return HostPaneSlotRow(paneId: pane.paneId, enrollmentId: connection.enrollment.id,
+                                   hostWorkspaceId: "", slotId: pane.paneId)
+        }
+        return HostTopologyUpdate(slots: slots, syncRows: [])
+    }
+
     private func snapshotTopology() -> [WindowSnap] {
         app.captureGroups().compactMap { group in
             let tabs = group.members.compactMap { $0.snapshotTab() }
@@ -222,11 +234,14 @@ final class MemoryEngine {
               ProcessInspector.startTime(of: pid) == procStart else {
             journalSnapshot(pane, decision: pane.restoredCarry.snapshotDecision(liveAdapter: nil),
                             live: nil)
+            pane.setHostsOffer(nil)
             pane.lastClaudeSessionId = nil
             pane.agentKind = nil
             return
         }
         let exe = argv[0]
+        // Reopen as a Hosts tab: a plain interactive ssh, this exact process.
+        pane.setHostsOffer(HostEndpoint.fromSSHArgv(argv).map { ($0, "\(pid):\(procStart)") })
         if let hit = Adapters.classify(argv: argv, cwd: pane.lastKnownCwd) {
             journalSnapshot(pane, decision: pane.restoredCarry.snapshotDecision(liveAdapter: hit.adapter),
                             live: (exe, argv, pid, procStart, hit.adapter, hit.state))
@@ -466,7 +481,8 @@ final class MemoryEngine {
     /// final topology snapshot captures them, not their teardown.
     func flushSync() {
         pollNow()
-        store.saveTopology(snapshotTopology(), groups: Array(app.tabGroups.values), forWorkspaces: app.captureScope())
+        store.saveTopology(snapshotTopology(), groups: Array(app.tabGroups.values), forWorkspaces: app.captureScope(),
+                           hosts: hostTopology())
         saveScrollback(force: true)
         // Queued after the topology rewrite on the writer queue, so the sweep
         // sees the final pane set (user-closed panes' bytes were already

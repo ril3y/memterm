@@ -48,4 +48,13 @@ final class ImagePasteTests: XCTestCase {
         XCTAssertEqual(ImagePaste.remoteFileName(forLocalPath: "/x/.hidden.jpg", tag: "t"), "_hidden-t.jpg")
         XCTAssertNotEqual(ImagePaste.remoteFileName(forLocalPath: "/a.png"), ImagePaste.remoteFileName(forLocalPath: "/a.png"))
     }
+
+    /// Codex review 2026-12-07 #1: a path paste never carries control input.
+    func testPathsWithControlCharactersAreRefusedWhole() {
+        XCTAssertEqual(ImagePaste.pasteText(forPaths: ["/a b.png", "/c.png"]), "/a\\ b.png /c.png")
+        for bad in ["/a\nb.png", "/a\rb", "/a\u{1b}[201~b", "/a\u{7f}", "/a\u{9b}b", "/a\u{2028}b", "/a\tb", ""] {
+            XCTAssertNil(ImagePaste.pasteText(forPaths: ["/ok.png", bad]), bad.debugDescription)
+        }
+        XCTAssertNil(ImagePaste.pasteText(forPaths: []))
+    }
 }

@@ -46,6 +46,51 @@ public struct HostEndpoint: Equatable, Sendable {
     }
 }
 
+extension HostEndpoint {
+    /// The destination of a plain interactive `ssh [-p port] [-l user]
+    /// [user@]host`, read from its argv; nil for anything else (other
+    /// options, a remote command, forwarding), which offers no Hosts tab.
+    public static func fromSSHArgv(_ argv: [String]) -> HostEndpoint? {
+        guard let first = argv.first, (first as NSString).lastPathComponent == "ssh" else { return nil }
+        var port: Int?
+        var user: String?
+        var destination: String?
+        var index = 1
+        func value(_ flag: String) -> String? {
+            let arg = argv[index]
+            if arg == flag {
+                index += 1
+                return index < argv.count ? argv[index] : nil
+            }
+            return String(arg.dropFirst(flag.count))
+        }
+        while index < argv.count {
+            let arg = argv[index]
+            if arg.hasPrefix("-p") {
+                guard port == nil, let text = value("-p"), let number = Int(text), (1...65_535).contains(number) else { return nil }
+                port = number
+            } else if arg.hasPrefix("-l") {
+                guard user == nil, let text = value("-l"), !text.isEmpty else { return nil }
+                user = text
+            } else if arg.hasPrefix("-") || destination != nil {
+                return nil
+            } else {
+                destination = arg
+            }
+            index += 1
+        }
+        guard let destination, !destination.contains(":"),
+              var endpoint = parse(destination) else { return nil }
+        if let user {
+            guard endpoint.user.isEmpty, parse("\(user)@x") != nil else { return nil }
+            endpoint.user = user
+        }
+        if let port { endpoint.port = port }
+        if user != nil || port != nil { endpoint.alias = nil }
+        return endpoint
+    }
+}
+
 /// One enrolled host's memterm-owned SSH connection (Hosts spec
 /// 2026-12-04, "Connection and pane identity"): an OpenSSH control socket in
 /// a private local folder that every pane on the host and every helper job
@@ -83,6 +128,25 @@ public struct HostConnection: Equatable, Sendable {
         common + ["-o", "ControlMaster=auto", "-o", "ControlPersist=600", "--", destination]
     }
 
+    /// What a Hosts pane runs: `sh` looping around `ssh` (Codex review
+    /// 2026-12-07). A dropped link (ssh's own exit 255) keeps the pane and
+    /// waits for Enter before reconnecting; any other exit ends it as a
+    /// shell exit would. `waitFirst` (a pane restored at launch) waits for
+    /// Enter before the first connection too. Nothing reconnects unasked.
+    public func paneWrapperArguments(waitFirst: Bool, sshPath: String = "/usr/bin/ssh") -> [String] {
+        let ssh = ([sshPath] + paneArguments()).map(Self.quote).joined(separator: " ")
+        let label = Self.quote(enrollment.label)
+        var script = ""
+        if waitFirst {
+            script += "printf '\\r\\n[memterm] Hosts tab for %s. Press Enter to connect, or close the tab.\\r\\n' \(label); "
+            script += "read _ || exit 0; "
+        }
+        script += "while :; do \(ssh); s=$?; [ \"$s\" -ne 255 ] && exit \"$s\"; "
+        script += "printf '\\r\\n[memterm] Disconnected from %s. Press Enter to reconnect, or close the tab.\\r\\n' \(label); "
+        script += "read _ || exit 0; done"
+        return ["-c", script]
+    }
+
     /// Copies stdin to the host's store and prints the file's path there.
     /// Only ever rides an existing connection: never prompts, never dials.
     public func uploadArguments(fileName: String) -> [String] {
@@ -91,13 +155,31 @@ public struct HostConnection: Equatable, Sendable {
                   Self.uploadCommand(storeRoot: enrollment.storeRoot, fileName: fileName)]
     }
 
+    /// The upload's reply: exactly one absolute, control-free path and its
+    /// line break, or nil.
+    public static func parseUploadReply(_ data: Data) -> String? {
+        guard let text = String(data: data, encoding: .utf8), text.hasSuffix("\n") else { return nil }
+        let path = String(text.dropLast())
+        guard path.hasPrefix("/"), !path.contains("\n"), ImagePaste.isSafePath(path) else { return nil }
+        return path
+    }
+
     private static func quote(_ text: String) -> String {
         "'" + text.replacingOccurrences(of: "'", with: #"'\''"#) + "'"
     }
 
-    /// Run through `sh` whatever the login shell is (fish, csh). The file is
-    /// private to the account and lands in `<store root>/pasted/`.
+    /// Run through `sh` whatever the login shell is (fish, csh).
     public static func uploadCommand(storeRoot: String, fileName: String) -> String {
+        "sh -c " + quote(uploadScript(storeRoot: storeRoot, fileName: fileName))
+    }
+
+    /// Writes stdin into `<store root>/pasted/` (Codex review 2026-12-07):
+    /// the folder must be a real directory, not a symlink, and is made
+    /// private; the bytes go to a staging file created exclusively, then are
+    /// published under the final name only if that name is free (`ln` never
+    /// replaces), so nothing is overwritten and no partial file is left.
+    /// Prints the published path.
+    public static func uploadScript(storeRoot: String, fileName: String) -> String {
         let folder: String
         if storeRoot == "~" {
             folder = #""$HOME"/"# + quote("pasted")
@@ -106,8 +188,10 @@ public struct HostConnection: Equatable, Sendable {
         } else {
             folder = quote(storeRoot + "/pasted")
         }
-        let file = #""$d"/"# + quote(fileName)
-        let script = "umask 077; d=\(folder); mkdir -p \"$d\" && cat > \(file) && printf \"%s\\n\" \(file)"
-        return "sh -c " + quote(script)
+        let name = quote(fileName)
+        return "umask 077; d=\(folder); mkdir -p \"$d\" && [ -d \"$d\" ] && [ ! -L \"$d\" ] && chmod 700 \"$d\" || exit 3; "
+            + "f=\"$d\"/\(name); t=\"$d\"/.\(name).$$; set -C; "
+            + "cat > \"$t\" || { rm -f \"$t\"; exit 4; }; "
+            + "ln \"$t\" \"$f\" || { rm -f \"$t\"; exit 5; }; rm -f \"$t\"; printf '%s\\n' \"$f\""
     }
 }
