@@ -124,15 +124,26 @@ public struct HostConnection: Equatable, Sendable {
 
     public var selectorPath: String { controlPath + ".sel" }
 
-    /// The generation the selector names now (nil: none, or not well formed).
-    public func currentGeneration() -> Generation? {
-        guard let text = try? String(contentsOfFile: selectorPath, encoding: .utf8) else { return nil }
-        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").map(String.init)
-        guard parts.count == 2, (8...16).contains(parts[0].count),
-              parts[0].allSatisfy({ $0.isASCII && $0.isHexDigit && !$0.isUppercase }),
-              parts[1] == controlPath + "-" + parts[0] else { return nil }
-        return Generation(id: parts[0], path: parts[1])
+    /// A generation id: exactly 16 lowercase hex digits (8 random bytes).
+    public static func isGenerationId(_ id: String) -> Bool {
+        id.count == 16 && id.allSatisfy { $0.isASCII && $0.isHexDigit && !$0.isUppercase }
     }
+
+    /// The socket path for a generation id.
+    public func generation(_ id: String) -> Generation? {
+        Self.isGenerationId(id) ? Generation(id: id, path: controlPath + "-" + id) : nil
+    }
+
+    /// The generation the selector names now: its one line is the id
+    /// (the path is always derived, so the format never depends on it).
+    public func currentGeneration() -> Generation? {
+        guard let text = try? String(contentsOfFile: selectorPath, encoding: .utf8), text.hasSuffix("\n") else { return nil }
+        return generation(String(text.dropLast()))
+    }
+
+    /// The longest socket name OpenSSH may use for a generation: the path,
+    /// plus the temporary name it binds first (".XXXXXXXXXXXXXXXX").
+    public var longestSocketPath: Int { controlPath.utf8.count + 1 + 16 + 17 }
 
     /// Shared by every use: no forwarding or local commands (the socket is
     /// added per generation).
@@ -177,17 +188,30 @@ public struct HostConnection: Equatable, Sendable {
         let ssh = ([sshPath] + base).map(Self.quote).joined(separator: " ") + #" -o "ControlPath=$p""#
         let dest = "-- " + Self.quote(destination)
         let check = "\(ssh) -O check \(dest) >/dev/null 2>&1"
-        let leader = "\(ssh) -o ControlMaster=auto -o ControlPersist=600 \(dest)"
+        // Only a freshly made generation ever dials (ControlMaster=yes on a
+        // path nothing has used); joining is always mux-only.
+        let leader = "\(ssh) -o ControlMaster=yes -o ControlPersist=600 \(dest)"
         let follower = "\(ssh) -o ControlMaster=no -o ProxyCommand=/usr/bin/false \(dest)"
         let connect = #"'\r\n[memterm] Hosts tab for %s. Press Enter to connect, or close the tab.\r\n'"#
         let reconnect = #"'\r\n[memterm] Disconnected from %s. Press Enter to reconnect, or close the tab.\r\n'"#
         let script = [
             "d=\(Self.quote(wakeDirectory)); label=\(Self.quote(enrollment.label)); mode=leader",
-            // Generations: the current one from the selector, or a new one
-            // (fresh socket path) published atomically for a new login.
-            "b=\(Self.quote(controlPath)); sel=\"$b.sel\"",
-            #"curgen() { g=; p=; [ -f "$sel" ] && read -r g p < "$sel"; case "$g" in ""|*[!0-9a-f]*) p=;; esac; [ "$p" = "$b-$g" ] || p=; }"#,
-            #"newgen() { g=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n'); p="$b-$g"; printf '%s %s\n' "$g" "$p" > "$sel.$$" && mv -f "$sel.$$" "$sel"; }"#,
+            // Generations: the selector's one line is a 16-hex-digit id; the
+            // socket is "$b-<id>". A new one is reserved (its path unused)
+            // and published atomically, or the attempt is abandoned.
+            "b=\(Self.quote(controlPath)); sel=\"$b.sel\"; lk=\"$b.lock\"",
+            #"isgen() { case "$1" in ????????????????) ;; *) return 1;; esac; case "$1" in *[!0-9a-f]*) return 1;; esac; }"#,
+            #"curgen() { g=; p=; [ -f "$sel" ] && IFS= read -r g < "$sel"; isgen "$g" && p="$b-$g" || g=; }"#,
+            #"newgen() { g=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n'); isgen "$g" || return 1; p="$b-$g"; [ -e "$p" ] && return 1; { [ -d "$sel" ] || [ -L "$sel" ]; } && return 1; printf '%s\n' "$g" > "$sel.$$" && mv -f "$sel.$$" "$sel" || { rm -f "$sel.$$"; return 1; }; }"#,
+            "answers() { [ -n \"$p\" ] && \(check); }",
+            // One login at a time per host, across every pane (a manual
+            // Return too): the lock is held through the login and its
+            // session. Others wait, and join as soon as a generation answers;
+            // a lock whose holder is gone is cleared.
+            #"lock() { w=; while :; do if mkdir "$lk" 2>/dev/null; then echo $$ > "$lk/pid"; return 0; fi; curgen; answers && return 1; "#
+                + #"o=$(cat "$lk/pid" 2>/dev/null); if [ -n "$o" ] && ! kill -0 "$o" 2>/dev/null; then rm -rf "$lk"; continue; fi; "#
+                + #"[ -n "$w" ] || { printf '\r\n[memterm] Waiting for the login in another tab...\r\n'; w=1; }; sleep 1; done; }"#,
+            #"unlock() { [ "$(cat "$lk/pid" 2>/dev/null)" = "$$" ] && rm -rf "$lk"; }"#,
             #"waitturn() { rm -f "$d"/wake.* 2>/dev/null; a=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n'); "#
                 + #"printf '%s\n' "$a" > "$d/.attempt" && mv -f "$d/.attempt" "$d/attempt"; printf "$1" "$label"; mode=; "#
                 // Only a complete request naming one of the two roles counts;
@@ -201,8 +225,14 @@ public struct HostConnection: Equatable, Sendable {
             // A leader joins the current generation if its master still
             // answers (a new tab never forces a second login), otherwise
             // starts a new one. A follower only ever joins the current one.
+            // A follower joins the current generation (none: back to waiting).
+            // A leader takes the lock: if a generation answers by then it
+            // joins it; otherwise it makes a new one and logs in (a failed
+            // publication abandons the attempt).
             "while :; do if [ \"$mode\" = follower ]; then curgen; if [ -n \"$p\" ]; then \(follower); s=$?; else s=255; fi; "
-                + "else curgen; if [ -z \"$p\" ] || ! \(check); then newgen; fi; \(leader); s=$?; fi; "
+                + "elif lock; then curgen; if answers; then unlock; \(follower); s=$?; "
+                + "elif newgen; then \(leader); s=$?; unlock; else unlock; s=255; fi; "
+                + "else \(follower); s=$?; fi; "
                 + "[ \"$s\" -ne 255 ] && exit \"$s\"; waitturn \(reconnect); done",
         ].joined(separator: "; ")
         return ["-c", script]

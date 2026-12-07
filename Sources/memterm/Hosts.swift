@@ -63,7 +63,8 @@ extension MemtermAppDelegate {
             return nil
         }
         let path = HostConnection.controlPath(directory: directory, enrollmentId: enrollment.id)
-        guard path.utf8.count < 104 else {
+        // Budget the real socket: base + "-<16 hex>" + OpenSSH's temporary suffix.
+        guard HostConnection(enrollment: enrollment, controlPath: path).longestSocketPath < 104 else {
             if !quiet { hostConnectionFailed("The connection socket path is too long for macOS (\(path)).") }
             return nil
         }
@@ -314,9 +315,10 @@ extension MemtermAppDelegate {
         if let window = tab.window { alert.beginSheetModal(for: window, completionHandler: decide) } else { decide(alert.runModal()) }
     }
 
-    /// Whether the host's current generation answers (never prompts).
-    nonisolated static func connectionAnswers(_ connection: HostConnection) -> Bool {
-        guard let generation = connection.currentGeneration() else { return false }
+    /// Whether a generation (by default the current one) answers; never prompts.
+    nonisolated static func connectionAnswers(_ connection: HostConnection,
+                                              generation chosen: HostConnection.Generation? = nil) -> Bool {
+        guard let generation = chosen ?? connection.currentGeneration() else { return false }
         let outcome = BoundedProcess.run(executable: "/usr/bin/ssh", arguments: connection.checkArguments(generation),
                                          input: Data(), deadline: 5, outputLimit: 4096)
         return outcome.succeeded
@@ -338,6 +340,8 @@ final class HostConnectCoordinator {
     /// The latest read-only storage check per host (helper slice 1).
     private(set) var reports: [String: HostStorageReport] = [:]
     private var reportRuns: [String: UUID] = [:]
+    /// Which generation each current report describes.
+    private(set) var reportGenerations: [String: String] = [:]
 
     func beginReport(_ id: String) -> UUID {
         let token = UUID()
@@ -345,11 +349,26 @@ final class HostConnectCoordinator {
         return token
     }
 
-    /// Applied only if it is still the current run for this connection.
-    func finishReport(_ id: String, token: UUID, report: HostStorageReport) {
-        guard reportRuns[id] == token, status[id] == .connected else { return }
+    /// Applied only if it is still the current run, the host is connected,
+    /// and the generation it measured is still the current one.
+    func finishReport(_ id: String, token: UUID, generation: String?, current: String?, report: HostStorageReport) {
+        guard reportRuns[id] == token, status[id] == .connected, generation == current else { return }
         reports[id] = report
+        reportGenerations[id] = generation
         onChange?()
+    }
+
+    /// A newer generation took over: the report becomes historical and a new
+    /// check is due.
+    func generationChanged(_ id: String, to current: String?) -> Bool {
+        guard let measured = reportGenerations[id], measured != current else { return false }
+        reportGenerations[id] = nil
+        reportRuns[id] = nil
+        if let report = reports[id], report.historicalSince == nil {
+            reports[id] = report.historical(since: Date().formatted(date: .abbreviated, time: .shortened))
+        }
+        onChange?()
+        return true
     }
     /// Called once each time a host turns connected.
     var onConnected: ((String) -> Void)?
@@ -417,6 +436,9 @@ final class HostConnectCoordinator {
                               app.memory?.store.hostEnrollments().contains(where: { $0.id == enrollment.id }) == true,
                               !app.liveHostsPanes(enrollmentId: enrollment.id).isEmpty else { return }
                         self.set(enrollment.id, up ? .connected : .idle)
+                        if up, self.generationChanged(enrollment.id, to: connection.currentGeneration()?.id) {
+                            app.checkHostStorage(enrollment.id)
+                        }
                     }
                 }
             }
@@ -687,7 +709,8 @@ extension MemtermAppDelegate {
         Task.detached(priority: .utility) {
             var entries: [HostStorageReport.Entry] = []
             // Every call of one check rides the same generation.
-            if let generation = connection.currentGeneration(),
+            let measured = connection.currentGeneration()
+            if let generation = measured,
                let hello = Self.runInlineHelper(HostHelperRequest(op: "hello"), connection: connection, generation: generation),
                let home = hello.value("home"), home.hasPrefix("/"), !home.contains("\n") {
                 let root = enrollment.storeRoot == "~" ? home
@@ -708,8 +731,10 @@ extension MemtermAppDelegate {
                 entries.append(.unavailable(label: "This host", path: enrollment.label))
             }
             let report = HostStorageReport(entries: entries)
+            let current = connection.currentGeneration()
             await MainActor.run {
-                HostConnectCoordinator.shared.finishReport(enrollmentId, token: token, report: report)
+                HostConnectCoordinator.shared.finishReport(enrollmentId, token: token, generation: measured?.id,
+                                                           current: current?.id, report: report)
             }
         }
     }

@@ -176,8 +176,9 @@ final class HostConnectionTests: XCTestCase {
         let codes = sshExits.map(String.init).joined(separator: " ")
         try """
         #!/bin/sh
+        case "$*" in *"-O check"*) [ -f '\(dir.path)/master' ] && exit 0; exit 1;; esac
         n=$(cat '\(counter)' 2>/dev/null || echo 0); echo $((n + 1)) > '\(counter)'
-        case "$*" in *"-O check"*) exit 1;; esac
+        case "$*" in *ControlMaster=yes*) mkdir '\(dir.path)/dialing' 2>/dev/null || echo OVERLAP >> '\(log)'; sleep ${DIAL_SECONDS:-0}; rmdir '\(dir.path)/dialing';; esac
         for a in "$@"; do case "$a" in ControlPath=*) echo "${a#ControlPath=}" >> '\(log).paths';; esac; done
         case "$*" in *ControlMaster=no*) echo follower >> '\(log)';; *) echo leader >> '\(log)';; esac
         set -- \(codes); shift $n; echo "ssh-ran"; exit ${1:-0}
@@ -238,7 +239,7 @@ final class HostConnectionTests: XCTestCase {
         let woken = try runWrapper(waitFirst: true, sshExits: [0], input: "", holdInput: 2.5) { wake in
             // A leader elsewhere published the current generation.
             let sock = wake.deletingLastPathComponent().appendingPathComponent("sock").path
-            try "0a1b2c3d \(sock)-0a1b2c3d\n".write(toFile: sock + ".sel", atomically: true, encoding: .utf8)
+            try "0a1b2c3d4e5f6a7b\n".write(toFile: sock + ".sel", atomically: true, encoding: .utf8)
             let id = try self.waitingAttempt(wake)
             XCTAssertTrue(HostConnection.requestWake(directory: wake.path, attempt: id, mode: .follower))
             XCTAssertFalse(HostConnection.requestWake(directory: wake.path, attempt: id, mode: .leader), "one use")
@@ -346,11 +347,71 @@ final class HostConnectionTests: XCTestCase {
         let connection = HostConnection(enrollment: row(), controlPath: dir.appendingPathComponent("s").path)
         XCTAssertNil(connection.currentGeneration())
         let sel = connection.selectorPath
-        try "0a1b2c3d \(connection.controlPath)-0a1b2c3d\n".write(toFile: sel, atomically: true, encoding: .utf8)
-        XCTAssertEqual(connection.currentGeneration(), .init(id: "0a1b2c3d", path: connection.controlPath + "-0a1b2c3d"))
-        for bad in ["0a1b2c3d /elsewhere-0a1b2c3d", "ZZZZZZZZ \(connection.controlPath)-ZZZZZZZZ", "0a1b \(connection.controlPath)-0a1b", ""] {
+        try "0a1b2c3d4e5f6a7b\n".write(toFile: sel, atomically: true, encoding: .utf8)
+        XCTAssertEqual(connection.currentGeneration(), .init(id: "0a1b2c3d4e5f6a7b", path: connection.controlPath + "-0a1b2c3d4e5f6a7b"))
+        for bad in ["0a1b2c3d", "0A1B2C3D4E5F6A7B\n", "0a1b2c3d4e5f6a7b", "0a1b2c3d4e5f6a7b /x\n", "../../x\n", ""] {
             try bad.write(toFile: sel, atomically: true, encoding: .utf8)
-            XCTAssertNil(connection.currentGeneration(), bad)
+            XCTAssertNil(connection.currentGeneration(), bad.debugDescription)
         }
+        XCTAssertEqual(connection.longestSocketPath, connection.controlPath.utf8.count + 34)
+    }
+
+    /// Two panes pressing Return together: one logs in at a time, never two
+    /// prompts at once.
+    func testOnlyOneLoginRunsAtATime() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-elect-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = dir.appendingPathComponent("log").path
+        let fake = dir.appendingPathComponent("ssh").path
+        try """
+        #!/bin/sh
+        case "$*" in *"-O check"*) exit 1;; esac
+        case "$*" in *ControlMaster=yes*) mkdir '\(dir.path)/dialing' 2>/dev/null || echo OVERLAP >> '\(log)'; echo dial >> '\(log)'; sleep 1; rmdir '\(dir.path)/dialing';; esac
+        exit 0
+        """.write(toFile: fake, atomically: true, encoding: .utf8)
+        chmod(fake, 0o755)
+        let connection = HostConnection(enrollment: row(), controlPath: dir.appendingPathComponent("sock").path)
+        var processes: [Process] = []
+        for n in 0..<2 {
+            let wake = dir.appendingPathComponent("wake\(n)")
+            try FileManager.default.createDirectory(at: wake, withIntermediateDirectories: true)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = connection.paneWrapperArguments(waitFirst: false, wakeDirectory: wake.path, sshPath: fake)
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            processes.append(process)
+        }
+        for process in processes { try process.run() }
+        for process in processes { process.waitUntilExit() }
+        let text = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
+        XCTAssertFalse(text.contains("OVERLAP"), text)
+        XCTAssertEqual(text.components(separatedBy: "dial").count - 1, 2, "each logged in, one after the other")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: connection.controlPath + ".lock"), "lock released")
+    }
+
+    /// The master answers the check, then is gone: the join fails without
+    /// dialing, and the pane goes back to waiting.
+    func testAJoinThatFailsNeverDials() throws {
+        let run = try runWrapper(waitFirst: true, sshExits: [255], input: "\n") { wake in
+            let root = wake.deletingLastPathComponent()
+            try "0a1b2c3d4e5f6a7b\n".write(toFile: root.appendingPathComponent("sock").path + ".sel",
+                                             atomically: true, encoding: .utf8)
+            FileManager.default.createFile(atPath: root.appendingPathComponent("master").path, contents: Data())
+        }
+        XCTAssertEqual(run.log, "follower\n", "joined the answering generation; no login started")
+        XCTAssertTrue(run.output.contains("Disconnected from nas"), run.output)
+    }
+
+    /// Publishing a new generation fails: the attempt is abandoned, no ssh.
+    func testAFailedPublicationStartsNoLogin() throws {
+        let run = try runWrapper(waitFirst: true, sshExits: [0], input: "\n") { wake in
+            // The selector's path is taken by a directory: mv can't publish.
+            try FileManager.default.createDirectory(
+                at: URL(fileURLWithPath: wake.deletingLastPathComponent().appendingPathComponent("sock").path + ".sel"),
+                withIntermediateDirectories: true)
+        }
+        XCTAssertEqual(run.log, "")
     }
 }

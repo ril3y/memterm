@@ -493,21 +493,25 @@ class PaneView: LocalProcessTerminalView {
         }
     }
 
-    /// The pane's own interactive ssh on this host's connection, as
-    /// "pid:start" (nil while it sits at a connect/reconnect prompt).
-    func hostSessionIdentity() -> String? {
+    /// The pane's own interactive ssh on this host: its "pid:start" and the
+    /// exact generation it is on (from its own ControlPath). Control
+    /// operations (`-O check`) aren't a session. nil while the pane sits at
+    /// a connect/reconnect prompt.
+    func hostSession() -> (identity: String, generation: HostConnection.Generation)? {
         guard let connection = hostConnection, let process, process.running else { return nil }
-        // Any generation of this host's socket.
         let marker = "ControlPath=\(connection.controlPath)-"
         for pid in ProcessInspector.childPids(of: process.shellPid) {
             guard let start = ProcessInspector.startTime(of: pid), let argv = ProcessInspector.argv(of: pid),
-                  argv.first.map({ ($0 as NSString).lastPathComponent == "ssh" }) == true,
-                  argv.contains(where: { $0.hasPrefix(marker) }),
+                  argv.first.map({ ($0 as NSString).lastPathComponent == "ssh" }) == true, !argv.contains("-O"),
+                  let socket = argv.first(where: { $0.hasPrefix(marker) }),
+                  let generation = connection.generation(String(socket.dropFirst(marker.count))),
                   ProcessInspector.startTime(of: pid) == start else { continue }
-            return "\(pid):\(start)"
+            return ("\(pid):\(start)", generation)
         }
         return nil
     }
+
+    func hostSessionIdentity() -> String? { hostSession()?.identity }
 
     /// Hosts pane: copies each file into the host's store over the shared
     /// connection, then pastes the host paths, all or nothing (Codex
@@ -516,14 +520,16 @@ class PaneView: LocalProcessTerminalView {
     /// it started on; otherwise nothing is typed and the person is told.
     private func upload(_ paths: [String], over connection: HostConnection) {
         let host = connection.enrollment.label
-        guard let session = hostSessionIdentity() else {
+        // The pane's own session and the exact generation it is on: every
+        // copy goes over that one, never whatever the selector says now.
+        guard let session = hostSession() else {
             showUploadFailure(host: host, reasons: ["Not connected: log in to \(host) in this tab first."])
             return
         }
+        let generation = session.generation
         Task.detached(priority: .userInitiated) {
-            // Only over an established shared connection (not mid-login),
-            // and only ever that one generation.
-            guard MemtermAppDelegate.connectionAnswers(connection), let generation = connection.currentGeneration() else {
+            // Only once that generation's master answers (not mid-login).
+            guard MemtermAppDelegate.connectionAnswers(connection, generation: generation) else {
                 await MainActor.run { [weak self] in
                     self?.showUploadFailure(host: host, reasons: ["Not connected: log in to \(host) in this tab first."])
                 }
@@ -552,8 +558,8 @@ class PaneView: LocalProcessTerminalView {
             for source in sources { close(source.fd) }
             let copied = remote, failed = failures
             let pasted: Bool = await MainActor.run { [weak self] in
-                guard let self, failed.isEmpty, self.hostSessionIdentity() == session,
-                      connection.currentGeneration() == generation,
+                guard let self, failed.isEmpty, let now = self.hostSession(),
+                      now.identity == session.identity, now.generation == generation,
                       let text = ImagePaste.pasteText(forPaths: copied) else { return false }
                 self.pasteAsTyped(text)
                 return true
