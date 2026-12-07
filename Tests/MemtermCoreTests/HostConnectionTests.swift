@@ -228,13 +228,9 @@ final class HostConnectionTests: XCTestCase {
 
     /// Reopen as a Hosts tab: check for a live shared connection, or open one
     /// without prompting (key login) before swapping the pane in.
-    func testMasterCheckAndQuietOpen() {
+    func testMasterCheck() {
         let connection = HostConnection(enrollment: row(port: 2222), controlPath: "/s/abc")
         XCTAssertEqual(Array(connection.checkArguments().suffix(4)), ["-O", "check", "--", "192.168.1.113"])
-        let open = connection.quietMasterArguments()
-        for flag in ["ControlMaster=yes", "ControlPersist=600", "BatchMode=yes"] { XCTAssertTrue(open.contains(flag), flag) }
-        XCTAssertEqual(Array(open.suffix(4)), ["-f", "-N", "--", "192.168.1.113"])
-        XCTAssertTrue(open.contains("ClearAllForwardings=yes"))
     }
 
     /// Codex review 3: a short transfer is never published; every component

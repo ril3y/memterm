@@ -68,8 +68,32 @@ class PaneView: LocalProcessTerminalView {
     private var hostsOfferChip: HostsOfferChip?
 
     private var hostsOfferChipIdentity: String?
-    /// A Reopen is readying its connection: a second click does nothing.
-    var hostsReopenPending = false
+    /// A Reopen's temporary tab, while it exists: a second click does nothing.
+    weak var hostsReopenLogin: TerminalWindowController?
+    private var replaceOriginalChip: HostsOfferChip?
+
+    /// On a Reopen's temporary pane: the person confirms the new session
+    /// works, and it replaces the original pane.
+    func showReplaceOriginal(label: String, action: @escaping () -> Void) {
+        hideReplaceOriginal()
+        let chip = HostsOfferChip(title: "Replace the original pane", symbol: "arrow.left.arrow.right",
+                                  tooltip: "Once you're logged in to \(label): this session takes the original pane's place, "
+                                      + "and the original moves to an \"Original SSH\" tab.")
+        chip.translatesAutoresizingMaskIntoConstraints = false
+        chip.onOpen = action
+        chip.onDismiss = { [weak self] in self?.hideReplaceOriginal() }
+        addSubview(chip)
+        NSLayoutConstraint.activate([
+            chip.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            chip.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+        ])
+        replaceOriginalChip = chip
+    }
+
+    func hideReplaceOriginal() {
+        replaceOriginalChip?.removeFromSuperview()
+        replaceOriginalChip = nil
+    }
 
     /// Read now, not from the last poll: the pane's true foreground job (never
     /// a background child) is a plain interactive `ssh` (Codex review 2).
@@ -439,7 +463,7 @@ class PaneView: LocalProcessTerminalView {
         if hostConnection == nil, let offer = hostsOffer {
             // A plain `ssh host` pane: a Mac path means nothing over there,
             // and only a Hosts connection can copy the file across.
-            offerHostsTabForPaste(offer.endpoint)
+            offerHostsTabForPaste(offer)
             return
         }
         if let connection = hostConnection {
@@ -578,39 +602,45 @@ class PaneView: LocalProcessTerminalView {
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         let reply = ReplyBuffer()
+        let eof = DispatchSemaphore(value: 0)
         output.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
-            if chunk.isEmpty { handle.readabilityHandler = nil } else { reply.append(chunk) }
+            if chunk.isEmpty { handle.readabilityHandler = nil; eof.signal() } else { reply.append(chunk) }
         }
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
-        do { try process.run() } catch { return .failure(.refused) }
+        // The writer owns its own descriptor and is its only closer, so the
+        // caller closing (or the system reusing) the original can't touch it.
+        let workerFd = dup(source.fd)
+        guard workerFd >= 0 else { return .failure(.unreadable) }
+        do { try process.run() } catch { close(workerFd); return .failure(.refused) }
         let writer = input.fileHandleForWriting
         // ssh exiting early must fail this write, not raise SIGPIPE in memterm.
         _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
         let streamed = UploadStream()
-        let fd = source.fd, size = source.size
+        let size = source.size
         Thread.detachNewThread {
+            defer { close(workerFd); try? writer.close(); streamed.finish() }
             var remaining = size
             var buffer = [UInt8](repeating: 0, count: 64 * 1024)
             while remaining > 0 {
-                let count = read(fd, &buffer, min(buffer.count, remaining))
-                if count <= 0 { streamed.fail(.changed); break }
-                if (try? writer.write(contentsOf: Data(buffer[0..<count]))) == nil { streamed.fail(.disconnected); break }
+                let count = read(workerFd, &buffer, min(buffer.count, remaining))
+                if count <= 0 { streamed.fail(.changed); return }
+                if (try? writer.write(contentsOf: Data(buffer[0..<count]))) == nil { streamed.fail(.disconnected); return }
                 remaining -= count
             }
-            try? writer.close()
-            streamed.finish()
         }
-        if exited.wait(timeout: deadline) == .timedOut {
+        func stop() {
             process.terminate()
-            try? writer.close()
-            if exited.wait(timeout: .now() + 5) == .timedOut { kill(process.processIdentifier, SIGKILL) }
+            if exited.wait(timeout: .now() + 3) == .timedOut { kill(process.processIdentifier, SIGKILL) }
+            output.fileHandleForReading.readabilityHandler = nil
+        }
+        // Child exit, writer completion and reply EOF all within the deadline.
+        guard exited.wait(timeout: deadline) == .success else { stop(); return .failure(.disconnected) }
+        guard streamed.done.wait(timeout: deadline) == .success, eof.wait(timeout: deadline) == .success else {
+            output.fileHandleForReading.readabilityHandler = nil
             return .failure(.disconnected)
         }
-        _ = streamed.done.wait(timeout: .now() + 5)
-        output.fileHandleForReading.readabilityHandler = nil
-        reply.append(output.fileHandleForReading.readDataToEndOfFile())
         if let failure = streamed.failure { return .failure(failure) }
         // 255 is ssh's own failure: here, no shared connection to ride.
         if process.terminationStatus == 255 { return .failure(.disconnected) }
@@ -634,7 +664,8 @@ class PaneView: LocalProcessTerminalView {
         return process.terminationStatus == 0
     }
 
-    private func offerHostsTabForPaste(_ endpoint: HostEndpoint) {
+    private func offerHostsTabForPaste(_ offer: (endpoint: HostEndpoint, identity: String)) {
+        let endpoint = offer.endpoint
         let name = endpoint.alias ?? endpoint.hostname
         let alert = NSAlert()
         alert.messageText = "Copy this to \(name)?"
@@ -646,7 +677,8 @@ class PaneView: LocalProcessTerminalView {
             guard let self, response == .alertFirstButtonReturn,
                   let app = NSApp.delegate as? MemtermAppDelegate else { return }
             // Re-read when the button is pressed: the sheet may have sat open.
-            guard let live = self.liveHostsOfferCandidate(), live.endpoint == endpoint else { NSSound.beep(); return }
+            guard let live = self.liveHostsOfferCandidate(), live.endpoint == endpoint,
+                  live.identity == offer.identity else { NSSound.beep(); return }
             app.reopenAsHostsTab(live.endpoint, from: self, sourceIdentity: live.identity)
         }
         if let window { alert.beginSheetModal(for: window, completionHandler: handle) } else { handle(alert.runModal()) }

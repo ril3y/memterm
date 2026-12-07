@@ -548,12 +548,6 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         return pane
     }
 
-    /// Reopen as a Hosts tab: a Hosts pane not yet in any tab, to be
-    /// confirmed before it replaces anything.
-    func makeProvisionalHostPane(connection: HostConnection, frame: NSRect) -> PaneView {
-        makeHostPane(frame: frame, connection: connection)
-    }
-
     /// `replacement` (already running) takes `pane`'s exact place: split,
     /// size, position. This tab takes over its wiring; `pane` leaves the tab
     /// still alive, for the caller to give its own tab.
@@ -1290,7 +1284,8 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     }
 
     func processTerminated(source: TerminalView, exitCode: Int32?) {
-        guard let pane = source as? PaneView else { return }
+        // Only a pane this tab holds right now may close it (Codex review 4).
+        guard let pane = source as? PaneView, allPanes().contains(where: { $0 === pane }) else { return }
         // FR-56 (amended): a shell dying on its own archives too — the
         // close_reason column tells it apart from a user gesture.
         close(pane: pane, reason: .shellExited)

@@ -153,13 +153,6 @@ public struct HostConnection: Equatable, Sendable {
         common + ["-O", "check", "--", destination]
     }
 
-    /// Opens the shared connection in the background without any prompt
-    /// (works with keys; fails, rather than asks, for a password or an
-    /// unknown host key).
-    public func quietMasterArguments() -> [String] {
-        common + ["-o", "ControlMaster=yes", "-o", "ControlPersist=600", "-o", "BatchMode=yes",
-                  "-f", "-N", "--", destination]
-    }
 
     /// Copies stdin to the host's store and prints the file's path there.
     /// Only ever rides an existing connection: never prompts, never dials.
