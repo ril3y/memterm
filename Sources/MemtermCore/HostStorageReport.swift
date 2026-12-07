@@ -80,11 +80,20 @@ public struct HostStorageReport: Equatable, Sendable {
     }
 
     /// e.g. "Codex sessions are on RAM storage"; nil when nothing is.
+    /// Qualified for folders not created yet (only an ancestor was
+    /// measured) and for a report from an earlier connection.
     public var headline: String? {
-        let volatile = entries.filter { !$0.failed && $0.unusable == nil && $0.storageClass == .volatile }.map(\.label)
-        guard !volatile.isEmpty else { return nil }
-        let names = volatile.count == 1 ? volatile[0]
-            : volatile.dropLast().joined(separator: ", ") + " and " + volatile.last!
-        return "\(names) \(volatile.count == 1 ? "is" : "are") on RAM storage"
+        func names(_ list: [String]) -> String {
+            list.count == 1 ? list[0] : list.dropLast().joined(separator: ", ") + " and " + list.last!
+        }
+        let volatile = entries.filter { !$0.failed && $0.unusable == nil && $0.storageClass == .volatile }
+        let measured = volatile.filter { $0.exists != false }.map(\.label)
+        let estimated = volatile.filter { $0.exists == false }.map(\.label)
+        var parts: [String] = []
+        if !measured.isEmpty { parts.append("\(names(measured)) \(measured.count == 1 ? "is" : "are") on RAM storage") }
+        if !estimated.isEmpty { parts.append("\(names(estimated)) would be (not created yet)") }
+        guard !parts.isEmpty else { return nil }
+        if measured.isEmpty { parts[0] = parts[0].replacingOccurrences(of: " would be (not created yet)", with: " would be on RAM storage (not created yet)") }
+        return (historicalSince == nil ? "" : "Last connection: ") + parts.joined(separator: "; ")
     }
 }

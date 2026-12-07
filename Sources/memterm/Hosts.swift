@@ -675,48 +675,10 @@ extension MemtermAppDelegate {
     /// killed. Only a clean exit with a strict framed reply counts.
     nonisolated static func runInlineHelper(_ request: HostHelperRequest, connection: HostConnection) -> HostHelperResponse? {
         guard let input = try? request.encode() else { return nil }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = connection.inlineHelperArguments()
-        let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
-        process.standardInput = stdin
-        process.standardOutput = stdout
-        process.standardError = stderr
-        let out = ReplyBuffer(limit: HostHelperResponse.maxBytes)
-        let err = ReplyBuffer(limit: 64 * 1024)
-        let outDone = DispatchSemaphore(value: 0), errDone = DispatchSemaphore(value: 0)
-        stdout.fileHandleForReading.readabilityHandler = { h in
-            let c = h.availableData
-            if c.isEmpty { h.readabilityHandler = nil; outDone.signal() } else { out.append(c) }
-        }
-        stderr.fileHandleForReading.readabilityHandler = { h in
-            let c = h.availableData
-            if c.isEmpty { h.readabilityHandler = nil; errDone.signal() } else { err.append(c) }
-        }
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        let deadline = DispatchTime.now() + 20
-        guard (try? process.run()) != nil else { return nil }
-        let writer = stdin.fileHandleForWriting
-        _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
-        let wrote = UploadStream()
-        Thread.detachNewThread {
-            defer { try? writer.close(); wrote.finish() }
-            if (try? writer.write(contentsOf: input)) == nil { wrote.fail(.disconnected) }
-        }
-        func stop() {
-            process.terminate()
-            if exited.wait(timeout: .now() + 3) == .timedOut { kill(process.processIdentifier, SIGKILL); _ = exited.wait(timeout: .now() + 2) }
-            stdout.fileHandleForReading.readabilityHandler = nil
-            stderr.fileHandleForReading.readabilityHandler = nil
-        }
-        guard exited.wait(timeout: deadline) == .success, wrote.done.wait(timeout: deadline) == .success,
-              outDone.wait(timeout: deadline) == .success, errDone.wait(timeout: deadline) == .success else {
-            stop()
-            return nil
-        }
-        guard wrote.failure == nil, process.terminationStatus == 0, !out.overflowed else { return nil }
-        return try? HostHelperResponse.parse(out.data)
+        let outcome = BoundedProcess.run(executable: "/usr/bin/ssh", arguments: connection.inlineHelperArguments(),
+                                         input: input, deadline: 20, outputLimit: HostHelperResponse.maxBytes)
+        guard outcome.succeeded else { return nil }
+        return try? HostHelperResponse.parse(outcome.stdout)
     }
 
     /// Who the host is and what survives a reboot there: the store and the

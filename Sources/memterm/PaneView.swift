@@ -604,66 +604,27 @@ class PaneView: LocalProcessTerminalView {
         return .success((fd, Int(info.st_size)))
     }
 
-    /// Streams exactly the checked size into ssh on its own thread, under
-    /// one deadline that starts before launch (a host that stops reading
-    /// can't hang the paste); drains a bounded reply as it runs. The host
-    /// publishes only if exactly that many bytes arrived.
+    /// Streams exactly the checked size into ssh under one deadline
+    /// (BoundedProcess: a host that stops reading can't hang the paste; only
+    /// a still-running ssh is ever signalled). The host publishes only if
+    /// exactly that many bytes arrived.
     nonisolated private static func runUpload(source: (path: String, fd: Int32, size: Int),
                                               connection: HostConnection) -> Result<String, UploadFailure> {
         let name = ImagePaste.remoteFileName(forLocalPath: source.path)
-        let deadline = DispatchTime.now() + 60
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = connection.uploadArguments(fileName: name, size: source.size)
-        let input = Pipe(), output = Pipe()
-        process.standardInput = input
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        let reply = ReplyBuffer()
-        let eof = DispatchSemaphore(value: 0)
-        output.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty { handle.readabilityHandler = nil; eof.signal() } else { reply.append(chunk) }
-        }
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        // The writer owns its own descriptor and is its only closer, so the
-        // caller closing (or the system reusing) the original can't touch it.
-        let workerFd = dup(source.fd)
-        guard workerFd >= 0 else { return .failure(.unreadable) }
-        do { try process.run() } catch { close(workerFd); return .failure(.refused) }
-        let writer = input.fileHandleForWriting
-        // ssh exiting early must fail this write, not raise SIGPIPE in memterm.
-        _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
-        let streamed = UploadStream()
-        let size = source.size
-        Thread.detachNewThread {
-            defer { close(workerFd); try? writer.close(); streamed.finish() }
-            var remaining = size
-            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-            while remaining > 0 {
-                let count = read(workerFd, &buffer, min(buffer.count, remaining))
-                if count <= 0 { streamed.fail(.changed); return }
-                if (try? writer.write(contentsOf: Data(buffer[0..<count]))) == nil { streamed.fail(.disconnected); return }
-                remaining -= count
-            }
-        }
-        func stop() {
-            process.terminate()
-            if exited.wait(timeout: .now() + 3) == .timedOut { kill(process.processIdentifier, SIGKILL) }
-            output.fileHandleForReading.readabilityHandler = nil
-        }
-        // Child exit, writer completion and reply EOF all within the deadline.
-        guard exited.wait(timeout: deadline) == .success else { stop(); return .failure(.disconnected) }
-        guard streamed.done.wait(timeout: deadline) == .success, eof.wait(timeout: deadline) == .success else {
-            output.fileHandleForReading.readabilityHandler = nil
-            return .failure(.disconnected)
-        }
-        if let failure = streamed.failure { return .failure(failure) }
+        // The reader owns its own descriptor and is its only closer.
+        let fd = dup(source.fd)
+        guard fd >= 0 else { return .failure(.unreadable) }
+        let reader = SourceReader(fd: fd, size: source.size)
+        defer { reader.close() }
+        let outcome = BoundedProcess.run(executable: "/usr/bin/ssh",
+                                         arguments: connection.uploadArguments(fileName: name, size: source.size),
+                                         input: .chunks({ try reader.next() }), deadline: 60, outputLimit: 4096)
+        if reader.shortRead { return .failure(.changed) }
+        if outcome.timedOut || !outcome.inputWritten { return .failure(.disconnected) }
         // 255 is ssh's own failure: here, no shared connection to ride.
-        if process.terminationStatus == 255 { return .failure(.disconnected) }
-        guard process.terminationStatus == 0, !reply.overflowed,
-              let path = HostConnection.parseUploadReply(reply.data, expectedName: name) else { return .failure(.refused) }
+        if outcome.status == 255 { return .failure(.disconnected) }
+        guard outcome.succeeded,
+              let path = HostConnection.parseUploadReply(outcome.stdout, expectedName: name) else { return .failure(.refused) }
         return .success(path)
     }
 
@@ -980,35 +941,36 @@ class PaneView: LocalProcessTerminalView {
     }
 }
 
-/// A reply read while the upload runs, capped so a noisy host can't grow it.
-final class ReplyBuffer: @unchecked Sendable {
+
+
+/// Reads exactly `size` bytes of an upload's source, in chunks; a file that
+/// ends early is a short read (it changed while being copied).
+final class SourceReader: @unchecked Sendable {
     private let lock = NSLock()
-    private var bytes = Data()
-    private(set) var overflowed = false
-    private let limit: Int
+    private var fd: Int32
+    private var remaining: Int
+    private(set) var shortRead = false
 
-    init(limit: Int = 4096) { self.limit = limit }
+    init(fd: Int32, size: Int) {
+        self.fd = fd
+        self.remaining = size
+    }
 
-    func append(_ chunk: Data) {
+    struct Short: Error {}
+
+    func next() throws -> Data? {
         lock.lock(); defer { lock.unlock() }
-        if bytes.count + chunk.count > limit { overflowed = true; return }
-        bytes.append(chunk)
+        guard remaining > 0 else { return nil }
+        guard fd >= 0 else { throw Short() }
+        var buffer = [UInt8](repeating: 0, count: min(64 * 1024, remaining))
+        let count = read(fd, &buffer, buffer.count)
+        guard count > 0 else { shortRead = true; throw Short() }
+        remaining -= count
+        return Data(buffer[0..<count])
     }
 
-    var data: Data { lock.lock(); defer { lock.unlock() }; return bytes }
-}
-
-/// The upload writer thread's outcome.
-final class UploadStream: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: PaneView.UploadFailure?
-    let done = DispatchSemaphore(value: 0)
-
-    func fail(_ failure: PaneView.UploadFailure) {
-        lock.lock(); if stored == nil { stored = failure }; lock.unlock()
+    func close() {
+        lock.lock(); defer { lock.unlock() }
+        if fd >= 0 { Darwin.close(fd); fd = -1 }
     }
-
-    func finish() { done.signal() }
-
-    var failure: PaneView.UploadFailure? { lock.lock(); defer { lock.unlock() }; return stored }
 }

@@ -53,7 +53,10 @@ final class HostStorageReportTests: XCTestCase {
             "Other (/x): not usable (dangling)",
             "Broken (/y): couldn't check",
         ])
-        XCTAssertEqual(report.headline, "Hosts store and Claude sessions (default location) are on RAM storage")
+        XCTAssertEqual(report.headline,
+                       "Hosts store is on RAM storage; Claude sessions (default location) would be (not created yet)")
+        XCTAssertEqual(report.historical(since: "Dec 7 11:00").headline,
+                       "Last connection: Hosts store is on RAM storage; Claude sessions (default location) would be (not created yet)")
         XCTAssertNil(HostStorageReport(entries: [.init(label: "Hosts store", path: "/h", resolved: "/h", exists: true,
                                                        fstype: "apfs", unusable: nil)]).headline)
         XCTAssertEqual(report.historical(since: "Dec 7 11:00").lines.first, "From the last connection (Dec 7 11:00):")
