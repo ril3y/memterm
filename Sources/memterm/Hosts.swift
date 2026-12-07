@@ -11,7 +11,9 @@ extension MemtermAppDelegate {
     /// Private, short (Unix socket paths must fit 104 bytes): one control
     /// socket per enrolled host lives here.
     static var hostControlDirectory: String {
-        (NSTemporaryDirectory() as NSString).appendingPathComponent("memterm-ssh")
+        // Short on purpose: a socket path must fit 104 bytes with its
+        // generation suffix and OpenSSH's temporary name.
+        (NSTemporaryDirectory() as NSString).appendingPathComponent("mt")
     }
 
     /// The enrolled host a workspace lives on (nil: this Mac, or a host that
@@ -340,12 +342,15 @@ final class HostConnectCoordinator {
     /// The latest read-only storage check per host (helper slice 1).
     private(set) var reports: [String: HostStorageReport] = [:]
     private var reportRuns: [String: UUID] = [:]
-    /// Which generation each current report describes.
+    /// Which generation each current report describes, and which one a
+    /// run still in flight was asked to measure.
     private(set) var reportGenerations: [String: String] = [:]
+    private var reportRequested: [String: String] = [:]
 
-    func beginReport(_ id: String) -> UUID {
+    func beginReport(_ id: String, generation: String?) -> UUID {
         let token = UUID()
         reportRuns[id] = token
+        reportRequested[id] = generation
         return token
     }
 
@@ -355,14 +360,17 @@ final class HostConnectCoordinator {
         guard reportRuns[id] == token, status[id] == .connected, generation == current else { return }
         reports[id] = report
         reportGenerations[id] = generation
+        reportRequested[id] = nil
         onChange?()
     }
 
     /// A newer generation took over: the report becomes historical and a new
     /// check is due.
     func generationChanged(_ id: String, to current: String?) -> Bool {
-        guard let measured = reportGenerations[id], measured != current else { return false }
+        // A completed report, or a run still measuring an older generation.
+        guard let measured = reportGenerations[id] ?? reportRequested[id], measured != current else { return false }
         reportGenerations[id] = nil
+        reportRequested[id] = nil
         reportRuns[id] = nil
         if let report = reports[id], report.historicalSince == nil {
             reports[id] = report.historical(since: Date().formatted(date: .abbreviated, time: .shortened))
@@ -705,7 +713,7 @@ extension MemtermAppDelegate {
     func checkHostStorage(_ enrollmentId: String) {
         guard let enrollment = memory?.store.hostEnrollments().first(where: { $0.id == enrollmentId }),
               let connection = hostConnection(for: enrollment, quiet: true) else { return }
-        let token = HostConnectCoordinator.shared.beginReport(enrollmentId)
+        let token = HostConnectCoordinator.shared.beginReport(enrollmentId, generation: connection.currentGeneration()?.id)
         Task.detached(priority: .utility) {
             var entries: [HostStorageReport.Entry] = []
             // Every call of one check rides the same generation.

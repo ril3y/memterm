@@ -388,7 +388,13 @@ final class HostConnectionTests: XCTestCase {
         let text = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
         XCTAssertFalse(text.contains("OVERLAP"), text)
         XCTAssertEqual(text.components(separatedBy: "dial").count - 1, 2, "each logged in, one after the other")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: connection.controlPath + ".lock"), "lock released")
+        // The kernel lock is free again (the file itself stays, by design).
+        let probe = Process()
+        probe.executableURL = URL(fileURLWithPath: "/usr/bin/lockf")
+        probe.arguments = ["-k", "-t", "0", connection.controlPath + ".lock", "true"]
+        try probe.run()
+        probe.waitUntilExit()
+        XCTAssertEqual(probe.terminationStatus, 0, "lock released")
     }
 
     /// The master answers the check, then is gone: the join fails without
@@ -413,5 +419,76 @@ final class HostConnectionTests: XCTestCase {
                 withIntermediateDirectories: true)
         }
         XCTAssertEqual(run.log, "")
+    }
+
+    /// A lock left by a holder that died (kernel-released) never blocks the
+    /// next login.
+    func testALockHolderThatDiedDoesNotBlockTheNextLogin() throws {
+        let start = Date()
+        let run = try runWrapper(waitFirst: true, sshExits: [0], input: "\n") { wake in
+            let lock = wake.deletingLastPathComponent().appendingPathComponent("sock").path + ".lock"
+            let holder = Process()
+            holder.executableURL = URL(fileURLWithPath: "/usr/bin/lockf")
+            holder.arguments = ["-k", "-t", "0", lock, "sleep", "30"]
+            try holder.run()
+            Thread.sleep(forTimeInterval: 0.3)
+            kill(holder.processIdentifier, SIGKILL)  // dies holding it
+            holder.waitUntilExit()
+        }
+        XCTAssertEqual(run.log, "leader\n")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
+    }
+
+    /// A lock path that can't be used is a visible failure, never a wait.
+    func testAnUnusableLockPathFailsVisibly() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-badlock-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let connection = HostConnection(enrollment: row(), controlPath: "/nonexistent/memterm/sock")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = connection.paneWrapperArguments(waitFirst: false, wakeDirectory: dir.path, sshPath: "/usr/bin/false")
+        let out = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertTrue(text.contains("Could not take the login lock"), text)
+    }
+
+    /// The shell and Swift accept exactly the same selectors.
+    func testShellAndSwiftReadTheSameSelectors() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-sel-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let connection = HostConnection(enrollment: row(), controlPath: dir.appendingPathComponent("s").path)
+        func shellReads() throws -> String? {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", HostConnection.generationShellFunctions(controlPath: connection.controlPath)
+                                 + #"; curgen; printf '%s' "$g""#]
+            let out = Pipe()
+            process.standardOutput = out
+            try process.run()
+            process.waitUntilExit()
+            let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            return text.isEmpty ? nil : text
+        }
+        for fixture in ["0a1b2c3d4e5f6a7b\n", "0a1b2c3d4e5f6a7b", "0a1b2c3d4e5f6a7b\nextra\n", "0A1B2C3D4E5F6A7B\n",
+                        "0a1b2c3d\n", "0a1b2c3d4e5f6a7bb\n", "0a1b2c3d4e5f6a7\n\n", ""] {
+            try fixture.write(toFile: connection.selectorPath, atomically: true, encoding: .utf8)
+            XCTAssertEqual(try shellReads(), connection.currentGeneration()?.id, fixture.debugDescription)
+        }
+    }
+
+    /// This Mac's real temporary folder (49 bytes with its trailing slash):
+    /// the longest socket OpenSSH may make still fits.
+    func testTheProductionSocketPathFits() {
+        let temp = "/var/folders/n_/hnw0pf255dnb4vrpg5wtptx00000gn/T/"
+        XCTAssertEqual(temp.utf8.count, 49)
+        let path = HostConnection.controlPath(directory: temp + "mt", enrollmentId: UUID().uuidString)
+        XCTAssertLessThan(HostConnection(enrollment: row(), controlPath: path).longestSocketPath, 104)
     }
 }
