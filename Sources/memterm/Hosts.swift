@@ -268,12 +268,16 @@ extension MemtermAppDelegate {
         // Keep is the default: Return never closes a session.
         alert.addButton(withTitle: "Keep It in a Tab")
         alert.addButton(withTitle: "Close It")
+        // Return keeps it; Close has no key equivalent (Escape can't close it).
+        alert.buttons[0].keyEquivalent = "\r"
+        alert.buttons[1].keyEquivalent = ""
         let decide: (NSApplication.ModalResponse) -> Void = { [weak original, weak source] response in
             guard response == .alertSecondButtonReturn, let original, let source,
                   original.allPanes().contains(where: { $0 === source }) else { return }
             // Only the same ssh process the person agreed to close: if it
             // ended (or something else runs there now), leave the tab be.
-            guard source.liveHostsOfferCandidate()?.identity == job.sourceIdentity else { NSSound.beep(); return }
+            let live = source.liveHostsOfferCandidate()
+            guard live?.identity == job.sourceIdentity, live?.endpoint == job.endpoint else { NSSound.beep(); return }
             original.close(pane: source)
         }
         if let window = tab.window { alert.beginSheetModal(for: window, completionHandler: decide) } else { decide(alert.runModal()) }
