@@ -1148,6 +1148,15 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         refreshWorkspaceChips()
     }
 
+    /// Drops a tab whose pane moved elsewhere (Reopen's login tab): nothing
+    /// to archive or close, it only leaves the strip.
+    func discardEmptyTab(_ controller: TerminalWindowController) {
+        controller.host?.detach(controller)
+        controllers.removeAll { $0 === controller }
+        memory?.scheduleTopologySave()
+        refreshWorkspaceChips()
+    }
+
     /// View ▸ Hex View (⌘⇧X) — the per-pane hex lens; serial panes only.
     @objc func toggleHexView(_ sender: Any?) {
         guard let serial = keyController()?.currentPane() as? SerialPaneView else {

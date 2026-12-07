@@ -23,6 +23,15 @@ enum ProcessInspector {
         return Array(buf.prefix(Int(n)))
     }
 
+    /// The kernel's path to the process's executable (not argv[0], which a
+    /// program can set to anything).
+    static func executablePath(of pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return nil }
+        return String(cString: buf)
+    }
+
     /// Foreground process group of the pane's tty, read from the master side.
     static func foregroundPgid(masterFd: Int32) -> pid_t? {
         guard masterFd >= 0 else { return nil }

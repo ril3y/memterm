@@ -77,11 +77,18 @@ class PaneView: LocalProcessTerminalView {
         guard hostConnection == nil, let process, process.running,
               let pgid = ProcessInspector.foregroundPgid(masterFd: process.childfd), pgid != process.shellPid,
               let start = ProcessInspector.startTime(of: pgid), let argv = ProcessInspector.argv(of: pgid),
+              let executable = ProcessInspector.executablePath(of: pgid), Self.isSupportedSSH(executable),
               ProcessInspector.startTime(of: pgid) == start,
               let endpoint = HostEndpoint.fromSSHArgv(argv),
               (NSApp.delegate as? MemtermAppDelegate)?.hostsEnrollmentMatches(endpoint).count ?? 0 <= 1
         else { return nil }
         return (endpoint, "\(pgid):\(start)")
+    }
+
+    /// The system OpenSSH, or Homebrew's (by its real path, not argv[0]).
+    static func isSupportedSSH(_ path: String) -> Bool {
+        path == "/usr/bin/ssh"
+            || ((path.hasPrefix("/opt/homebrew/") || path.hasPrefix("/usr/local/")) && path.hasSuffix("/bin/ssh"))
     }
 
     /// Called by the 2 s poll. The chip shows for a qualifying ssh process
@@ -349,7 +356,11 @@ class PaneView: LocalProcessTerminalView {
     /// value (selection survives streaming output while no app tracks the
     /// mouse); after, so a mouse-mode change parsed from THIS chunk reaches
     /// event routing before the next click.
+    /// Bytes the pty has printed (a Reopen waits for its new session's first output).
+    private(set) var outputSeen = 0
+
     override func dataReceived(slice: ArraySlice<UInt8>) {
+        outputSeen += slice.count
         syncAllowMouseReporting()
         super.dataReceived(slice: slice)
         syncAllowMouseReporting()
@@ -458,7 +469,7 @@ class PaneView: LocalProcessTerminalView {
     /// connection, then pastes the host paths, all or nothing (Codex
     /// reviews 2026-12-07). It never opens a new connection or prompts. The
     /// paste lands only if this pane is still on the same ssh session that
-    /// it started on; otherwise the copies are removed and nothing is typed.
+    /// it started on; otherwise nothing is typed and the person is told.
     private func upload(_ paths: [String], over connection: HostConnection) {
         let host = connection.enrollment.label
         guard let session = hostSessionIdentity() else {
@@ -466,6 +477,13 @@ class PaneView: LocalProcessTerminalView {
             return
         }
         Task.detached(priority: .userInitiated) {
+            // Only over an established shared connection (not mid-login).
+            guard Self.connectionAnswers(connection) else {
+                await MainActor.run { [weak self] in
+                    self?.showUploadFailure(host: host, reasons: ["Not connected: log in to \(host) in this tab first."])
+                }
+                return
+            }
             // Every source is checked before anything is sent.
             var sources: [(path: String, fd: Int32, size: Int)] = []
             var failures: [String] = []
@@ -495,11 +513,12 @@ class PaneView: LocalProcessTerminalView {
                 return true
             }
             if !pasted {
-                if !copied.isEmpty { Self.removeRemote(copied, connection: connection) }
-                await MainActor.run { [weak self] in
-                    self?.showUploadFailure(host: host, reasons: failed.isEmpty
-                        ? ["This tab's connection changed before the copy finished."] : failed)
-                }
+                // Copies already on the host are left alone (deleting them
+                // later can't prove they are still ours) and listed instead.
+                var reasons = failed.isEmpty ? ["This tab's connection changed before the copy finished."] : failed
+                if !copied.isEmpty { reasons.append("Already copied, not pasted: " + copied.joined(separator: ", ")) }
+                let shown = reasons
+                await MainActor.run { [weak self] in self?.showUploadFailure(host: host, reasons: shown) }
             }
         }
     }
@@ -543,15 +562,17 @@ class PaneView: LocalProcessTerminalView {
         return .success((fd, Int(info.st_size)))
     }
 
-    /// Streams exactly the checked size into ssh (a file that grows is cut
-    /// off; one that shrinks fails), drains a bounded reply while it runs,
-    /// and gives up after 60 s.
+    /// Streams exactly the checked size into ssh on its own thread, under
+    /// one deadline that starts before launch (a host that stops reading
+    /// can't hang the paste); drains a bounded reply as it runs. The host
+    /// publishes only if exactly that many bytes arrived.
     nonisolated private static func runUpload(source: (path: String, fd: Int32, size: Int),
                                               connection: HostConnection) -> Result<String, UploadFailure> {
         let name = ImagePaste.remoteFileName(forLocalPath: source.path)
+        let deadline = DispatchTime.now() + 60
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = connection.uploadArguments(fileName: name)
+        process.arguments = connection.uploadArguments(fileName: name, size: source.size)
         let input = Pipe(), output = Pipe()
         process.standardInput = input
         process.standardOutput = output
@@ -561,31 +582,36 @@ class PaneView: LocalProcessTerminalView {
             let chunk = handle.availableData
             if chunk.isEmpty { handle.readabilityHandler = nil } else { reply.append(chunk) }
         }
-        let done = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in done.signal() }
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         do { try process.run() } catch { return .failure(.refused) }
-        var shortRead = false
         let writer = input.fileHandleForWriting
         // ssh exiting early must fail this write, not raise SIGPIPE in memterm.
         _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
-        var remaining = source.size
-        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-        while remaining > 0 {
-            let count = read(source.fd, &buffer, min(buffer.count, remaining))
-            if count <= 0 { shortRead = true; break }
-            do { try writer.write(contentsOf: Data(buffer[0..<count])) } catch { break }
-            remaining -= count
+        let streamed = UploadStream()
+        let fd = source.fd, size = source.size
+        Thread.detachNewThread {
+            var remaining = size
+            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+            while remaining > 0 {
+                let count = read(fd, &buffer, min(buffer.count, remaining))
+                if count <= 0 { streamed.fail(.changed); break }
+                if (try? writer.write(contentsOf: Data(buffer[0..<count]))) == nil { streamed.fail(.disconnected); break }
+                remaining -= count
+            }
+            try? writer.close()
+            streamed.finish()
         }
-        try? writer.close()
-        if shortRead { process.terminate() }
-        if done.wait(timeout: .now() + 60) == .timedOut {
+        if exited.wait(timeout: deadline) == .timedOut {
             process.terminate()
-            _ = done.wait(timeout: .now() + 5)
+            try? writer.close()
+            if exited.wait(timeout: .now() + 5) == .timedOut { kill(process.processIdentifier, SIGKILL) }
             return .failure(.disconnected)
         }
+        _ = streamed.done.wait(timeout: .now() + 5)
         output.fileHandleForReading.readabilityHandler = nil
         reply.append(output.fileHandleForReading.readDataToEndOfFile())
-        if shortRead { return .failure(.changed) }
+        if let failure = streamed.failure { return .failure(failure) }
         // 255 is ssh's own failure: here, no shared connection to ride.
         if process.terminationStatus == 255 { return .failure(.disconnected) }
         guard process.terminationStatus == 0, !reply.overflowed,
@@ -593,17 +619,19 @@ class PaneView: LocalProcessTerminalView {
         return .success(path)
     }
 
-    nonisolated private static func removeRemote(_ paths: [String], connection: HostConnection) {
+    /// Whether the shared connection answers right now (never prompts).
+    nonisolated private static func connectionAnswers(_ connection: HostConnection) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = connection.cleanupArguments(paths: paths)
+        process.arguments = connection.checkArguments()
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         let done = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in done.signal() }
-        guard (try? process.run()) != nil else { return }
-        if done.wait(timeout: .now() + 20) == .timedOut { process.terminate() }
+        guard (try? process.run()) != nil else { return false }
+        if done.wait(timeout: .now() + 5) == .timedOut { process.terminate(); return false }
+        return process.terminationStatus == 0
     }
 
     private func offerHostsTabForPaste(_ endpoint: HostEndpoint) {
@@ -915,4 +943,19 @@ final class ReplyBuffer: @unchecked Sendable {
     }
 
     var data: Data { lock.lock(); defer { lock.unlock() }; return bytes }
+}
+
+/// The upload writer thread's outcome.
+final class UploadStream: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: PaneView.UploadFailure?
+    let done = DispatchSemaphore(value: 0)
+
+    func fail(_ failure: PaneView.UploadFailure) {
+        lock.lock(); if stored == nil { stored = failure }; lock.unlock()
+    }
+
+    func finish() { done.signal() }
+
+    var failure: PaneView.UploadFailure? { lock.lock(); defer { lock.unlock() }; return stored }
 }

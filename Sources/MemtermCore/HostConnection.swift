@@ -161,24 +161,12 @@ public struct HostConnection: Equatable, Sendable {
                   "-f", "-N", "--", destination]
     }
 
-    /// Removes files this Mac just published (a multi-file paste that failed
-    /// part-way leaves nothing behind). Only ever given paths the host
-    /// itself returned for this paste.
-    public static func cleanupScript(paths: [String]) -> String {
-        "rm -f -- " + paths.map(quote).joined(separator: " ")
-    }
-
-    public func cleanupArguments(paths: [String]) -> [String] {
-        common + ["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false",
-                  "-T", "--", destination, "sh -c " + Self.quote(Self.cleanupScript(paths: paths))]
-    }
-
     /// Copies stdin to the host's store and prints the file's path there.
     /// Only ever rides an existing connection: never prompts, never dials.
-    public func uploadArguments(fileName: String) -> [String] {
+    public func uploadArguments(fileName: String, size: Int) -> [String] {
         common + ["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false",
                   "-T", "--", destination,
-                  Self.uploadCommand(storeRoot: enrollment.storeRoot, fileName: fileName)]
+                  Self.uploadCommand(storeRoot: enrollment.storeRoot, fileName: fileName, size: size)]
     }
 
     /// The upload's reply: exactly one absolute, control-free path and its
@@ -196,37 +184,37 @@ public struct HostConnection: Equatable, Sendable {
     }
 
     /// Run through `sh` whatever the login shell is (fish, csh).
-    public static func uploadCommand(storeRoot: String, fileName: String) -> String {
-        "sh -c " + quote(uploadScript(storeRoot: storeRoot, fileName: fileName))
+    public static func uploadCommand(storeRoot: String, fileName: String, size: Int) -> String {
+        "sh -c " + quote(uploadScript(storeRoot: storeRoot, fileName: fileName, size: size))
     }
 
     /// Writes stdin into `<store root>/pasted/<fileName>` (Codex reviews
-    /// 2026-12-07). Only the store root and its `pasted` folder are ever
-    /// created (one level each, never parents), and each must be a real
-    /// directory owned by this account. The final name must not exist in
-    /// any form. Bytes go to a staging file created exclusively; only a
-    /// staging file this run created is ever removed. Publication is a hard
-    /// link (never replaces), confirmed by inode. Prints the published path.
-    public static func uploadScript(storeRoot: String, fileName: String) -> String {
-        let root: String
-        if storeRoot == "~" {
-            root = #""$HOME""#
-        } else if storeRoot.hasPrefix("~/") {
-            root = #""$HOME"/"# + quote(String(storeRoot.dropFirst(2)))
-        } else {
-            root = quote(storeRoot)
-        }
+    /// 2026-12-07). The store root must sit under the account's home
+    /// (`~/…`); every folder from home down, and `pasted`, is created one
+    /// level at a time and must be a real directory owned by this account
+    /// (other roots are refused until the helper can check them). The final
+    /// name must not exist in any form. Bytes go to a staging file created
+    /// exclusively and are published only if exactly `size` bytes arrived;
+    /// only a staging file this run created is ever removed. Publication is a
+    /// hard link (never replaces), confirmed by inode. Prints the path.
+    public static func uploadScript(storeRoot: String, fileName: String, size: Int) -> String {
+        let components = storeRoot == "~" ? [] : storeRoot.hasPrefix("~/")
+            ? storeRoot.dropFirst(2).split(separator: "/").map(String.init) : nil
+        guard let components, !components.contains(where: { $0 == ".." || $0 == "." }) else { return "exit 3" }
         let name = quote(fileName)
         let inode = #"ls -di "$1" 2>/dev/null | awk '{print $1}'"#
+        let folders = (components + ["pasted"]).map(quote).joined(separator: " ")
         return [
             "umask 077",
-            "r=\(root); d=\"$r\"/pasted; f=\"$d\"/\(name); t=\"$d\"/.\(name).staging; u=$(id -u)",
-            #"for p in "$r" "$d"; do [ -L "$p" ] && exit 3; [ -e "$p" ] || mkdir "$p" || exit 3; [ -d "$p" ] && [ ! -L "$p" ] || exit 3; [ "$(ls -ldn "$p" | awk '{print $3}')" = "$u" ] || exit 3; done"#,
+            "u=$(id -u); p=\"$HOME\"",
+            "for c in \(folders); do p=\"$p/$c\"; [ -L \"$p\" ] && exit 3; [ -e \"$p\" ] || mkdir \"$p\" || exit 3; [ -d \"$p\" ] && [ ! -L \"$p\" ] || exit 3; [ \"$(ls -ldn \"$p\" | awk '{print $3}')\" = \"$u\" ] || exit 3; done",
+            "d=\"$p\"; f=\"$d\"/\(name); t=\"$d\"/.\(name).staging",
             #"chmod 700 "$d" || exit 3"#,
             #"if [ -e "$f" ] || [ -L "$f" ]; then exit 6; fi"#,
             "ino() { \(inode); }",
             #"set -C; ( : > "$t" ) 2>/dev/null || exit 4"#,
             #"cat >> "$t" || { rm -f "$t"; exit 4; }"#,
+            "[ \"$(wc -c < \"$t\" | tr -d ' ')\" = \"\(size)\" ] || { rm -f \"$t\"; exit 7; }",
             #"ln "$t" "$f" 2>/dev/null || { rm -f "$t"; exit 5; }"#,
             #"if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(ino "$f")" = "$(ino "$t")" ]; then rm -f "$t"; printf '%s\n' "$f"; exit 0; fi"#,
             #"if [ -d "$f" ] && [ "$(ino "$f/${t##*/}")" = "$(ino "$t")" ]; then rm -f "$f/${t##*/}"; fi; rm -f "$t"; exit 5"#,

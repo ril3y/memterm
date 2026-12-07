@@ -102,9 +102,12 @@ struct TerminalScreen: View {
             .onChange(of: photoItem) { _, item in
                 guard let item else { return }
                 photoItem = nil
+                // The attachment this photo was chosen for; a reattach while
+                // it loads (even to this pane) drops it.
+                let attachment = session.attachmentGeneration
                 Task { @MainActor in
                     if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
-                        pasteImage(image)
+                        pasteImage(image, attachment: attachment)
                     }
                 }
             }
@@ -141,14 +144,14 @@ struct TerminalScreen: View {
 
     /// The Mac saves the image and types its path into the pane (copied to
     /// the host first on a Hosts tab); Claude Code and Codex attach it.
-    private func pasteImage(_ image: UIImage) {
+    private func pasteImage(_ image: UIImage, attachment: Int) {
         guard session.phase == .attached(paneId: paneId), let data = PhoneImage.prepare(image) else { return }
-        session.pasteImage(data)
+        session.pasteImage(data, attachment: attachment)
         followRequest += 1
     }
 
     private func pasteCopiedImage() {
-        if let image = UIPasteboard.general.image { pasteImage(image) }
+        if let image = UIPasteboard.general.image { pasteImage(image, attachment: session.attachmentGeneration) }
     }
 
     private func send(_ bytes: Data) {

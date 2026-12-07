@@ -275,6 +275,27 @@ final class HostSessionTests: XCTestCase {
             .compactMap(RemoteMessage.decode)
     }
 
+    /// Codex review 3: a photo chosen for one attachment never lands in a
+    /// later one, even a re-attach of the same pane; chunks name their pane.
+    func testAPhotoOnlyGoesToTheAttachmentItWasChosenFor() throws {
+        session.start(); authenticate()
+        let keys = try completeHandshake()
+        try send(.tree(tree(panes: ["p1"])), with: keys)
+        session.attach(paneId: "p1")
+        let chosen = session.attachmentGeneration
+        session.detach()
+        session.attach(paneId: "p1")
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 1, 2, 3])
+        session.pasteImage(jpeg, attachment: chosen)  // chosen before the re-attach: dropped
+        session.pasteImage(jpeg, attachment: session.attachmentGeneration)
+        // Records open once, in order: read them all at the end.
+        let chunks = try sentMessages(with: keys).compactMap { message -> String? in
+            if case .imageChunk(let pane, _, _, _, _) = message { return pane }
+            return nil
+        }
+        XCTAssertEqual(chunks, ["p1"], "only the current attachment's photo was sent, naming its pane")
+    }
+
     func testRefusedUnknownPaneReturnsToTheTreeAndAsksForAFreshOne() throws {
         let keys = try attachedSession()
         try send(.refused(reason: "unknown-pane"), with: keys)

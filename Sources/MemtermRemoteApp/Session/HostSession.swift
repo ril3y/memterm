@@ -57,6 +57,9 @@ public final class HostSession: ObservableObject {
     /// The Mac's row number of the oldest history row in the latest screen
     /// (nil: the Mac does not page history, or there is none to page).
     public private(set) var screenHistoryStart: Int?
+    /// Counts attachments: something started for one (a photo still
+    /// loading) must not land in a later one, even of the same pane.
+    public private(set) var attachmentGeneration = 0
     /// A page of older history: (before, start, text).
     public var onHistoryPage: ((Int, Int, String) -> Void)?
     public private(set) var attachmentHistory: String?
@@ -191,6 +194,7 @@ public final class HostSession: ObservableObject {
     /// corrected and not merely reported. Do not "fix" this into waiting for
     /// `.screen` first.
     public func attach(paneId: String) {
+        attachmentGeneration += 1
         notice = nil
         attachedPaneId = paneId
         lastAttachedPaneId = paneId
@@ -212,8 +216,8 @@ public final class HostSession: ObservableObject {
 
     /// Pastes an image (PNG or JPEG bytes) into the attached pane: the Mac
     /// types its path there, as if pasted on the Mac. Sent in chunks.
-    public func pasteImage(_ data: Data) {
-        guard let paneId = attachedPaneId, !data.isEmpty else { return }
+    public func pasteImage(_ data: Data, attachment: Int) {
+        guard attachment == attachmentGeneration, let paneId = attachedPaneId, !data.isEmpty else { return }
         let id = UUID().uuidString
         let chunks = RemoteImageAssembler.chunks(of: data)
         guard chunks.count <= RemoteImageAssembler.maxChunks else { return }

@@ -177,51 +177,125 @@ extension MemtermAppDelegate {
 
     /// Reopen as a Hosts tab (founder decisions 2026-12-07): the Hosts
     /// session takes the source pane's exact place, and the live original
-    /// moves to an adjacent "Original SSH" tab. The shared connection is
-    /// readied first: an existing one, or a quiet key login. If the host
-    /// needs a password or a new host key, the person is asked first and
-    /// logs in inside the new pane. Nothing changes if the source pane's ssh
-    /// is gone or different by then.
+    /// moves to an adjacent "Original SSH" tab. Nothing is swapped until the
+    /// new session is confirmed (Codex review 3): the shared connection
+    /// answers, the new pane's own ssh runs, and the host has printed to it.
+    /// With key login that happens off-screen; otherwise the person logs in
+    /// in a temporary "Logging in" tab, and a failed or abandoned login
+    /// changes nothing. The source's ssh process, destination and saved host
+    /// are checked again at the moment of the swap.
     func reopenAsHostsTab(_ endpoint: HostEndpoint, from source: PaneView, sourceIdentity: String) {
         guard !source.hostsReopenPending, let enrollment = enrollment(for: endpoint),
-              let connection = hostConnection(for: enrollment) else { return }
+              let connection = hostConnection(for: enrollment),
+              let host = hosts.first(where: { $0.tab(containing: source) != nil }),
+              let sourceTab = host.tab(containing: source) else { return }
         source.hostsReopenPending = true
+        let job = ReopenJob(endpoint: endpoint, enrollment: enrollment, connection: connection,
+                            sourceIdentity: sourceIdentity)
         Task.detached(priority: .userInitiated) {
             let ready = Self.readyConnection(connection)
             await MainActor.run { [weak self, weak source] in
                 guard let self, let source else { return }
-                source.hostsReopenPending = false
                 if ready {
-                    self.finishReopen(connection, source: source, sourceIdentity: sourceIdentity)
+                    let pane = sourceTab.makeProvisionalHostPane(connection: connection, frame: source.frame)
+                    self.confirmThenSwap(job, pane: pane, loginTab: nil, source: source, timeout: 20)
                     return
                 }
                 let alert = NSAlert()
                 alert.messageText = "Log in to \(enrollment.label)?"
                 alert.informativeText = "memterm couldn't connect without asking (a password, a key passphrase or a new host key is needed). "
-                    + "Open the Hosts session in this pane and log in there? Your current session moves to an \"Original SSH\" tab beside it."
-                alert.addButton(withTitle: "Open and Log In")
+                    + "Log in in a new tab; once you're in, that session replaces this pane and your current one moves to an \"Original SSH\" tab. "
+                    + "If you don't finish logging in, nothing changes."
+                alert.addButton(withTitle: "Log In")
                 alert.addButton(withTitle: "Cancel")
-                let finish: (NSApplication.ModalResponse) -> Void = { [weak self, weak source] response in
-                    guard response == .alertFirstButtonReturn, let self, let source else { return }
-                    self.finishReopen(connection, source: source, sourceIdentity: sourceIdentity)
+                let proceed: (NSApplication.ModalResponse) -> Void = { [weak self, weak source] response in
+                    guard let self, let source else { return }
+                    guard response == .alertFirstButtonReturn,
+                          let login = TerminalWindowController(app: self, workspaceId: sourceTab.workspaceId,
+                                                               initialHost: connection) as TerminalWindowController?,
+                          let pane = login.allPanes().first else {
+                        source.hostsReopenPending = false
+                        return
+                    }
+                    login.customTitle = "Logging in to \(enrollment.label)"
+                    self.adoptTab(login, into: host, after: sourceTab)
+                    host.select(login, revealing: true)
+                    self.confirmThenSwap(job, pane: pane, loginTab: login, source: source, timeout: 300)
                 }
-                if let window = source.window { alert.beginSheetModal(for: window, completionHandler: finish) }
-                else { finish(alert.runModal()) }
+                if let window = source.window { alert.beginSheetModal(for: window, completionHandler: proceed) }
+                else { proceed(alert.runModal()) }
             }
         }
     }
 
-    private func finishReopen(_ connection: HostConnection, source: PaneView, sourceIdentity: String) {
-        guard source.liveHostsOfferCandidate()?.identity == sourceIdentity,
+    struct ReopenJob {
+        let endpoint: HostEndpoint
+        let enrollment: HostEnrollmentRow
+        let connection: HostConnection
+        let sourceIdentity: String
+    }
+
+    private func confirmThenSwap(_ job: ReopenJob, pane: PaneView, loginTab: TerminalWindowController?,
+                                 source: PaneView, timeout: TimeInterval) {
+        Task { @MainActor [weak self, weak source, weak pane, weak loginTab] in
+            let deadline = Date().addingTimeInterval(timeout)
+            var confirmed = false
+            while Date() < deadline {
+                guard let pane, pane.process?.running == true else { break }
+                // The login tab closed by the person: abandoned.
+                if loginTab != nil, loginTab?.host == nil { break }
+                if pane.hostSessionIdentity() != nil, pane.outputSeen > 0 {
+                    let connection = job.connection
+                    if await Task.detached(operation: { Self.connectionAnswers(connection) }).value {
+                        confirmed = true
+                        break
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            guard let self, let source else { return }
+            source.hostsReopenPending = false
+            guard confirmed, let pane else {
+                // Never confirmed: an off-screen pane is dropped; a login tab
+                // is left for the person to read or close.
+                if loginTab == nil { pane?.process?.terminate() }
+                NSSound.beep()
+                return
+            }
+            self.commitReopen(job, pane: pane, loginTab: loginTab, source: source)
+        }
+    }
+
+    private func commitReopen(_ job: ReopenJob, pane: PaneView, loginTab: TerminalWindowController?, source: PaneView) {
+        let live = source.liveHostsOfferCandidate()
+        guard live?.identity == job.sourceIdentity, live?.endpoint == job.endpoint,
+              memory?.store.hostEnrollments().contains(where: { $0 == job.enrollment }) == true,
               let host = hosts.first(where: { $0.tab(containing: source) != nil }),
-              let tab = host.tab(containing: source),
-              tab.swapInHostsPane(for: source, connection: connection) != nil else {
+              let tab = host.tab(containing: source), tab.swap(source, with: pane) else {
+            // The source changed while logging in: keep everything as it is.
+            if loginTab == nil { pane.process?.terminate() }
             NSSound.beep()
             return
         }
+        if let loginTab { discardEmptyTab(loginTab) }
         let original = TerminalWindowController(app: self, workspaceId: tab.workspaceId, adoptedPane: source)
         original.customTitle = "Original SSH"
         adoptTab(original, into: host, after: tab)
+        host.select(tab, revealing: true)
+    }
+
+    nonisolated static func connectionAnswers(_ connection: HostConnection) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.arguments = connection.checkArguments()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        guard (try? process.run()) != nil else { return false }
+        if done.wait(timeout: .now() + 5) == .timedOut { process.terminate(); return false }
+        return process.terminationStatus == 0
     }
 
     /// The shared connection is up, or a background key login brought it up.

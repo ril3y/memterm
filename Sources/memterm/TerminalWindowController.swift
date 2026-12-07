@@ -548,17 +548,23 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         return pane
     }
 
-    /// Reopen as a Hosts tab: a new Hosts pane takes `pane`'s exact place
-    /// (split, size, position). `pane` leaves this tab still alive, for the
-    /// caller to give its own tab. Nil if `pane` is not in this tab.
-    func swapInHostsPane(for pane: PaneView, connection: HostConnection) -> PaneView? {
-        guard allPanes().contains(where: { $0 === pane }) else { return nil }
-        let replacement = makeHostPane(frame: pane.frame, connection: connection)
+    /// Reopen as a Hosts tab: a Hosts pane not yet in any tab, to be
+    /// confirmed before it replaces anything.
+    func makeProvisionalHostPane(connection: HostConnection, frame: NSRect) -> PaneView {
+        makeHostPane(frame: frame, connection: connection)
+    }
+
+    /// `replacement` (already running) takes `pane`'s exact place: split,
+    /// size, position. This tab takes over its wiring; `pane` leaves the tab
+    /// still alive, for the caller to give its own tab.
+    func swap(_ pane: PaneView, with replacement: PaneView) -> Bool {
+        guard allPanes().contains(where: { $0 === pane }) else { return false }
+        stylePane(replacement)
         replace(pane, with: replacement)
         pane.translatesAutoresizingMaskIntoConstraints = true
         focusedPane = replacement
         if window != nil { window?.makeFirstResponder(replacement) }
-        return replacement
+        return true
     }
 
     private func terminalOptions() -> TerminalOptions {

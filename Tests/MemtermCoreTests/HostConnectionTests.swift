@@ -50,20 +50,20 @@ final class HostConnectionTests: XCTestCase {
 
     func testAnUploadOnlyRidesTheExistingConnection() {
         let connection = HostConnection(enrollment: row(), controlPath: "/s/abc")
-        let args = connection.uploadArguments(fileName: "paste-1.png")
+        let args = connection.uploadArguments(fileName: "paste-1.png", size: 9)
         XCTAssertTrue(args.contains("ControlMaster=no"))
         XCTAssertTrue(args.contains("BatchMode=yes"), "never prompts")
         XCTAssertTrue(args.contains("ProxyCommand=/usr/bin/false"), "no master: fail rather than dial a new connection")
         XCTAssertEqual(Array(args.suffix(3).prefix(2)), ["--", "192.168.1.113"])
-        XCTAssertEqual(args.last, HostConnection.uploadCommand(storeRoot: "~/.memterm", fileName: "paste-1.png"))
+        XCTAssertEqual(args.last, HostConnection.uploadCommand(storeRoot: "~/.memterm", fileName: "paste-1.png", size: 9))
     }
 
     /// Runs the real upload script under sh against a scratch home.
     private func upload(home: URL, root: String = "~/.memterm", name: String = "a-1.png",
-                        bytes: Data = Data("IMG".utf8)) throws -> (status: Int32, out: String) {
+                        bytes: Data = Data("IMG".utf8), declared: Int? = nil) throws -> (status: Int32, out: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", HostConnection.uploadScript(storeRoot: root, fileName: name)]
+        process.arguments = ["-c", HostConnection.uploadScript(storeRoot: root, fileName: name, size: declared ?? bytes.count)]
         process.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin"]
         let stdin = Pipe(), stdout = Pipe()
         process.standardInput = stdin
@@ -137,8 +137,8 @@ final class HostConnectionTests: XCTestCase {
     }
 
     func testTheUploadCommandRunsTheScriptThroughSh() {
-        let script = HostConnection.uploadScript(storeRoot: "~/.memterm", fileName: "a.png")
-        XCTAssertEqual(HostConnection.uploadCommand(storeRoot: "~/.memterm", fileName: "a.png"),
+        let script = HostConnection.uploadScript(storeRoot: "~/.memterm", fileName: "a.png", size: 1)
+        XCTAssertEqual(HostConnection.uploadCommand(storeRoot: "~/.memterm", fileName: "a.png", size: 1),
                        "sh -c '" + script.replacingOccurrences(of: "'", with: #"'\''"#) + "'")
     }
 
@@ -225,20 +225,6 @@ final class HostConnectionTests: XCTestCase {
         }
     }
 
-    /// Codex review 2 #5: a failed multi-file paste removes the copies it made.
-    func testCleanupRemovesOnlyTheNamedFiles() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let home = dir.appendingPathComponent("home")
-        _ = try upload(home: home, name: "a-1.png")
-        _ = try upload(home: home, name: "keep-2.png")
-        let pasted = home.appendingPathComponent(".memterm/pasted")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", HostConnection.cleanupScript(paths: [pasted.appendingPathComponent("a-1.png").path])]
-        try process.run(); process.waitUntilExit()
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: pasted.path), ["keep-2.png"])
-        XCTAssertEqual(HostConnection.cleanupScript(paths: ["/a b/it's.png"]), #"rm -f -- '/a b/it'\''s.png'"#)
-    }
 
     /// Reopen as a Hosts tab: check for a live shared connection, or open one
     /// without prompting (key login) before swapping the pane in.
@@ -249,5 +235,31 @@ final class HostConnectionTests: XCTestCase {
         for flag in ["ControlMaster=yes", "ControlPersist=600", "BatchMode=yes"] { XCTAssertTrue(open.contains(flag), flag) }
         XCTAssertEqual(Array(open.suffix(4)), ["-f", "-N", "--", "192.168.1.113"])
         XCTAssertTrue(open.contains("ClearAllForwardings=yes"))
+    }
+
+    /// Codex review 3: a short transfer is never published; every component
+    /// of the store root under home is checked; other roots wait for the helper.
+    func testOnlyTheWholeFileIsPublishedAndEveryComponentIsChecked() throws {
+        let fm = FileManager.default
+        var dir = try scratch()
+        var home = dir.appendingPathComponent("home")
+        XCTAssertNotEqual(try upload(home: home, bytes: Data("IMG".utf8), declared: 10).status, 0)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: home.appendingPathComponent(".memterm/pasted").path), [],
+                       "no final file and no staging file")
+        try? fm.removeItem(at: dir)
+        dir = try scratch(); home = dir.appendingPathComponent("home")
+        XCTAssertEqual(try upload(home: home, root: "~/a/b").status, 0, "nested root under home")
+        XCTAssertTrue(fm.fileExists(atPath: home.appendingPathComponent("a/b/pasted/a-1.png").path))
+        try? fm.removeItem(at: dir)
+        dir = try scratch(); home = dir.appendingPathComponent("home")
+        let target = dir.appendingPathComponent("elsewhere")
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: home.appendingPathComponent("a"), withDestinationURL: target)
+        XCTAssertNotEqual(try upload(home: home, root: "~/a/b").status, 0, "an intermediate symlink")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: target.path), [])
+        XCTAssertNotEqual(try upload(home: home, root: dir.appendingPathComponent("abs").path).status, 0,
+                          "absolute roots are refused until the helper checks them")
+        XCTAssertFalse(fm.fileExists(atPath: dir.appendingPathComponent("abs").path))
+        try? fm.removeItem(at: dir)
     }
 }
