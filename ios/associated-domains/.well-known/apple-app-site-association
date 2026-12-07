@@ -1,0 +1,8 @@
+{
+  "applinks": {
+    "details": [{
+      "appIDs": ["YJ6Y72HALX.com.memterm.remote"],
+      "components": [{ "/": "/memterm/", "#": "pair=?*" }]
+    }]
+  }
+}

@@ -3,7 +3,6 @@
 // online/offline presence. No framework -- plain DOM, wired up here.
 
 import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
 import {
   type Identity,
   generateIdentity,
@@ -229,7 +228,6 @@ let session: SessionKeys | undefined;
 
 let tree: RemoteTree | undefined;
 let term: Terminal | undefined;
-let fitAddon: FitAddon | undefined;
 // The pane we were last attached to, kept across a dropped session (offline,
 // a failed `open`, a lost relay socket) so a successful re-handshake can
 // silently re-attach it. Cleared only by an explicit user Back/detach.
@@ -381,7 +379,6 @@ function renderTree(): void {
 function leaveTerminal(): void {
   term?.dispose();
   term = undefined;
-  fitAddon = undefined;
   showView("tree");
 }
 
@@ -541,8 +538,6 @@ function openTerminal(cols: number, rows: number, screen: Uint8Array): void {
   if (!container) return;
   container.innerHTML = "";
   term = new Terminal({ cols, rows });
-  fitAddon = new FitAddon();
-  term.loadAddon(fitAddon);
   term.open(container);
   term.write(screen);
   term.onData((data) => {
@@ -553,13 +548,6 @@ function openTerminal(cols: number, rows: number, screen: Uint8Array): void {
 function onPaneClick(paneId: string): void {
   lastAttachedPaneId = paneId;
   void sendMessage({ t: "attach", paneId });
-}
-
-function onFitClick(): void {
-  if (!fitAddon) return;
-  const dims = fitAddon.proposeDimensions();
-  if (!dims) return;
-  void sendMessage({ t: "resize", cols: dims.cols, rows: dims.rows });
 }
 
 function onBackClick(): void {
@@ -876,24 +864,7 @@ function embedded(): boolean {
 if (embedded()) {
   document.body.textContent = EMBED_BLOCKED_MESSAGE;
 } else {
-  document.getElementById("fit-btn")?.addEventListener("click", onFitClick);
   document.getElementById("back-btn")?.addEventListener("click", onBackClick);
-  // Founder 2026-09-21: rotating the phone did nothing. A viewport change
-  // while a pane is attached is the one case where the viewer's size should
-  // win without a button press -- the person turned the device to get more
-  // columns. Debounced, and a no-op when no terminal is open (the host's
-  // own window size stays the default until then).
-  let fitTimer: number | undefined;
-  const refitOnViewportChange = (): void => {
-    if (!term || !fitAddon) return;
-    if (fitTimer !== undefined) window.clearTimeout(fitTimer);
-    fitTimer = window.setTimeout(() => {
-      fitTimer = undefined;
-      onFitClick();
-    }, 250);
-  };
-  window.addEventListener("resize", refitOnViewportChange);
-  window.addEventListener("orientationchange", refitOnViewportChange);
   document.getElementById("confirm-pair-btn")?.addEventListener("click", onConfirmPairClick);
   document.getElementById("cancel-pair-btn")?.addEventListener("click", onCancelPairClick);
 

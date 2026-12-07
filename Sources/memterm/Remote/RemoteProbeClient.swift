@@ -185,7 +185,7 @@ final class RemoteProbeClient {
         else { return }
         switch message {
         case .tree(let tree): lastTree = tree
-        case .screen(let cols, let rows, let bytes):
+        case .screen(let cols, let rows, let bytes, _, _, _):
             lastScreen = (cols, rows, bytes)
             screenCount += 1
         case .output(let bytes): receivedOutput.append(bytes)

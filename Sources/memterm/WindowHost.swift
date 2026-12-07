@@ -482,6 +482,7 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         if selectedTab !== tab {
             selectedTab?.paneRoot.removeFromSuperview()
             selectedTab = tab
+            app.remote.broadcastTreeChanged()
             let root = tab.paneRoot
             root.autoresizingMask = [.width, .height]
             // RESTORED-SPLIT COLLAPSE (founder's blank-pane-after-close class,

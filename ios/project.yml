@@ -26,7 +26,9 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
-    sources: [MemtermRemote]
+    sources:
+      - MemtermRemote
+      - ../Sources/memterm/Remote/RemoteStyledLine.swift
     info:
       path: MemtermRemote/Info.plist
       properties:
@@ -52,6 +54,9 @@ targets:
           - UIInterfaceOrientationLandscapeRight
     entitlements:
       path: MemtermRemote/MemtermRemote.entitlements
+      properties:
+        com.apple.developer.associated-domains:
+          - applinks:ril3y.github.io
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.memterm.remote
@@ -69,3 +74,22 @@ targets:
       - package: memterm
         product: MemtermRemoteApp
       - package: SwiftTerm
+  MemtermRemoteTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [MemtermRemoteTests]
+    dependencies:
+      - target: MemtermRemote
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.memterm.remote.tests
+        DEVELOPMENT_TEAM: YJ6Y72HALX
+schemes:
+  MemtermRemote:
+    build:
+      targets:
+        MemtermRemote: all
+    test:
+      targets:
+        - MemtermRemoteTests

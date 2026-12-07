@@ -8,14 +8,22 @@ import Foundation
 // without updating relay/ and the web client in lockstep.
 public enum RemoteMessage: Equatable {
     case list
-    case attach(paneId: String)
+    case attach(paneId: String, includeHistory: Bool = false, styled: Bool = false)
     case detach
     case input(Data)
     case resize(cols: Int, rows: Int)
     case newTab(workspaceId: String)
     case unlock(workspaceId: String, passphrase: String)
     case tree(RemoteTree)
-    case screen(cols: Int, rows: Int, bytes: Data)
+    /// `historyStart`: the Mac's row number of the oldest history row the
+    /// screen carries, so the viewer can ask for rows before it.
+    case screen(cols: Int, rows: Int, bytes: Data, history: String? = nil, palette: [UInt32]? = nil,
+                historyStart: Int? = nil)
+    /// Viewer → Mac: plain history rows older than row `before`.
+    case historyRequest(before: Int)
+    /// Mac → viewer: rows `start..<before` as plain text (empty when there
+    /// is nothing older; `start == before` then).
+    case historyPage(before: Int, start: Int, text: String)
     case output(Data)
     case treeChanged
     case refused(reason: String)
@@ -37,6 +45,8 @@ public enum RemoteMessage: Equatable {
         case .treeChanged: return "tree-changed"
         case .refused: return "refused"
         case .resized: return "resized"
+        case .historyRequest: return "history-request"
+        case .historyPage: return "history-page"
         }
     }
 
@@ -46,6 +56,13 @@ public enum RemoteMessage: Equatable {
     private struct Wire: Codable {
         var t: String
         var paneId: String?
+        var styled: Bool?
+        var palette: [UInt32]?
+        var includeHistory: Bool?
+        var history: String?
+        var historyStart: Int?
+        var before: Int?
+        var start: Int?
         var b: Data?
         var cols: Int?
         var rows: Int?
@@ -82,8 +99,11 @@ public enum RemoteMessage: Equatable {
         switch self {
         case .list:
             wire = Wire(t: "list")
-        case .attach(let paneId):
-            wire = Wire(t: "attach", paneId: paneId)
+        case .attach(let paneId, let includeHistory, let styled):
+            var attach = Wire(t: "attach", paneId: paneId)
+            if includeHistory { attach.includeHistory = true }
+            if styled { attach.styled = true }
+            wire = attach
         case .detach:
             wire = Wire(t: "detach")
         case .input(let data):
@@ -96,8 +116,22 @@ public enum RemoteMessage: Equatable {
             wire = Wire(t: "unlock", workspaceId: workspaceId, passphrase: passphrase)
         case .tree(let tree):
             wire = Wire(t: "tree", tree: tree)
-        case .screen(let cols, let rows, let bytes):
-            wire = Wire(t: "screen", b: bytes, cols: cols, rows: rows)
+        case .screen(let cols, let rows, let bytes, let history, let palette, let historyStart):
+            var screen = Wire(t: "screen", b: bytes, cols: cols, rows: rows)
+            screen.history = history
+            screen.palette = palette
+            screen.historyStart = historyStart
+            wire = screen
+        case .historyRequest(let before):
+            var request = Wire(t: "history-request")
+            request.before = before
+            wire = request
+        case .historyPage(let before, let start, let text):
+            var page = Wire(t: "history-page")
+            page.before = before
+            page.start = start
+            page.history = text
+            wire = page
         case .output(let data):
             wire = Wire(t: "output", b: data)
         case .treeChanged:
@@ -127,7 +161,7 @@ public enum RemoteMessage: Equatable {
             return .list
         case "attach":
             guard let paneId = wire.paneId else { return nil }
-            return .attach(paneId: paneId)
+            return .attach(paneId: paneId, includeHistory: wire.includeHistory == true, styled: wire.styled == true)
         case "detach":
             return .detach
         case "input":
@@ -147,7 +181,15 @@ public enum RemoteMessage: Equatable {
             return .tree(tree)
         case "screen":
             guard let cols = wire.cols, let rows = wire.rows, let b = wire.b else { return nil }
-            return .screen(cols: cols, rows: rows, bytes: b)
+            return .screen(cols: cols, rows: rows, bytes: b, history: wire.history, palette: wire.palette,
+                           historyStart: wire.historyStart)
+        case "history-request":
+            guard let before = wire.before else { return nil }
+            return .historyRequest(before: before)
+        case "history-page":
+            guard let before = wire.before, let start = wire.start, let text = wire.history,
+                  start <= before else { return nil }
+            return .historyPage(before: before, start: start, text: text)
         case "output":
             guard let b = wire.b else { return nil }
             return .output(b)

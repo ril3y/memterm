@@ -4,6 +4,6 @@ import Foundation
 /// tests back it with an array.
 public protocol PairedHostStoring: AnyObject {
     func load() -> [PairedHost]
-    func add(_ host: PairedHost)
+    func add(_ host: PairedHost) throws
     func remove(id: String)
 }

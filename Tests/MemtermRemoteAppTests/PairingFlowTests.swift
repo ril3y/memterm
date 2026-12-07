@@ -16,7 +16,12 @@ final class PairingFlowTests: XCTestCase {
     final class MemoryHostStore: PairedHostStoring {
         var hosts: [PairedHost] = []
         func load() -> [PairedHost] { hosts }
-        func add(_ host: PairedHost) { hosts.removeAll { $0.id == host.id }; hosts.append(host) }
+        var failWrites = false
+        func add(_ host: PairedHost) throws {
+            if failWrites { throw CocoaError(.fileWriteNoPermission) }
+            hosts.removeAll { $0.id == host.id }
+            hosts.append(host)
+        }
         func remove(id: String) { hosts.removeAll { $0.id == id } }
     }
 
@@ -81,6 +86,17 @@ final class PairingFlowTests: XCTestCase {
         XCTAssertEqual(host.relay.absoluteString, "wss://relay.example.test",
                        "the relay stored is the one the QR named, not the page's origin")
         XCTAssertEqual(store.load().map(\.id), [mac.id])
+    }
+
+    func testPairingRequiresPersistentStorage() {
+        store.failWrites = true
+        XCTAssertTrue(flow.scanned(link())); flow.confirm()
+        factory.current.push(["type": "challenge", "nonce": Data(repeating: 1, count: 32).base64EncodedString()])
+        factory.current.push(["type": "authed", "id": phone.id])
+        factory.current.push(["type": "paired", "hostId": mac.id,
+                              "hostPublicKey": mac.publicKeySPKI.base64EncodedString()])
+        guard case .refused = flow.phase else { return XCTFail("Pairing was reported as saved") }
+        XCTAssertTrue(store.load().isEmpty)
     }
 
     func testMismatchedPairedReplyIsRefused() throws {

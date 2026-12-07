@@ -289,7 +289,14 @@ public final class PairingFlow: ObservableObject {
         // is the only one there is.
         let host = PairedHost(id: hostId, publicKeySPKI: spki, relay: relayURL,
                                name: confirmedName, pairedAt: now())
-        store.add(host)
+        do {
+            try store.add(host)
+        } catch {
+            teardownConnection()
+            scannedPayload = nil
+            phase = .refused("Couldn’t save this Mac to the iPhone Keychain. Unlock the device and try again.")
+            return
+        }
         // This attempt is over: the pairing socket has nothing left to carry,
         // and leaving it open with `scannedPayload` still live meant every
         // further `paired` frame was re-processed and re-stored. Harmless

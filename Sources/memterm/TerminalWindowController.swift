@@ -50,6 +50,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     /// journaled and restored.
     var tabColor: String? {
         didSet {
+            if oldValue != tabColor { app.remote.broadcastTreeChanged() }
             host?.tabChanged(self)
             app.memory?.scheduleTopologySave()
         }
