@@ -44,4 +44,39 @@ final class BoundedProcessTests: XCTestCase {
         XCTAssertFalse(outcome.inputWritten)
         XCTAssertLessThan(Date().timeIntervalSince(start), 6)
     }
+
+    func testAChildThatExitsDuringTheTerminateGraceIsNotKilled() {
+        // Handles TERM by exiting after a moment, inside the grace period.
+        let outcome = BoundedProcess.run(executable: "/bin/sh",
+                                         arguments: ["-c", "trap 'sleep 0.3; exit 7' TERM; while :; do sleep 0.1; done"],
+                                         input: Data(), deadline: 1, killGrace: 3, outputLimit: 1024)
+        XCTAssertTrue(outcome.timedOut)
+        XCTAssertTrue(outcome.signalled)
+        XCTAssertFalse(outcome.killed, "it exited on TERM; no kill needed")
+        XCTAssertEqual(outcome.status, 7)
+        XCTAssertFalse(outcome.running)
+    }
+
+    /// A chunk producer stuck (a stalled network file) can't hold the caller
+    /// past the deadline; whatever it holds is released once, afterwards.
+    func testAStuckInputProducerDoesNotHoldTheCaller() {
+        final class Held: @unchecked Sendable {
+            let release = DispatchSemaphore(value: 0)
+            let released = DispatchSemaphore(value: 0)
+            deinit { released.signal() }
+        }
+        var held: Held? = Held()
+        let release = held!.release, released = held!.released
+        weak var watch = held
+        let start = Date()
+        let outcome = BoundedProcess.run(executable: "/bin/sh", arguments: ["-c", "cat >/dev/null"],
+                                         input: .chunks({ [held] in _ = held?.release.wait(timeout: .now() + 10); return nil }),
+                                         deadline: 1, killGrace: 1, outputLimit: 1024)
+        held = nil
+        XCTAssertLessThan(Date().timeIntervalSince(start), 4, "returned at the deadline")
+        XCTAssertTrue(outcome.timedOut)
+        XCTAssertNotNil(watch, "still held by the stuck producer")
+        release.signal()
+        XCTAssertEqual(released.wait(timeout: .now() + 5), .success, "released once the producer finishes")
+    }
 }

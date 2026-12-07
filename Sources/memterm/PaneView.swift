@@ -615,12 +615,14 @@ class PaneView: LocalProcessTerminalView {
         let fd = dup(source.fd)
         guard fd >= 0 else { return .failure(.unreadable) }
         let reader = SourceReader(fd: fd, size: source.size)
-        defer { reader.close() }
         let outcome = BoundedProcess.run(executable: "/usr/bin/ssh",
                                          arguments: connection.uploadArguments(fileName: name, size: source.size),
                                          input: .chunks({ try reader.next() }), deadline: 60, outputLimit: 4096)
+        // A timeout returns at once; a reader still stuck (a stalled mount)
+        // closes its descriptor whenever its thread lets go of it.
+        if outcome.timedOut { return .failure(.disconnected) }
         if reader.shortRead { return .failure(.changed) }
-        if outcome.timedOut || !outcome.inputWritten { return .failure(.disconnected) }
+        if !outcome.inputWritten { return .failure(.disconnected) }
         // 255 is ssh's own failure: here, no shared connection to ride.
         if outcome.status == 255 { return .failure(.disconnected) }
         guard outcome.succeeded,
@@ -944,33 +946,35 @@ class PaneView: LocalProcessTerminalView {
 
 
 /// Reads exactly `size` bytes of an upload's source, in chunks; a file that
-/// ends early is a short read (it changed while being copied).
+/// ends early is a short read (it changed while being copied). It owns its
+/// descriptor and closes it once, when the last reference goes. The read
+/// itself runs without the lock, so nothing ever waits on a stuck read.
 final class SourceReader: @unchecked Sendable {
     private let lock = NSLock()
-    private var fd: Int32
+    private let fd: Int32
     private var remaining: Int
-    private(set) var shortRead = false
+    private var short = false
 
     init(fd: Int32, size: Int) {
         self.fd = fd
         self.remaining = size
     }
 
+    deinit { close(fd) }
+
     struct Short: Error {}
 
+    var shortRead: Bool { lock.lock(); defer { lock.unlock() }; return short }
+
+    /// Called by one writer thread at a time.
     func next() throws -> Data? {
+        lock.lock(); let want = min(64 * 1024, remaining); lock.unlock()
+        guard want > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: want)
+        let count = read(fd, &buffer, want)
         lock.lock(); defer { lock.unlock() }
-        guard remaining > 0 else { return nil }
-        guard fd >= 0 else { throw Short() }
-        var buffer = [UInt8](repeating: 0, count: min(64 * 1024, remaining))
-        let count = read(fd, &buffer, buffer.count)
-        guard count > 0 else { shortRead = true; throw Short() }
+        guard count > 0 else { short = true; throw Short() }
         remaining -= count
         return Data(buffer[0..<count])
-    }
-
-    func close() {
-        lock.lock(); defer { lock.unlock() }
-        if fd >= 0 { Darwin.close(fd); fd = -1 }
     }
 }
