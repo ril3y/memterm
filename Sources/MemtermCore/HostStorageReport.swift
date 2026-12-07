@@ -1,35 +1,72 @@
 import Foundation
 
-/// What survives a reboot on a host (helper slice 1, 2026-12-07): one line per
-/// checked folder, from the helper's `storage` answers, plus a headline when
-/// something important sits on RAM storage.
+/// What survives a reboot on a host (helper slice 1, Codex review 2026-12-07):
+/// one line per checked folder, saying what was actually measured (the
+/// folder itself, what it resolves to, or the nearest existing ancestor if it
+/// isn't created yet), plus a headline when something sits on RAM storage.
 public struct HostStorageReport: Equatable, Sendable {
     public struct Entry: Equatable, Sendable {
         public let label: String
         public let path: String
+        public let resolved: String?
+        public let exists: Bool?
         public let fstype: String?
         public let unusable: String?
+        public let failed: Bool
 
-        public init(label: String, path: String, fstype: String?, unusable: String?) {
+        public init(label: String, path: String, resolved: String?, exists: Bool?, fstype: String?, unusable: String?) {
             self.label = label
             self.path = path
+            self.resolved = resolved
+            self.exists = exists
             self.fstype = fstype
             self.unusable = unusable
+            self.failed = false
         }
 
+        private init(unavailable label: String, path: String) {
+            self.label = label
+            self.path = path
+            resolved = nil
+            exists = nil
+            fstype = nil
+            unusable = nil
+            failed = true
+        }
+
+        /// A check that didn't run or didn't answer.
+        public static func unavailable(label: String, path: String) -> Entry { Entry(unavailable: label, path: path) }
+
         public var storageClass: HostStorageClass {
-            unusable != nil ? .unverified : HostStorageClass.classify(fstype: fstype)
+            failed || unusable != nil ? .unverified : HostStorageClass.classify(fstype: fstype)
         }
     }
 
     public let entries: [Entry]
+    /// Set on a report kept from an earlier connection.
+    public let historicalSince: String?
 
-    public init(entries: [Entry]) { self.entries = entries }
+    public init(entries: [Entry], historicalSince: String? = nil) {
+        self.entries = entries
+        self.historicalSince = historicalSince
+    }
+
+    public func historical(since: String) -> HostStorageReport {
+        HostStorageReport(entries: entries, historicalSince: since)
+    }
 
     public var lines: [String] {
-        entries.map { entry in
+        (historicalSince.map { ["From the last connection (\($0)):"] } ?? []) + entries.map { entry in
+            var where_ = entry.path
+            if entry.exists == false, let resolved = entry.resolved {
+                where_ += ", not created yet; measured at \(resolved)"
+            } else if let resolved = entry.resolved, resolved != entry.path {
+                where_ += ", which is \(resolved)"
+            }
             let verdict: String
-            if let unusable = entry.unusable {
+            if entry.failed {
+                verdict = "couldn't check"
+            } else if let unusable = entry.unusable {
                 verdict = "not usable (\(unusable))"
             } else {
                 switch entry.storageClass {
@@ -38,13 +75,13 @@ public struct HostStorageReport: Equatable, Sendable {
                 case .unverified: verdict = entry.fstype.map { "\($0), can't tell" } ?? "can't tell"
                 }
             }
-            return "\(entry.label) (\(entry.path)): \(verdict)"
+            return "\(entry.label) (\(where_)): \(verdict)"
         }
     }
 
     /// e.g. "Codex sessions are on RAM storage"; nil when nothing is.
     public var headline: String? {
-        let volatile = entries.filter { $0.unusable == nil && $0.storageClass == .volatile }.map(\.label)
+        let volatile = entries.filter { !$0.failed && $0.unusable == nil && $0.storageClass == .volatile }.map(\.label)
         guard !volatile.isEmpty else { return nil }
         let names = volatile.count == 1 ? volatile[0]
             : volatile.dropLast().joined(separator: ", ") + " and " + volatile.last!

@@ -342,7 +342,21 @@ final class HostConnectCoordinator {
     private(set) var status: [String: Status] = [:]
     private var leaders: [String: WeakPane] = [:]
     /// The latest read-only storage check per host (helper slice 1).
-    var reports: [String: HostStorageReport] = [:]
+    private(set) var reports: [String: HostStorageReport] = [:]
+    private var reportRuns: [String: UUID] = [:]
+
+    func beginReport(_ id: String) -> UUID {
+        let token = UUID()
+        reportRuns[id] = token
+        return token
+    }
+
+    /// Applied only if it is still the current run for this connection.
+    func finishReport(_ id: String, token: UUID, report: HostStorageReport) {
+        guard reportRuns[id] == token, status[id] == .connected else { return }
+        reports[id] = report
+        onChange?()
+    }
     /// Called once each time a host turns connected.
     var onConnected: ((String) -> Void)?
     /// The attempt the leader was woken for (nil: a login it started itself).
@@ -372,7 +386,15 @@ final class HostConnectCoordinator {
     func set(_ id: String, _ value: Status, leader: PaneView? = nil, attempt: String? = nil) {
         guard status[id] != value || leader != nil else { return }
         let became = value == .connected && status[id] != .connected
+        let lost = value != .connected && status[id] == .connected
         status[id] = value
+        if lost {
+            // That connection's check is over; its last report stays, marked.
+            reportRuns[id] = nil
+            if let report = reports[id], report.historicalSince == nil {
+                reports[id] = report.historical(since: Date().formatted(date: .abbreviated, time: .shortened))
+            }
+        }
         if became { onConnected?(id) }
         leaders[id] = leader.map(WeakPane.init)
         leaderAttempt[id] = attempt
@@ -647,8 +669,10 @@ extension MemtermAppDelegate {
 // MARK: - Helper slice 1: a read-only storage check (2026-12-07)
 
 extension MemtermAppDelegate {
-    /// One helper request over the shared connection: stdout and stderr read
-    /// as they arrive (capped), one deadline, a strict framed reply.
+    /// One helper request over the shared connection: the request written
+    /// on its own thread, stdout and stderr read as they arrive (capped),
+    /// everything under one deadline; a stuck ssh is terminated, then
+    /// killed. Only a clean exit with a strict framed reply counts.
     nonisolated static func runInlineHelper(_ request: HostHelperRequest, connection: HostConnection) -> HostHelperResponse? {
         guard let input = try? request.encode() else { return nil }
         let process = Process()
@@ -673,41 +697,60 @@ extension MemtermAppDelegate {
         process.terminationHandler = { _ in exited.signal() }
         let deadline = DispatchTime.now() + 20
         guard (try? process.run()) != nil else { return nil }
-        _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        try? stdin.fileHandleForWriting.write(contentsOf: input)
-        try? stdin.fileHandleForWriting.close()
-        guard exited.wait(timeout: deadline) == .success, outDone.wait(timeout: deadline) == .success,
-              errDone.wait(timeout: deadline) == .success else {
+        let writer = stdin.fileHandleForWriting
+        _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+        let wrote = UploadStream()
+        Thread.detachNewThread {
+            defer { try? writer.close(); wrote.finish() }
+            if (try? writer.write(contentsOf: input)) == nil { wrote.fail(.disconnected) }
+        }
+        func stop() {
             process.terminate()
+            if exited.wait(timeout: .now() + 3) == .timedOut { kill(process.processIdentifier, SIGKILL); _ = exited.wait(timeout: .now() + 2) }
             stdout.fileHandleForReading.readabilityHandler = nil
             stderr.fileHandleForReading.readabilityHandler = nil
+        }
+        guard exited.wait(timeout: deadline) == .success, wrote.done.wait(timeout: deadline) == .success,
+              outDone.wait(timeout: deadline) == .success, errDone.wait(timeout: deadline) == .success else {
+            stop()
             return nil
         }
-        guard process.terminationStatus == 0, !out.overflowed else { return nil }
+        guard wrote.failure == nil, process.terminationStatus == 0, !out.overflowed else { return nil }
         return try? HostHelperResponse.parse(out.data)
     }
 
     /// Who the host is and what survives a reboot there: the store and the
-    /// Codex and Claude session folders. Read-only; nothing is installed.
+    /// default Codex and Claude session folders, each as actually measured.
+    /// Read-only; nothing is installed. Each run has a token: only the
+    /// current run (this connection) updates the screen.
     func checkHostStorage(_ enrollmentId: String) {
         guard let enrollment = memory?.store.hostEnrollments().first(where: { $0.id == enrollmentId }),
               let connection = hostConnection(for: enrollment, quiet: true) else { return }
+        let token = HostConnectCoordinator.shared.beginReport(enrollmentId)
         Task.detached(priority: .utility) {
-            guard let hello = Self.runInlineHelper(HostHelperRequest(op: "hello"), connection: connection),
-                  let home = hello.value("home"), home.hasPrefix("/"), !home.contains("\n") else { return }
-            let root = enrollment.storeRoot == "~" ? home
-                : enrollment.storeRoot.hasPrefix("~/") ? home + "/" + enrollment.storeRoot.dropFirst(2) : enrollment.storeRoot
             var entries: [HostStorageReport.Entry] = []
-            for (label, path) in [("Hosts store", root), ("Codex sessions", home + "/.codex"), ("Claude sessions", home + "/.claude")] {
-                guard let r = Self.runInlineHelper(HostHelperRequest(op: "storage", fields: [("path", path)]),
-                                                   connection: connection) else { continue }
-                entries.append(.init(label: label, path: path, fstype: r.value("fstype"), unusable: r.value("unusable")))
+            if let hello = Self.runInlineHelper(HostHelperRequest(op: "hello"), connection: connection),
+               let home = hello.value("home"), home.hasPrefix("/"), !home.contains("\n") {
+                let root = enrollment.storeRoot == "~" ? home
+                    : enrollment.storeRoot.hasPrefix("~/") ? home + "/" + enrollment.storeRoot.dropFirst(2) : enrollment.storeRoot
+                for (label, path) in [("Hosts store", root),
+                                      ("Codex sessions (default location)", home + "/.codex/sessions"),
+                                      ("Claude sessions (default location)", home + "/.claude/projects")] {
+                    if let r = Self.runInlineHelper(HostHelperRequest(op: "storage", fields: [("path", path)]),
+                                                    connection: connection) {
+                        entries.append(.init(label: label, path: path, resolved: r.value("resolved"),
+                                             exists: r.value("exists").map { $0 == "yes" },
+                                             fstype: r.value("fstype"), unusable: r.value("unusable")))
+                    } else {
+                        entries.append(.unavailable(label: label, path: path))
+                    }
+                }
+            } else {
+                entries.append(.unavailable(label: "This host", path: enrollment.label))
             }
             let report = HostStorageReport(entries: entries)
-            await MainActor.run { [weak self] in
-                guard self?.memory?.store.hostEnrollments().contains(where: { $0.id == enrollmentId }) == true else { return }
-                HostConnectCoordinator.shared.reports[enrollmentId] = report
-                HostConnectCoordinator.shared.onChange?()
+            await MainActor.run {
+                HostConnectCoordinator.shared.finishReport(enrollmentId, token: token, report: report)
             }
         }
     }

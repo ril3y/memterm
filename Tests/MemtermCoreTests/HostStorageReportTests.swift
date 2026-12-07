@@ -34,20 +34,28 @@ final class HostStorageReportTests: XCTestCase {
         XCTAssertEqual(args.last, HostConnection.inlineHelperCommand())
     }
 
-    func testTheReportSaysWhatSurvivesAReboot() {
+    func testTheReportSaysWhatWasMeasured() {
         let report = HostStorageReport(entries: [
-            .init(label: "Hosts store", path: "/root/.memterm", fstype: "rootfs", unusable: nil),
-            .init(label: "Codex sessions", path: "/root/.codex", fstype: "tmpfs", unusable: nil),
-            .init(label: "Claude sessions", path: "/share/home/.claude", fstype: "ext4", unusable: nil),
-            .init(label: "Other", path: "/x", fstype: nil, unusable: "dangling"),
+            .init(label: "Hosts store", path: "/root/.memterm", resolved: "/root/.memterm", exists: true, fstype: "rootfs", unusable: nil),
+            // Parent on RAM, the sessions folder itself mounted on disk.
+            .init(label: "Codex sessions (default location)", path: "/root/.codex/sessions",
+                  resolved: "/share/data/codex-sessions", exists: true, fstype: "ext4", unusable: nil),
+            // Not created yet: estimated from the folder that does exist.
+            .init(label: "Claude sessions (default location)", path: "/root/.claude/projects",
+                  resolved: "/root", exists: false, fstype: "tmpfs", unusable: nil),
+            .init(label: "Other", path: "/x", resolved: nil, exists: nil, fstype: nil, unusable: "dangling"),
+            .unavailable(label: "Broken", path: "/y"),
         ])
         XCTAssertEqual(report.lines, [
             "Hosts store (/root/.memterm): RAM storage, lost on reboot",
-            "Codex sessions (/root/.codex): RAM storage, lost on reboot",
-            "Claude sessions (/share/home/.claude): disk (ext4), likely kept",
+            "Codex sessions (default location) (/root/.codex/sessions, which is /share/data/codex-sessions): disk (ext4), likely kept",
+            "Claude sessions (default location) (/root/.claude/projects, not created yet; measured at /root): RAM storage, lost on reboot",
             "Other (/x): not usable (dangling)",
+            "Broken (/y): couldn't check",
         ])
-        XCTAssertEqual(report.headline, "Hosts store and Codex sessions are on RAM storage")
-        XCTAssertNil(HostStorageReport(entries: [.init(label: "Hosts store", path: "/h", fstype: "apfs", unusable: nil)]).headline)
+        XCTAssertEqual(report.headline, "Hosts store and Claude sessions (default location) are on RAM storage")
+        XCTAssertNil(HostStorageReport(entries: [.init(label: "Hosts store", path: "/h", resolved: "/h", exists: true,
+                                                       fstype: "apfs", unusable: nil)]).headline)
+        XCTAssertEqual(report.historical(since: "Dec 7 11:00").lines.first, "From the last connection (Dec 7 11:00):")
     }
 }
