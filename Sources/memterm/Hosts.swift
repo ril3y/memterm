@@ -14,6 +14,18 @@ extension MemtermAppDelegate {
         (NSTemporaryDirectory() as NSString).appendingPathComponent("memterm-ssh")
     }
 
+    /// The enrolled host a workspace lives on (nil: this Mac, or a host that
+    /// was removed).
+    func hostEnrollment(forWorkspace id: String) -> HostEnrollmentRow? {
+        guard let store = memory?.store,
+              let host = store.listWorkspaces().first(where: { $0.id == id })?.hostEnrollmentId else { return nil }
+        return store.hostEnrollments().first { $0.id == host }
+    }
+
+    func hostConnectionForWorkspace(_ id: String) -> HostConnection? {
+        hostEnrollment(forWorkspace: id).flatMap { hostConnection(for: $0) }
+    }
+
     /// A Hosts pane wrapper's private wake folder (one per pane, 0700).
     func hostWakeDirectory(paneId: String) -> String {
         let safe = String(paneId.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }.prefix(64))
@@ -307,4 +319,171 @@ extension MemtermAppDelegate {
         return process.terminationStatus == 0
     }
 
+}
+
+
+// MARK: - Hosts sidebar: connect, new workspace on a host, remove (2026-12-07)
+
+/// One connection attempt per host (Codex sidebar review): one pane logs in,
+/// the others wait and only join once that connection answers. The header's
+/// state comes from here, never from drawing.
+final class HostConnectCoordinator {
+    enum Status: Equatable { case idle, connecting, connected }
+    static let shared = HostConnectCoordinator()
+    private(set) var status: [String: Status] = [:]
+    private var leaders: [String: WeakPane] = [:]
+    var onChange: (() -> Void)?
+
+    final class WeakPane { weak var pane: PaneView?; init(_ pane: PaneView) { self.pane = pane } }
+
+    func set(_ id: String, _ value: Status, leader: PaneView? = nil) {
+        status[id] = value
+        leaders[id] = leader.map(WeakPane.init)
+        onChange?()
+    }
+
+    func leader(_ id: String) -> PaneView? { leaders[id]?.pane }
+}
+
+extension MemtermAppDelegate {
+    /// Live Hosts panes on this host, in workspaces that aren't parked.
+    func liveHostsPanes(enrollmentId: String) -> [(tab: TerminalWindowController, pane: PaneView)] {
+        let parked = Set((memory?.store.listWorkspaces() ?? []).filter(\.isParked).map(\.id))
+        return controllers.filter { !parked.contains($0.workspaceId) }.flatMap { tab in
+            tab.allPanes().filter { $0.hostConnection?.enrollment.id == enrollmentId }.map { (tab, $0) }
+        }
+    }
+
+    func focus(_ pane: PaneView, in tab: TerminalWindowController) {
+        if tab.workspaceId != activeWorkspaceId { switchToWorkspace(tab.workspaceId) }
+        tab.host?.select(tab, revealing: true)
+        tab.window?.makeFirstResponder(pane)
+    }
+
+    /// Clicking a host: connect it and bring back its sessions. Waiting
+    /// Hosts panes (memterm's own connect/reconnect prompt) are woken by a
+    /// one-use local request, never by typing. If the shared connection is
+    /// down, one pane logs in (shown and focused) and the rest join after.
+    /// A host with nothing open lands in its first workspace (made if none).
+    func connectHost(_ enrollment: HostEnrollmentRow) {
+        let coordinator = HostConnectCoordinator.shared
+        if coordinator.status[enrollment.id] == .connecting, let leader = coordinator.leader(enrollment.id),
+           let tab = controllers.first(where: { $0.allPanes().contains { $0 === leader } }) {
+            focus(leader, in: tab)
+            return
+        }
+        let panes = liveHostsPanes(enrollmentId: enrollment.id)
+        if panes.isEmpty {
+            let workspaces = (memory?.store.listWorkspaces() ?? []).filter { $0.hostEnrollmentId == enrollment.id }
+            if let first = workspaces.first(where: { !$0.isParked }) ?? workspaces.first {
+                switchToWorkspace(first.id)
+            } else if let id = createWorkspace(named: enrollment.label, hostEnrollmentId: enrollment.id) {
+                switchToWorkspace(id)
+            }
+            return
+        }
+        let waiting = panes.filter { $0.pane.hostWaitingAttempt != nil }
+        guard !waiting.isEmpty, let connection = hostConnection(for: enrollment) else {
+            if let first = panes.first { focus(first.pane, in: first.tab) }
+            return
+        }
+        Task.detached(priority: .userInitiated) {
+            let up = Self.connectionAnswers(connection)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if up {
+                    self.wakeWaiting(enrollmentId: enrollment.id, mode: .follower)
+                    coordinator.set(enrollment.id, .connected)
+                    return
+                }
+                let leader = waiting.first { $0.tab.workspaceId == self.activeWorkspaceId } ?? waiting[0]
+                guard let dir = leader.pane.hostWakeDirectory, let attempt = leader.pane.hostWaitingAttempt,
+                      HostConnection.requestWake(directory: dir, attempt: attempt, mode: .leader) else { return }
+                self.focus(leader.pane, in: leader.tab)
+                coordinator.set(enrollment.id, .connecting, leader: leader.pane)
+                self.followLeader(enrollment, connection: connection)
+            }
+        }
+    }
+
+    /// Wakes every waiting Hosts pane on this host (each request is one-use
+    /// and names that pane's current attempt).
+    func wakeWaiting(enrollmentId: String, mode: HostConnection.WakeMode) {
+        for entry in liveHostsPanes(enrollmentId: enrollmentId) {
+            guard let dir = entry.pane.hostWakeDirectory, let attempt = entry.pane.hostWaitingAttempt else { continue }
+            _ = HostConnection.requestWake(directory: dir, attempt: attempt, mode: mode)
+        }
+    }
+
+    /// Waits (up to five minutes) for the logging-in pane's connection to
+    /// answer, then lets the others join. If that pane closes or goes back
+    /// to waiting (a failed or cancelled login), the attempt ends: no second
+    /// prompt is started on anyone's behalf.
+    private func followLeader(_ enrollment: HostEnrollmentRow, connection: HostConnection) {
+        let coordinator = HostConnectCoordinator.shared
+        Task { @MainActor [weak self] in
+            let deadline = Date().addingTimeInterval(300)
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            while Date() < deadline {
+                guard let leader = coordinator.leader(enrollment.id), leader.process?.running == true,
+                      leader.hostWaitingAttempt == nil else { break }
+                if await Task.detached(operation: { Self.connectionAnswers(connection) }).value {
+                    self?.wakeWaiting(enrollmentId: enrollment.id, mode: .follower)
+                    coordinator.set(enrollment.id, .connected)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            coordinator.set(enrollment.id, .idle)
+        }
+    }
+
+    /// The + menu and a host's menu: a new workspace that lives on the host.
+    func newWorkspace(onHost enrollment: HostEnrollmentRow) {
+        let count = (memory?.store.listWorkspaces() ?? []).filter { $0.hostEnrollmentId == enrollment.id }.count
+        promptForText(title: "New Workspace on \(enrollment.label)", message: "Name the new workspace:",
+                      initial: count == 0 ? enrollment.label : "\(enrollment.label) \(count + 1)", verb: "Create") { [weak self] name in
+            guard let self, let id = self.createWorkspace(named: name, hostEnrollmentId: enrollment.id) else { return }
+            self.switchToWorkspace(id)
+        }
+    }
+
+    /// Remove Host: its workspaces stay and move to This Mac. Open sessions
+    /// keep running under their own names until closed (nothing turns a live
+    /// remote session into a local one), lose Hosts actions now, and restore
+    /// as local shells next time. Nothing on the host is deleted.
+    func removeHost(_ enrollment: HostEnrollmentRow) {
+        let open = controllers.flatMap { $0.allPanes() }.filter { $0.hostConnection?.enrollment.id == enrollment.id }
+        let alert = NSAlert()
+        alert.messageText = "Remove \(enrollment.label)?"
+        alert.informativeText = "Its workspaces move to This Mac. "
+            + (open.isEmpty ? "" : "\(open.count) open session\(open.count == 1 ? "" : "s") keep running until you close them, then come back as local shells. ")
+            + "Nothing on \(enrollment.label) is deleted."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Remove")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        for pane in open { pane.hostConnection = nil }
+        memory?.store.removeHostEnrollment(enrollment.id)
+        HostConnectCoordinator.shared.set(enrollment.id, .idle)
+        memory?.scheduleTopologySave()
+        rebuildWorkspaceMenu()
+    }
+
+    /// Add Host… from the + menu: record it and open its first workspace.
+    @objc func addHostAction(_ sender: Any?) {
+        let alert = NSAlert()
+        alert.messageText = "Add Host"
+        alert.informativeText = "user@host, user@host:port, or an SSH alias. memterm only records it; you log in when it connects."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Add")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard let endpoint = HostEndpoint.parse(field.stringValue), let enrollment = enrollment(for: endpoint) else {
+            NSSound.beep()
+            return
+        }
+        connectHost(enrollment)
+    }
 }

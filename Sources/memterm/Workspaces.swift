@@ -314,7 +314,7 @@ extension MemtermAppDelegate {
     }
 
     @discardableResult
-    func createWorkspace(named name: String) -> String? {
+    func createWorkspace(named name: String, hostEnrollmentId: String? = nil) -> String? {
         guard let store = memory?.store else { return nil }
         // Founder polish (2026-09-01): a new workspace gets a RANDOM color,
         // drawn from the presets no existing workspace is using — only when
@@ -325,7 +325,7 @@ extension MemtermAppDelegate {
         let used = store.listWorkspaces().map(\.color)
         let color = WorkspaceColorPick.candidates(presets: presets, used: used)
             .randomElement() ?? "#8e8e93"
-        let id = store.createWorkspace(name: name, color: color)
+        let id = store.createWorkspace(name: name, color: color, hostEnrollmentId: hostEnrollmentId)
         rebuildWorkspaceMenu()
         return id
     }
@@ -350,6 +350,16 @@ extension MemtermAppDelegate {
         guard controller.workspaceId != id, let engine = memory,
               let target = engine.store.listWorkspaces().first(where: { $0.id == id })
         else { return }
+        // A host's workspace holds only that host's sessions (Hosts sidebar).
+        if let host = target.hostEnrollmentId,
+           !controller.allPanes().allSatisfy({ $0.hostConnection?.enrollment.id == host }) {
+            NSSound.beep()
+            let alert = NSAlert()
+            alert.messageText = "This tab can't move there"
+            alert.informativeText = "That workspace is on a host, so it only holds sessions on that host."
+            alert.runModal()
+            return
+        }
         // FR-66: a moved shell leaves its workspace's mailbox and stays
         // unenrolled until a new spawn.
         for pane in controller.allPanes() { agentMail.revoke(paneId: pane.paneId) }
@@ -593,6 +603,12 @@ extension MemtermAppDelegate {
     /// The per-workspace menu the bar chips pop on right-click: Rename
     /// (inline, in the bar), Color ▸, Park / Reopen, Delete…. Unlike the
     /// switcher menu these target the CLICKED workspace, not the active one.
+    @objc func connectHostItem(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let enrollment = memory?.store.hostEnrollments().first(where: { $0.id == id }) else { return }
+        connectHost(enrollment)
+    }
+
     func makeWorkspaceChipMenu(for id: String) -> NSMenu? {
         guard let store = memory?.store,
               let workspace = store.listWorkspaces().first(where: { $0.id == id })
@@ -604,6 +620,12 @@ extension MemtermAppDelegate {
             item.target = self
             item.representedObject = represented
             menu.addItem(item)
+        }
+        // Top bar has no host headers: a host workspace's chip connects it.
+        if let host = workspace.hostEnrollmentId,
+           let enrollment = store.hostEnrollments().first(where: { $0.id == host }) {
+            add("Connect to \(enrollment.label)", #selector(connectHostItem(_:)), represented: host)
+            menu.addItem(.separator())
         }
         add("Rename", #selector(chipRenameWorkspaceItem(_:)), represented: id)
 

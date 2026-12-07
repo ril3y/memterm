@@ -123,6 +123,11 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             stylePane(adoptedPane)
             focusedPane = adoptedPane
             root = adoptedPane
+        } else if let connection = app.hostConnectionForWorkspace(workspaceId) {
+            // Hosts sidebar (2026-12-07): a new tab in a host's workspace is
+            // a Hosts tab on that host, wherever it was asked for.
+            root = makeHostPane(frame: contentFrame, connection: connection)
+            customTitle = connection.enrollment.label
         } else {
             // A vanished inherited cwd falls back like a restore would —
             // never a broken pane (FR-25 spirit).

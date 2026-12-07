@@ -214,6 +214,8 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = buildMainMenu(for: self)
+        // Hosts sidebar: a host's connection state redraws the bar.
+        HostConnectCoordinator.shared.onChange = { [weak self] in self?.refreshWorkspaceChips() }
 
         // FR-24: one restore pipeline, exercised on every normal launch.
         let engine = MemoryEngine(app: self, config: config)

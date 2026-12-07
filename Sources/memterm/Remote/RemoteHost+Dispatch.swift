@@ -228,6 +228,12 @@ extension RemoteHost {
             send(.refused(reason: "locked"), to: session.deviceId)
             return
         }
+        // A new tab there would start an SSH login; hosts are not managed
+        // from the phone (Hosts spec v1).
+        if app.hostEnrollment(forWorkspace: workspaceId) != nil {
+            send(.refused(reason: "unsupported"), to: session.deviceId)
+            return
+        }
         let controller = TerminalWindowController(app: app, workspaceId: workspaceId,
                                                   initialCwd: nil)
         app.registerController(controller)

@@ -113,9 +113,9 @@ final class WorkspaceBarView: NSVisualEffectView {
         addButton.isBordered = false
         addButton.setButtonType(.momentaryChange)
         addButton.contentTintColor = .secondaryLabelColor
-        addButton.toolTip = "New Workspace"
-        addButton.target = app
-        addButton.action = #selector(MemtermAppDelegate.newWorkspaceAction(_:))
+        addButton.toolTip = "New Workspace or Host"
+        addButton.target = self
+        addButton.action = #selector(showAddMenu(_:))
         addButton.translatesAutoresizingMaskIntoConstraints = false
 
         // Trailing clearance 44: the bar row shares its trailing edge with
@@ -259,7 +259,8 @@ final class WorkspaceBarView: NSVisualEffectView {
         // No view churn, so an in-progress inline rename keeps its editor
         // (removing a view that holds the first responder ends editing).
         let currentIds = stack.arrangedSubviews.compactMap { ($0 as? WorkspaceChipView)?.workspaceId }
-        if currentIds == workspaces.map(\.id) {
+        let sections = sectionSignature(workspaces)
+        if currentIds == workspaces.map(\.id), sections == lastSections {
             for workspace in workspaces {
                 guard let chip = chipsById[workspace.id] else { continue }
                 chip.apply(metrics: metrics)
@@ -284,10 +285,27 @@ final class WorkspaceBarView: NSVisualEffectView {
             view.removeFromSuperview()
         }
         stack.addArrangedSubview(titleLabel)
+        lastSections = sections
         var kept: [String: WorkspaceChipView] = [:]
-        for workspace in workspaces {
+        let vertical = position.axis == .vertical
+        let hosts = app.memory?.store.hostEnrollments() ?? []
+        let grouped = WorkspaceSections.group(rows: workspaces, hosts: hosts.map { ($0.id, $0.label) })
+        // The sidebar shows This Mac and each host as sections (headers only
+        // once a host exists); the top bar badges host workspaces instead.
+        let ordered: [(header: WorkspaceSections.Section?, row: WorkspaceRow?)] = vertical && !hosts.isEmpty
+            ? grouped.flatMap { section in [(section, nil)] + section.rows.map { (nil, $0) } }
+            : workspaces.map { (nil, $0) }
+        for entry in ordered {
+            if let section = entry.header {
+                let header = HostSectionHeader(app: app, section: section,
+                                               enrollment: hosts.first { $0.id == section.hostId })
+                stack.addArrangedSubview(header)
+                continue
+            }
+            guard let workspace = entry.row else { continue }
             let chip = chipsById[workspace.id] ?? WorkspaceChipView(app: app,
                                                                     workspaceId: workspace.id)
+            chip.hostBadge = vertical ? nil : hosts.first { $0.id == workspace.hostEnrollmentId }?.label
             chip.spansColumn = position.axis == .vertical
             chip.apply(metrics: metrics)
             chip.configure(name: workspace.name,
@@ -421,6 +439,46 @@ final class WorkspaceBarView: NSVisualEffectView {
     func probeRowMaxX() -> CGFloat {
         stack.arrangedSubviews.filter { !$0.isHidden }
             .map { $0.convert($0.bounds, to: self).maxX }.max() ?? 0
+    }
+
+    // MARK: Hosts sections (2026-12-07)
+
+    private var lastSections: [String] = []
+
+    /// What decides the section layout: hosts (with their connection state)
+    /// and each workspace's place.
+    private func sectionSignature(_ workspaces: [WorkspaceRow]) -> [String] {
+        let hosts = app.memory?.store.hostEnrollments() ?? []
+        let status = HostConnectCoordinator.shared.status
+        return [position.axis == .vertical ? "v" : "h"]
+            + hosts.map { "\($0.id):\($0.label):\(String(describing: status[$0.id]))" }
+            + workspaces.map { "\($0.id)@\($0.hostEnrollmentId ?? "")" }
+    }
+
+    @objc private func showAddMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        let new = menu.addItem(withTitle: "New Workspace", action: #selector(MemtermAppDelegate.newWorkspaceAction(_:)),
+                               keyEquivalent: "")
+        new.target = app
+        let hosts = app.memory?.store.hostEnrollments() ?? []
+        if !hosts.isEmpty { menu.addItem(.separator()) }
+        for host in hosts {
+            let item = menu.addItem(withTitle: "New Workspace on \(host.label)", action: #selector(newOnHost(_:)),
+                                    keyEquivalent: "")
+            item.target = self
+            item.representedObject = host.id
+        }
+        menu.addItem(.separator())
+        let add = menu.addItem(withTitle: "Add Host…", action: #selector(MemtermAppDelegate.addHostAction(_:)),
+                               keyEquivalent: "")
+        add.target = app
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
+    }
+
+    @objc private func newOnHost(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let host = app.memory?.store.hostEnrollments().first(where: { $0.id == id }) else { return }
+        app.newWorkspace(onHost: host)
     }
 
     // MARK: Drag to reorder (founder ask 2026-12-07)
@@ -923,6 +981,11 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
     }
 
     /// FR-66: unread agent mail in this workspace's panes.
+    /// Top bar only: the host this workspace lives on (shown before the name).
+    var hostBadge: String? {
+        didSet { if hostBadge != oldValue { toolTip = hostBadge.map { "On \($0)" }; refreshTitle() } }
+    }
+
     var mailCount = 0 {
         didSet { if oldValue != mailCount { refreshTitle() } }
     }
@@ -936,13 +999,18 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
         case .initials: text = WorkspaceBarCompaction.initials(for: name)
         case .dot: return NSAttributedString()
         }
-        let title = NSMutableAttributedString(
+        let title = NSMutableAttributedString(string: "")
+        if hostBadge != nil, mode == .full {
+            title.append(NSAttributedString(string: "⧉ ", attributes: [.foregroundColor: NSColor.tertiaryLabelColor,
+                .font: NSFont.systemFont(ofSize: CGFloat(metrics.chipSuffixFontSize))]))
+        }
+        title.append(NSAttributedString(
             string: text,
             attributes: [.foregroundColor: isActive ? NSColor.labelColor
                             : dimmed ? NSColor.tertiaryLabelColor
                             : NSColor.secondaryLabelColor,
                          .font: NSFont.systemFont(ofSize: CGFloat(metrics.chipFontSize),
-                                                  weight: isActive ? .medium : .regular)])
+                                                  weight: isActive ? .medium : .regular)]))
         if mailCount > 0, mode != .dot {
             title.append(NSAttributedString(
                 string: " ✉\(mailCount)",
@@ -1222,4 +1290,70 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
             self.probeLog("handoff makeFirstResponder(pane)=\(accepted) fr_now=\(Self.describeResponder(window.firstResponder))")
         }
     }
+}
+
+
+/// A sidebar section header: "This Mac", or a host with its connection
+/// state. Clicking a host connects it (and brings back its sessions); its
+/// menu offers Connect, New Workspace on the host and Remove Host.
+final class HostSectionHeader: NSView {
+    private weak var app: MemtermAppDelegate?
+    private let enrollment: HostEnrollmentRow?
+
+    init(app: MemtermAppDelegate, section: WorkspaceSections.Section, enrollment: HostEnrollmentRow?) {
+        self.app = app
+        self.enrollment = enrollment
+        super.init(frame: .zero)
+        let label = NSTextField(labelWithString: section.title.uppercased())
+        label.font = .systemFont(ofSize: 10, weight: .semibold)
+        label.textColor = .secondaryLabelColor
+        var views: [NSView] = []
+        if let enrollment {
+            let dot = NSView()
+            dot.wantsLayer = true
+            dot.layer?.cornerRadius = 3.5
+            let status = HostConnectCoordinator.shared.status[enrollment.id] ?? .idle
+            dot.layer?.backgroundColor = (status == .connected ? NSColor.systemGreen
+                : status == .connecting ? NSColor.systemOrange : NSColor.tertiaryLabelColor).cgColor
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            dot.widthAnchor.constraint(equalToConstant: 7).isActive = true
+            dot.heightAnchor.constraint(equalToConstant: 7).isActive = true
+            views.append(dot)
+            toolTip = status == .connected ? "Connected. Click to show its sessions."
+                : status == .connecting ? "Connecting…" : "Click to connect and reopen its sessions"
+        }
+        views.append(label)
+        let stack = NSStackView(views: views)
+        stack.spacing = 5
+        stack.edgeInsets = NSEdgeInsets(top: 8, left: 2, bottom: 2, right: 2)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let enrollment, let app else { return }
+        app.connectHost(enrollment)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard enrollment != nil else { return nil }
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Connect", action: #selector(connect), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "New Workspace on This Host", action: #selector(newWorkspace), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Remove Host…", action: #selector(remove), keyEquivalent: "").target = self
+        return menu
+    }
+
+    @objc private func connect() { if let enrollment { app?.connectHost(enrollment) } }
+    @objc private func newWorkspace() { if let enrollment { app?.newWorkspace(onHost: enrollment) } }
+    @objc private func remove() { if let enrollment { app?.removeHost(enrollment) } }
 }
