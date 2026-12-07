@@ -131,11 +131,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             if let connection = app.hostConnection(for: enrollment) {
                 root = makeHostPane(frame: contentFrame, connection: connection)
             } else {
-                let pane = constructPane(frame: contentFrame)
-                pane.startProcess(executable: "/bin/sh", args: ["-c",
-                    "printf '\\r\\n[memterm] This tab is on \(enrollment.label.filter { $0.isASCII && !$0.isNewline && $0 != "'" && $0 != "%" && $0 != "\\" }), but its connection could not be set up. Press Enter to close it.\\r\\n'; read _"],
-                    environment: nil, execName: "sh", currentDirectory: NSHomeDirectory())
-                root = pane
+                root = makeHostErrorPane(frame: contentFrame, label: enrollment.label)
             }
             customTitle = enrollment.label
         } else {
@@ -541,6 +537,17 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
 
     /// A Hosts pane: `ssh` on the host's shared memterm connection. It
     /// starts no local shell; the person logs in (if needed) right here.
+    /// A host's session whose connection couldn't be set up: says so and
+    /// waits (Enter closes it). Never a local shell under the host's name.
+    private func makeHostErrorPane(frame: NSRect, label: String) -> PaneView {
+        let pane = constructPane(frame: frame)
+        let safe = label.filter { $0.isASCII && !$0.isNewline && $0 != "'" && $0 != "%" && $0 != "\\" }
+        pane.startProcess(executable: "/bin/sh", args: ["-c",
+            "printf '\\r\\n[memterm] This session is on \(safe), but its connection could not be set up. Press Enter to close it.\\r\\n'; read _"],
+            environment: nil, execName: "sh", currentDirectory: NSHomeDirectory())
+        return pane
+    }
+
     /// The pane runs `sh` looping around `ssh` (HostConnection.paneWrapperArguments):
     /// a dropped link waits for Enter instead of closing the tab, and a pane
     /// restored at launch (`waitFirst`) connects only when Enter is pressed.
@@ -552,6 +559,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             feedRestoredPreamble(into: pane, paneId: restoredId)
         }
         pane.hostConnection = connection
+        pane.hostSlotEnrollmentId = connection.enrollment.id
         pane.lastKnownCwd = home
         // Journaled as the person's own shell, so if this host is ever
         // removed the pane still restores as a working local shell.
@@ -879,9 +887,17 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     private func makeRestoredPane(frame: NSRect, id: String, restore: PaneRestore?) -> PaneView {
         // A Hosts pane comes back as one, waiting for Enter to connect.
         if let store = app.memory?.store, let slot = store.hostPaneSlot(paneId: id),
-           let enrollment = store.hostEnrollments().first(where: { $0.id == slot.enrollmentId }),
-           let connection = app.hostConnection(for: enrollment) {
-            return makeHostPane(frame: frame, connection: connection, restoredId: id)
+           let enrollment = store.hostEnrollments().first(where: { $0.id == slot.enrollmentId }) {
+            if let connection = app.hostConnection(for: enrollment, quiet: true) {
+                return makeHostPane(frame: frame, connection: connection, restoredId: id)
+            }
+            // Its connection can't be set up this launch: an error pane that
+            // keeps the pane's identity and host, never a local shell.
+            let pane = makeHostErrorPane(frame: frame, label: enrollment.label)
+            pane.paneId = id
+            pane.hostSlotEnrollmentId = enrollment.id
+            feedRestoredPreamble(into: pane, paneId: id)
+            return pane
         }
         if let snap = restore?.snapshot, snap.adapter == SerialAdapter.name,
            let offer = SerialAdapter.reconnectOffer(from: snap.adapterState) {

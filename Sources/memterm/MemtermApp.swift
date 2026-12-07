@@ -581,8 +581,11 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     /// a parked workspace presents where the user is already looking;
     /// additional window groups keep their journaled frames. nil (launch
     /// path) restores journaled frames throughout.
+    /// `presenting: false` (Hosts Connect restoring a hidden workspace):
+    /// builds and registers the layout without showing, focusing or noting
+    /// any window; the workspace stays hidden like any non-active one.
     func restoreWindows(_ windows: [WindowRestore], workspaceId: String,
-                        adoptingFrame: NSRect? = nil) {
+                        adoptingFrame: NSRect? = nil, presenting: Bool = true) {
         var focusHost: WindowHostController?
         // The first window adopts the switch-in frame. Spec 2026-10-02 §7:
         // the drop-down is a presentation of the one window now, so panel
@@ -613,12 +616,16 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
             // Quake style on (spec §7): restored windows stay hidden;
             // dropdown.show() presents the workspace's one window as the
             // panel and keeps any other group a hidden holder.
-            guard !isDropdownMode else { continue }
+            guard !isDropdownMode, presenting else { continue }
             if fadeInPending { host.window?.alphaValue = 0 }
             host.showWindow(nil)
         }
         // FR-67: repair what the journal brought back (split or shared ids).
         repairGroupsAcrossHosts()
+        if !presenting {
+            refreshWorkspaceChips()
+            return
+        }
         if isDropdownMode {
             if let focusHost { noteHostFocused(focusHost) }
         } else {

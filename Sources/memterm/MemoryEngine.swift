@@ -155,8 +155,8 @@ final class MemoryEngine {
     /// transaction so a Hosts tab comes back as one (Codex review 2026-12-07).
     private func hostTopology() -> HostTopologyUpdate {
         let slots = app.controllers.flatMap { $0.allPanes() }.compactMap { pane -> HostPaneSlotRow? in
-            guard let connection = pane.hostConnection else { return nil }
-            return HostPaneSlotRow(paneId: pane.paneId, enrollmentId: connection.enrollment.id,
+            guard let host = pane.hostConnection?.enrollment.id ?? pane.hostSlotEnrollmentId else { return nil }
+            return HostPaneSlotRow(paneId: pane.paneId, enrollmentId: host,
                                    hostWorkspaceId: "", slotId: pane.paneId)
         }
         return HostTopologyUpdate(slots: slots, syncRows: [])

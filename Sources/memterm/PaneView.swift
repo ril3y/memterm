@@ -58,6 +58,9 @@ class PaneView: LocalProcessTerminalView {
     var shellPath: String?
     /// Set on a Hosts pane: the host's shared SSH connection (2026-12-07).
     var hostConnection: HostConnection?
+    /// The host this pane belongs to, kept even when its connection couldn't
+    /// be set up this launch, so a save never drops the pane's mapping.
+    var hostSlotEnrollmentId: String?
     /// Its wrapper's private wake folder (Connect asks it to connect here).
     var hostWakeDirectory: String?
 

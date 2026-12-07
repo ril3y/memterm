@@ -341,6 +341,8 @@ final class HostConnectCoordinator {
     static let shared = HostConnectCoordinator()
     private(set) var status: [String: Status] = [:]
     private var leaders: [String: WeakPane] = [:]
+    /// The attempt the leader was woken for (nil: a login it started itself).
+    private(set) var leaderAttempt: [String: String] = [:]
     /// The current Connect operation per host. Parking, removing or a newer
     /// click replaces it; work that finds a different token stops.
     private var operations: [String: UUID] = [:]
@@ -363,10 +365,11 @@ final class HostConnectCoordinator {
 
     func invalidateAll() { for id in Array(operations.keys) { invalidate(id) } }
 
-    func set(_ id: String, _ value: Status, leader: PaneView? = nil) {
+    func set(_ id: String, _ value: Status, leader: PaneView? = nil, attempt: String? = nil) {
         guard status[id] != value || leader != nil else { return }
         status[id] = value
         leaders[id] = leader.map(WeakPane.init)
+        leaderAttempt[id] = attempt
         onChange?()
     }
 
@@ -387,7 +390,10 @@ final class HostConnectCoordinator {
                 Task.detached(priority: .utility) {
                     let up = MemtermAppDelegate.connectionAnswers(connection)
                     await MainActor.run {
-                        guard self.status[enrollment.id] != .connecting else { return }
+                        // Still enrolled, still with open sessions, not mid-connect.
+                        guard self.status[enrollment.id] != .connecting,
+                              app.memory?.store.hostEnrollments().contains(where: { $0.id == enrollment.id }) == true,
+                              !app.liveHostsPanes(enrollmentId: enrollment.id).isEmpty else { return }
                         self.set(enrollment.id, up ? .connected : .idle)
                     }
                 }
@@ -429,7 +435,9 @@ extension MemtermAppDelegate {
         }
         let workspaces = (memory?.store.listWorkspaces() ?? []).filter { $0.hostEnrollmentId == enrollment.id }
         let open = workspaces.filter { !$0.isParked }
-        guard !open.isEmpty else {
+        // Live sessions on this host count wherever they are (a Reopen'd or
+        // Shell-opened Hosts tab can live in a This Mac workspace).
+        guard !open.isEmpty || !liveHostsPanes(enrollmentId: enrollment.id).isEmpty else {
             offerParkedOrNew(enrollment, parked: workspaces)
             return
         }
@@ -467,11 +475,12 @@ extension MemtermAppDelegate {
             }
             let waiting = panes.filter { $0.pane.hostWaitingAttempt != nil }
             guard let leader = waiting.first(where: { $0.tab.workspaceId == self.activeWorkspaceId }) ?? waiting.first,
+                  let attempt = leader.pane.hostWaitingAttempt,
                   self.wake(leader.pane, enrollmentId: enrollment.id, mode: .leader) else {
                 if let first = panes.first { self.focus(first.pane, in: first.tab) }
                 return
             }
-            coordinator.set(enrollment.id, .connecting, leader: leader.pane)
+            coordinator.set(enrollment.id, .connecting, leader: leader.pane, attempt: attempt)
             self.focus(leader.pane, in: leader.tab)
             self.followLeader(enrollment, connection: connection, token: token)
         }
@@ -495,7 +504,10 @@ extension MemtermAppDelegate {
         alert.addButton(withTitle: "New Workspace")
         alert.addButton(withTitle: "Cancel")
         switch alert.runModal() {
-        case .alertFirstButtonReturn: switchToWorkspace(first.id)
+        case .alertFirstButtonReturn:
+            // The person chose this one: reopen it and carry on connecting.
+            switchToWorkspace(first.id)
+            connectHost(enrollment)
         case .alertSecondButtonReturn: newWorkspace(onHost: enrollment)
         default: break
         }
@@ -507,8 +519,7 @@ extension MemtermAppDelegate {
         guard let engine = memory else { return }
         let stored = engine.store.loadState(workspaceId: workspaceId)
         guard !stored.isEmpty else { return }
-        restoreWindows(stored, workspaceId: workspaceId)
-        for host in hosts where host.workspaceId == workspaceId { host.orderOutReleasingSurfaces() }
+        restoreWindows(stored, workspaceId: workspaceId, presenting: false)
         materializedWorkspaceIds.insert(workspaceId)
     }
 
@@ -533,14 +544,24 @@ extension MemtermAppDelegate {
     /// it stops: no second prompt is started on anyone's behalf.
     private func followLeader(_ enrollment: HostEnrollmentRow, connection: HostConnection, token: UUID) {
         let coordinator = HostConnectCoordinator.shared
+        /// The leader is still logging in: open, on this host, and either
+        /// running its ssh or still holding the very wake it was sent (not
+        /// yet consumed). A *new* waiting attempt means the login ended.
+        func leaderStillLoggingIn() -> PaneView? {
+            guard let leader = coordinator.leader(enrollment.id), leader.process?.running == true,
+                  leader.hostConnection?.enrollment.id == enrollment.id,
+                  controllers.contains(where: { $0.allPanes().contains { $0 === leader } }) else { return nil }
+            let waiting = leader.hostWaitingAttempt
+            if waiting == nil { return leader }
+            return waiting == coordinator.leaderAttempt[enrollment.id] ? leader : nil
+        }
         Task { @MainActor [weak self] in
             let deadline = Date().addingTimeInterval(300)
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
             while Date() < deadline, coordinator.isCurrent(enrollment.id, token) {
-                guard let leader = coordinator.leader(enrollment.id), leader.process?.running == true,
-                      leader.hostWaitingAttempt == nil else { break }
+                guard leaderStillLoggingIn() != nil else { break }
                 let up = await Task.detached(operation: { Self.connectionAnswers(connection) }).value
-                guard coordinator.isCurrent(enrollment.id, token) else { return }
+                // Re-check the exact leader after the wait, not just the token.
+                guard coordinator.isCurrent(enrollment.id, token), leaderStillLoggingIn() != nil else { break }
                 if up {
                     self?.wakeWaiting(enrollment.id, mode: .follower)
                     coordinator.set(enrollment.id, .connected)
@@ -579,7 +600,11 @@ extension MemtermAppDelegate {
         alert.addButton(withTitle: "Remove")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         HostConnectCoordinator.shared.invalidate(enrollment.id)
-        for pane in open { pane.hostConnection = nil }
+        for pane in controllers.flatMap({ $0.allPanes() })
+            where pane.hostConnection?.enrollment.id == enrollment.id || pane.hostSlotEnrollmentId == enrollment.id {
+            pane.hostConnection = nil
+            pane.hostSlotEnrollmentId = nil
+        }
         memory?.store.removeHostEnrollment(enrollment.id)
         HostConnectCoordinator.shared.set(enrollment.id, .idle)
         memory?.scheduleTopologySave()
