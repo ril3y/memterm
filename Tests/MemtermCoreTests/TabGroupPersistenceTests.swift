@@ -127,7 +127,7 @@ final class TabGroupPersistenceTests: XCTestCase {
         if sqlite3_step(stmt) == SQLITE_ROW { version = String(cString: sqlite3_column_text(stmt, 0)) }
         sqlite3_finalize(stmt)
         sqlite3_close(db)
-        XCTAssertEqual(version, "8")
+        XCTAssertEqual(version, "9")
     }
 
     func testForgetWorkspaceDeletesItsGroups() {

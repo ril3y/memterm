@@ -717,6 +717,124 @@ public enum Adapters {
     /// commands in their own right and get the full denylist check.
     public static let wrapperNames: Set<String> = ["watch", "env", "nohup", "timeout", "xargs", "caffeinate"]
 
+    // MARK: Remote attribution (FR-68/70 Hosts) — same single parsing site
+    //
+    // A host helper `sample` supplies bounded facts about the foreground job
+    // of one bound remote shell. Recognizing the agent and naming its exact
+    // session happens here, with the same rules as local capture, and only
+    // from proof: an open Codex rollout file, or Claude Code's own per-pid
+    // session registry (or a transcript it holds open). Never the newest file
+    // in a directory, never `--last`/`--continue` on a remote guess.
+
+    static func isCodexProcess(_ m: HostSampleMember) -> Bool {
+        m.comm == "codex" || m.exe == "codex" || m.entry == "codex"
+    }
+
+    static func isClaudeProcess(_ m: HostSampleMember) -> Bool {
+        m.comm == "claude" || m.exe == "claude" || m.entry == "claude"
+    }
+
+    /// The session UUID in `<root>/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl`.
+    static func codexSessionId(fromRolloutPath path: String, codexHome: String) -> String? {
+        let prefix = codexHome.hasSuffix("/") ? codexHome + "sessions/" : codexHome + "/sessions/"
+        guard path.hasPrefix(prefix) else { return nil }
+        let rel = path.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false)
+        guard rel.count == 4, rel[0].count == 4, rel[1].count == 2, rel[2].count == 2,
+              rel[0...2].allSatisfy({ $0.allSatisfy(\.isNumber) }) else { return nil }
+        let name = String(rel[3])
+        guard name.hasPrefix("rollout-"), name.hasSuffix(".jsonl"), name.count > 8 + 36 + 6 else { return nil }
+        let id = String(name.dropLast(6).suffix(36))
+        guard name.dropLast(6).dropLast(36).hasSuffix("-"), isValidCodexSessionId(id) else { return nil }
+        return id.lowercased()
+    }
+
+    /// The session id from Claude Code's per-pid registry, as parsed on the
+    /// host by a real JSON parser: accepted only for this pid.
+    static func claudeRegistrySession(of m: HostSampleMember) -> String? {
+        guard let id = m.registrySession, isValidCodexSessionId(id), m.registryPid == m.pid else { return nil }
+        return id.lowercased()
+    }
+
+    /// Whether the registry file was written during this process's lifetime.
+    /// Both stamps are whole seconds: a write in a LATER second proves it;
+    /// the same second can't rule out an earlier process with this pid, so
+    /// it needs independent corroboration (`.ambiguous`).
+    enum RegistryLifetime { case proven, ambiguous, stale }
+
+    static func registryLifetime(_ m: HostSampleMember) -> RegistryLifetime {
+        guard let written = m.registryMtime, let started = m.startEpoch,
+              (0...HostSample.maxEpoch).contains(written), (0...HostSample.maxEpoch).contains(started) else { return .stale }
+        if written > started { return .proven }
+        return written == started ? .ambiguous : .stale
+    }
+
+    /// `<config>/projects/<slug(cwd)>/<uuid>.jsonl`, for this cwd only.
+    static func claudeSessionId(fromTranscriptPath path: String, configDir: String, cwd: String) -> String? {
+        let dir = configDir + "/projects/" + claudeProjectSlug(forCwd: cwd) + "/"
+        guard path.hasPrefix(dir) else { return nil }
+        let name = String(path.dropFirst(dir.count))
+        guard name.hasSuffix(".jsonl"), !name.contains("/") else { return nil }
+        let id = String(name.dropLast(6))
+        return isValidCodexSessionId(id) ? id.lowercased() : nil
+    }
+
+    /// One remote pane from one sample. `home` is the remote account's home
+    /// (from the helper's hello). Ambiguity (two different sessions, two
+    /// agents) names no session.
+    public static func attributeRemote(_ sample: HostSample, home: String) -> RemoteAttribution {
+        guard !sample.members.isEmpty else {
+            return RemoteAttribution(cwd: sample.shellCwd, programName: nil, agent: nil, evidence: .shellCwd)
+        }
+        var claims: [(member: HostSampleMember, agent: HostAgentRef, evidence: HostEvidence)] = []
+        var agentMembers: [HostSampleMember] = []
+        var conflicted = false
+        for m in sample.members {
+            if isCodexProcess(m) {
+                agentMembers.append(m)
+                guard !m.filesIncomplete else { conflicted = true; continue }
+                let root = m.codexHome ?? home + "/.codex"
+                let ids = Set(m.files.compactMap { codexSessionId(fromRolloutPath: $0, codexHome: root) })
+                if ids.count == 1, let id = ids.first {
+                    claims.append((m, HostAgentRef(kind: .codex, sessionId: id), .openSessionFile))
+                } else if ids.count > 1 {
+                    conflicted = true
+                }
+            } else if isClaudeProcess(m) {
+                agentMembers.append(m)
+                guard !m.filesIncomplete else { conflicted = true; continue }
+                let config = m.claudeConfigDir ?? home + "/.claude"
+                let cwd = m.cwd ?? sample.shellCwd
+                let open = Set(cwd.map { c in m.files.compactMap { claudeSessionId(fromTranscriptPath: $0, configDir: config, cwd: c) } } ?? [])
+                let parsed = claudeRegistrySession(of: m)
+                let lifetime = registryLifetime(m)
+                if let id = parsed, !open.isEmpty, open != [id] {
+                    conflicted = true   // live evidence disagrees with the registry
+                } else if let id = parsed, lifetime == .proven {
+                    claims.append((m, HostAgentRef(kind: .claude, sessionId: id), .sessionRegistry))
+                } else if open.count == 1, let id = open.first {
+                    // A same-second (ambiguous) or stale registry adds nothing;
+                    // the open transcript is the proof.
+                    claims.append((m, HostAgentRef(kind: .claude, sessionId: id), .openSessionFile))
+                } else if open.count > 1 {
+                    conflicted = true
+                }
+            }
+        }
+        let distinct = Set(claims.map { "\($0.agent.kind.rawValue):\($0.agent.sessionId)" })
+        if !sample.incomplete, !conflicted, distinct.count == 1, let claim = claims.first,
+           Set(agentMembers.map(\.pid)).count == claims.count {
+            return RemoteAttribution(cwd: claim.member.cwd ?? sample.shellCwd,
+                                     programName: String(claim.agent.kind.rawValue),
+                                     agent: claim.agent, evidence: claim.evidence)
+        }
+        let primary = agentMembers.first
+            ?? sample.members.first { $0.pid == sample.foregroundGroup } ?? sample.members[0]
+        let name = String(primary.comm.prefix(64))
+        return RemoteAttribution(cwd: primary.cwd ?? sample.shellCwd,
+                                 programName: name.isEmpty ? nil : name, agent: nil,
+                                 evidence: primary.cwd != nil ? .shellCwd : .unverified)
+    }
+
     /// FR-30 over raw captured argv, checked BEFORE shell-quoting composes the
     /// command line: quoting used to hide `curl … | sh` inside a single
     /// argument, and wrappers like `watch 'rm -rf x'` re-run their argument.

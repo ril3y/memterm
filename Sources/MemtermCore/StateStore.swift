@@ -238,6 +238,100 @@ public struct WindowRestore {
 /// `exit` typed included) is `shellExited`. Quit / switch / park teardown
 /// never archives — those keep live rows exactly as before — and explicit
 /// Forget gestures never archive either: they are TRUE deletion.
+/// FR-68: one SSH host account enrolled on this Mac. `storeRoot` is the
+/// remote directory holding the shared store; `storeId` is the store's UUID
+/// once verified (nil until the first successful connect).
+public struct HostEnrollmentRow: Equatable, Sendable {
+    public var id: String
+    public var label: String
+    public var user: String
+    public var hostname: String
+    public var port: Int
+    public var sshAlias: String?
+    public var storeRoot: String
+    public var storeId: String?
+    public var reconnectPaused: Bool
+
+    public init(id: String, label: String, user: String, hostname: String, port: Int, sshAlias: String?,
+                storeRoot: String, storeId: String?, reconnectPaused: Bool) {
+        self.id = id
+        self.label = label
+        self.user = user
+        self.hostname = hostname
+        self.port = port
+        self.sshAlias = sshAlias
+        self.storeRoot = storeRoot
+        self.storeId = storeId
+        self.reconnectPaused = reconnectPaused
+    }
+}
+
+/// FR-69: this Mac's view of one shared workspace: the last revision the host
+/// acknowledged, the cached record bytes, and a pending local change.
+public struct HostWorkspaceSyncRow: Equatable, Sendable {
+    public var hostWorkspaceId: String
+    public var enrollmentId: String
+    /// The local workspace showing it, nil while only listed (not opened).
+    public var localWorkspaceId: String?
+    public var ackedRevision: Int?
+    public var ackedDigest: String?
+    public var cachedRecord: Data?
+    public var pendingChangeId: String?
+    public var pendingDigest: String?
+    public var pendingRecord: Data?
+
+    /// Forgotten on this Mac: kept only so it isn't re-imported. Read-only:
+    /// set by forgetHostWorkspaceLocally / forgetWorkspace.
+    public internal(set) var forgotten: Bool = false
+
+    public init(hostWorkspaceId: String, enrollmentId: String, localWorkspaceId: String?, ackedRevision: Int?,
+                ackedDigest: String?, cachedRecord: Data?, pendingChangeId: String?, pendingDigest: String?,
+                pendingRecord: Data?, forgotten: Bool = false) {
+        self.forgotten = forgotten
+        self.hostWorkspaceId = hostWorkspaceId
+        self.enrollmentId = enrollmentId
+        self.localWorkspaceId = localWorkspaceId
+        self.ackedRevision = ackedRevision
+        self.ackedDigest = ackedDigest
+        self.cachedRecord = cachedRecord
+        self.pendingChangeId = pendingChangeId
+        self.pendingDigest = pendingDigest
+        self.pendingRecord = pendingRecord
+    }
+
+    /// The input HostSync.reconcile needs.
+    public var syncLocal: HostSyncLocal {
+        let acked = ackedRevision.flatMap { r in ackedDigest.map { HostSyncRevision(revision: r, digest: $0) } }
+        let pending = pendingChangeId.flatMap { c in pendingDigest.map { HostSyncPending(changeId: c, digest: $0) } }
+        return HostSyncLocal(acked: acked, pending: pending)
+    }
+}
+
+/// FR-68/69: host rows saved inside one saveTopology transaction.
+public struct HostTopologyUpdate: Equatable, Sendable {
+    public var slots: [HostPaneSlotRow]
+    public var syncRows: [HostWorkspaceSyncRow]
+    public init(slots: [HostPaneSlotRow], syncRows: [HostWorkspaceSyncRow]) {
+        self.slots = slots
+        self.syncRows = syncRows
+    }
+}
+
+/// FR-68: a local pane that holds a remote slot.
+public struct HostPaneSlotRow: Equatable, Sendable {
+    public var paneId: String
+    public var enrollmentId: String
+    public var hostWorkspaceId: String
+    public var slotId: String
+
+    public init(paneId: String, enrollmentId: String, hostWorkspaceId: String, slotId: String) {
+        self.paneId = paneId
+        self.enrollmentId = enrollmentId
+        self.hostWorkspaceId = hostWorkspaceId
+        self.slotId = slotId
+    }
+}
+
 public enum SessionCloseReason: String {
     case userClose = "user-close"
     case shellExited = "shell-exited"
@@ -493,7 +587,27 @@ public final class StateStore {
         if !columnExists("tabs", "group_id") {
             exec("ALTER TABLE tabs ADD COLUMN group_id TEXT")
         }
-        run("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '8')")
+        // v8 → v9 (FR-68/69 Hosts, 2026-12-04): host enrollments, the
+        // shared-workspace sync state per enrollment, and which local pane
+        // holds which remote slot. New tables only; existing panes stay
+        // unmanaged, so a v8 journal restores exactly as before.
+        exec("""
+        CREATE TABLE IF NOT EXISTS host_enrollments (id TEXT PRIMARY KEY, label TEXT, user TEXT,
+                                                     hostname TEXT, port INTEGER, ssh_alias TEXT,
+                                                     store_root TEXT, store_id TEXT,
+                                                     reconnect_paused INTEGER, ord INTEGER,
+                                                     updated_at INTEGER);
+        CREATE TABLE IF NOT EXISTS host_workspace_sync (enrollment_id TEXT, host_workspace_id TEXT,
+                                                        local_workspace_id TEXT,
+                                                        acked_revision INTEGER, acked_digest TEXT,
+                                                        cached_record BLOB, pending_change_id TEXT,
+                                                        pending_digest TEXT, pending_record BLOB,
+                                                        forgotten INTEGER DEFAULT 0, updated_at INTEGER,
+                                                        PRIMARY KEY (enrollment_id, host_workspace_id));
+        CREATE TABLE IF NOT EXISTS host_pane_slots (pane_id TEXT PRIMARY KEY, enrollment_id TEXT,
+                                                    host_workspace_id TEXT, slot_id TEXT);
+        """)
+        run("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '9')")
     }
 
     private func columnExists(_ table: String, _ name: String) -> Bool {
@@ -652,6 +766,10 @@ public final class StateStore {
                 ok = run("DELETE FROM windows WHERE workspace_id = ?", [.text(id)]) == SQLITE_OK && ok
                 ok = run("DELETE FROM tab_groups WHERE workspace_id = ?", [.text(id)]) == SQLITE_OK && ok
                 ok = run("DELETE FROM workspaces WHERE id = ?", [.text(id)]) == SQLITE_OK && ok
+                ok = run(Self.pruneHostPaneSlotsSQL) == SQLITE_OK && ok
+                // FR-57 on this Mac: its cached/pending host copy goes too, and
+                // a marker stops it being re-imported automatically.
+                ok = run(Self.forgetHostSyncSQL(where: "local_workspace_id = ?"), [.text(id)]) == SQLITE_OK && ok
                 return ok
             }
             if committed {
@@ -826,6 +944,7 @@ public final class StateStore {
             let paneBinds = paneIds.map { Bind.text($0) }
             ok = run("DELETE FROM pane_snapshot WHERE pane_id IN (\(paneMarks))", paneBinds) == SQLITE_OK && ok
             ok = run("DELETE FROM panes WHERE id IN (\(paneMarks))", paneBinds) == SQLITE_OK && ok
+            ok = run(Self.pruneHostPaneSlotsSQL) == SQLITE_OK && ok
             if !alsoDeleteTabs.isEmpty {
                 let tabMarks = Array(repeating: "?", count: alsoDeleteTabs.count).joined(separator: ",")
                 let tabBinds = alsoDeleteTabs.map { Bind.text($0) }
@@ -1033,6 +1152,7 @@ public final class StateStore {
                 var ok = true
                 ok = run("DELETE FROM pane_snapshot WHERE pane_id IN (\(marks))", binds) == SQLITE_OK && ok
                 ok = run("DELETE FROM panes WHERE id IN (\(marks))", binds) == SQLITE_OK && ok
+                ok = run(Self.pruneHostPaneSlotsSQL) == SQLITE_OK && ok
                 return ok
             }
             if committed {
@@ -1076,6 +1196,7 @@ public final class StateStore {
                 // A window row whose tabs are all gone describes nothing.
                 ok = run("DELETE FROM windows WHERE id NOT IN (SELECT DISTINCT window_id FROM tabs)") == SQLITE_OK && ok
                 ok = run(Self.deleteEmptyTabGroupsSQL) == SQLITE_OK && ok
+                ok = run(Self.pruneHostPaneSlotsSQL) == SQLITE_OK && ok
                 return ok
             }
             if committed {
@@ -1234,6 +1355,17 @@ public final class StateStore {
     /// FR-67: `groups` are written in the same transaction; only groups that
     /// some saved tab names are kept (an empty group is dropped at capture).
     public func saveTopology(_ windows: [WindowSnap], groups: [TabGroup], forWorkspaces scope: Set<String>?) {
+        saveTopology(windows, groups: groups, forWorkspaces: scope, hosts: nil)
+    }
+
+    /// FR-68/69: `hosts` carries the slot mapping of every managed pane in
+    /// the saved windows plus pending host revisions, written in the SAME
+    /// transaction as the panes: a crash or a failed statement leaves the
+    /// panes, mappings and pending edits all from one capture. Mappings of
+    /// in-scope panes not listed are dropped once the final pane set is
+    /// known; out-of-scope (parked) workspaces keep theirs.
+    public func saveTopology(_ windows: [WindowSnap], groups: [TabGroup], forWorkspaces scope: Set<String>?,
+                             hosts: HostTopologyUpdate?) {
         let now = Int(Date().timeIntervalSince1970)
         // A group is written only when a tab of its OWN workspace names it:
         // a tab cannot authorize writing another workspace's group.
@@ -1286,6 +1418,37 @@ public final class StateStore {
                 }
                 // Snapshots for panes that no longer exist go with them.
                 ok = run("DELETE FROM pane_snapshot WHERE pane_id NOT IN (SELECT id FROM panes)") == SQLITE_OK && ok
+                if let hosts {
+                    let saved = windows.flatMap { $0.tabs.flatMap { $0.panes.map(\.id) } }
+                    if !saved.isEmpty {
+                        let marks = Array(repeating: "?", count: saved.count).joined(separator: ",")
+                        ok = run("DELETE FROM host_pane_slots WHERE pane_id IN (\(marks))",
+                                 saved.map { Bind.text($0) }) == SQLITE_OK && ok
+                    }
+                    let savedSet = Set(saved)
+                    for slot in hosts.slots where savedSet.contains(slot.paneId) {
+                        ok = run(Self.insertHostSlotSQL, hostSlotBinds(slot)) == SQLITE_OK && ok
+                    }
+                    // A scoped capture may only write sync rows its own
+                    // workspaces own, both as supplied and as already
+                    // journaled: a stale row for a parked workspace can't
+                    // overwrite that workspace's pending bytes.
+                    for row in hosts.syncRows {
+                        guard let scope else {
+                            ok = run(Self.upsertHostSyncSQL, hostSyncBinds(row, now: now)) == SQLITE_OK && ok
+                            continue
+                        }
+                        guard let owner = row.localWorkspaceId, scope.contains(owner) else { continue }
+                        let marks = Array(repeating: "?", count: scope.count).joined(separator: ",")
+                        let sql = Self.upsertHostSyncSQL + """
+                             AND (host_workspace_sync.local_workspace_id IS NULL
+                                  OR host_workspace_sync.local_workspace_id IN (\(marks)))
+                            """
+                        ok = run(sql, hostSyncBinds(row, now: now) + scope.sorted().map { Bind.text($0) }) == SQLITE_OK && ok
+                    }
+                }
+                ok = run(Self.pruneHostPaneSlotsSQL) == SQLITE_OK && ok
+                if let fail = Self.probeFailHostTopologyWrite, fail { ok = false }
                 return ok
             }
         }
@@ -1354,6 +1517,193 @@ public final class StateStore {
                                        label: column(stmt, 5) ?? "")
             }
             return row
+        }
+    }
+
+    // MARK: Hosts (FR-68/69, schema v9)
+
+    /// Test seam: forces the topology transaction to roll back after every
+    /// host statement ran (L1 crash-consistency check).
+    nonisolated(unsafe) static var probeFailHostTopologyWrite: Bool?
+
+    /// A slot mapping whose local pane row is gone (forgotten, archived,
+    /// workspace forgotten) describes nothing.
+    static let pruneHostPaneSlotsSQL = "DELETE FROM host_pane_slots WHERE pane_id NOT IN (SELECT id FROM panes)"
+
+    public func upsertHostEnrollment(_ row: HostEnrollmentRow) {
+        let now = Int(Date().timeIntervalSince1970)
+        writer.async { [self] in
+            run("""
+                INSERT INTO host_enrollments
+                  (id, label, user, hostname, port, ssh_alias, store_root, store_id, reconnect_paused, ord, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?, (SELECT COALESCE(MAX(ord), -1) + 1 FROM host_enrollments), ?)
+                ON CONFLICT(id) DO UPDATE SET label = excluded.label, user = excluded.user,
+                  hostname = excluded.hostname, port = excluded.port, ssh_alias = excluded.ssh_alias,
+                  store_root = excluded.store_root, store_id = excluded.store_id,
+                  reconnect_paused = excluded.reconnect_paused, updated_at = excluded.updated_at
+                """,
+                [.text(row.id), .text(row.label), .text(row.user), .text(row.hostname), .int(row.port),
+                 .textOrNull(row.sshAlias), .text(row.storeRoot), .textOrNull(row.storeId),
+                 .int(row.reconnectPaused ? 1 : 0), .int(now)])
+        }
+    }
+
+    public func hostEnrollments() -> [HostEnrollmentRow] {
+        writer.sync {
+            var rows: [HostEnrollmentRow] = []
+            query("""
+                  SELECT id, label, user, hostname, port, ssh_alias, store_root, store_id, reconnect_paused
+                  FROM host_enrollments ORDER BY ord
+                  """, []) { stmt in
+                guard let id = column(stmt, 0) else { return }
+                rows.append(HostEnrollmentRow(id: id, label: column(stmt, 1) ?? "", user: column(stmt, 2) ?? "",
+                                              hostname: column(stmt, 3) ?? "",
+                                              port: Int(sqlite3_column_int64(stmt, 4)),
+                                              sshAlias: column(stmt, 5), storeRoot: column(stmt, 6) ?? "",
+                                              storeId: column(stmt, 7),
+                                              reconnectPaused: sqlite3_column_int64(stmt, 8) != 0))
+            }
+            return rows
+        }
+    }
+
+    /// Removes this Mac's enrollment and everything it tracked for it. Local
+    /// panes and their memory stay; they simply stop being managed. The host's
+    /// copy is untouched (deleting it is a separate, explicit gesture).
+    public func removeHostEnrollment(_ id: String) {
+        writer.async { [self] in
+            inTransaction {
+                var ok = true
+                ok = run("DELETE FROM host_pane_slots WHERE enrollment_id = ?", [.text(id)]) == SQLITE_OK && ok
+                ok = run("DELETE FROM host_workspace_sync WHERE enrollment_id = ?", [.text(id)]) == SQLITE_OK && ok
+                ok = run("DELETE FROM host_enrollments WHERE id = ?", [.text(id)]) == SQLITE_OK && ok
+                return ok
+            }
+        }
+    }
+
+    /// Clears everything this Mac holds for the matched sync rows and marks
+    /// them forgotten (kept only as a "don't re-import" marker).
+    static func forgetHostSyncSQL(where clause: String) -> String {
+        """
+        UPDATE host_workspace_sync SET local_workspace_id = NULL, acked_revision = NULL, acked_digest = NULL,
+          cached_record = NULL, pending_change_id = NULL, pending_digest = NULL, pending_record = NULL,
+          forgotten = 1 WHERE \(clause)
+        """
+    }
+
+    /// Insert-or-update guarded twice: nothing is written for an enrollment
+    /// that no longer exists (a late callback after Remove can't recreate
+    /// it), and a forgotten workspace stays forgotten until the user
+    /// explicitly reopens it (`unforgetHostWorkspace`).
+    private static let upsertHostSyncSQL = """
+        INSERT INTO host_workspace_sync
+          (enrollment_id, host_workspace_id, local_workspace_id, acked_revision, acked_digest,
+           cached_record, pending_change_id, pending_digest, pending_record, forgotten, updated_at)
+        SELECT ?,?,?,?,?,?,?,?,?,0,? WHERE EXISTS (SELECT 1 FROM host_enrollments WHERE id = ?)
+        ON CONFLICT(enrollment_id, host_workspace_id) DO UPDATE SET
+          local_workspace_id = excluded.local_workspace_id, acked_revision = excluded.acked_revision,
+          acked_digest = excluded.acked_digest, cached_record = excluded.cached_record,
+          pending_change_id = excluded.pending_change_id, pending_digest = excluded.pending_digest,
+          pending_record = excluded.pending_record, updated_at = excluded.updated_at
+        WHERE host_workspace_sync.forgotten = 0
+        """
+
+    private func hostSyncBinds(_ row: HostWorkspaceSyncRow, now: Int) -> [Bind] {
+        [.text(row.enrollmentId), .text(row.hostWorkspaceId), .textOrNull(row.localWorkspaceId),
+         .intOrNull(row.ackedRevision), .textOrNull(row.ackedDigest), .blobOrNull(row.cachedRecord),
+         .textOrNull(row.pendingChangeId), .textOrNull(row.pendingDigest), .blobOrNull(row.pendingRecord),
+         .int(now), .text(row.enrollmentId)]
+    }
+
+    private static let insertHostSlotSQL = """
+        INSERT OR REPLACE INTO host_pane_slots (pane_id, enrollment_id, host_workspace_id, slot_id)
+        SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM host_enrollments WHERE id = ?)
+          AND NOT EXISTS (SELECT 1 FROM host_workspace_sync
+                          WHERE enrollment_id = ? AND host_workspace_id = ? AND forgotten = 1)
+        """
+
+    private func hostSlotBinds(_ row: HostPaneSlotRow) -> [Bind] {
+        [.text(row.paneId), .text(row.enrollmentId), .text(row.hostWorkspaceId), .text(row.slotId),
+         .text(row.enrollmentId), .text(row.enrollmentId), .text(row.hostWorkspaceId)]
+    }
+
+    public func upsertHostWorkspaceSync(_ row: HostWorkspaceSyncRow) {
+        let now = Int(Date().timeIntervalSince1970)
+        writer.async { [self] in
+            run(Self.upsertHostSyncSQL, hostSyncBinds(row, now: now))
+        }
+    }
+
+    /// "Forget on this Mac" for one host workspace: local cache, pending
+    /// edits and slot mappings go; the host's copy is untouched.
+    public func forgetHostWorkspaceLocally(enrollmentId: String, hostWorkspaceId: String) {
+        writer.async { [self] in
+            inTransaction {
+                var ok = true
+                // Insert-or-update: forgetting before the first fetch landed
+                // must still leave a marker, or a late fetch would re-import.
+                ok = run("""
+                    INSERT INTO host_workspace_sync (enrollment_id, host_workspace_id, forgotten, updated_at)
+                    SELECT ?, ?, 1, ? WHERE EXISTS (SELECT 1 FROM host_enrollments WHERE id = ?)
+                    ON CONFLICT(enrollment_id, host_workspace_id) DO NOTHING
+                    """, [.text(enrollmentId), .text(hostWorkspaceId), .int(Int(Date().timeIntervalSince1970)),
+                          .text(enrollmentId)]) == SQLITE_OK && ok
+                ok = run(Self.forgetHostSyncSQL(where: "enrollment_id = ? AND host_workspace_id = ?"),
+                         [.text(enrollmentId), .text(hostWorkspaceId)]) == SQLITE_OK && ok
+                ok = run("DELETE FROM host_pane_slots WHERE enrollment_id = ? AND host_workspace_id = ?",
+                         [.text(enrollmentId), .text(hostWorkspaceId)]) == SQLITE_OK && ok
+                return ok
+            }
+        }
+    }
+
+    /// The user explicitly reopened a forgotten host workspace.
+    public func unforgetHostWorkspace(enrollmentId: String, hostWorkspaceId: String) {
+        writer.async { [self] in
+            run("UPDATE host_workspace_sync SET forgotten = 0 WHERE enrollment_id = ? AND host_workspace_id = ?",
+                [.text(enrollmentId), .text(hostWorkspaceId)])
+        }
+    }
+
+    public func hostWorkspaceSyncs(enrollmentId: String) -> [HostWorkspaceSyncRow] {
+        writer.sync {
+            var rows: [HostWorkspaceSyncRow] = []
+            query("""
+                  SELECT host_workspace_id, enrollment_id, local_workspace_id, acked_revision, acked_digest,
+                         cached_record, pending_change_id, pending_digest, pending_record, forgotten
+                  FROM host_workspace_sync WHERE enrollment_id = ? ORDER BY host_workspace_id
+                  """, [.text(enrollmentId)]) { stmt in
+                guard let id = column(stmt, 0), let e = column(stmt, 1) else { return }
+                rows.append(HostWorkspaceSyncRow(
+                    hostWorkspaceId: id, enrollmentId: e, localWorkspaceId: column(stmt, 2),
+                    ackedRevision: sqlite3_column_type(stmt, 3) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(stmt, 3)),
+                    ackedDigest: column(stmt, 4), cachedRecord: blob(stmt, 5),
+                    pendingChangeId: column(stmt, 6), pendingDigest: column(stmt, 7), pendingRecord: blob(stmt, 8),
+                    forgotten: sqlite3_column_int64(stmt, 9) != 0))
+            }
+            return rows
+        }
+    }
+
+    public func setHostPaneSlot(_ row: HostPaneSlotRow) {
+        writer.async { [self] in
+            run(Self.insertHostSlotSQL, hostSlotBinds(row))
+        }
+    }
+
+    public func hostPaneSlots(enrollmentId: String) -> [HostPaneSlotRow] {
+        writer.sync {
+            var rows: [HostPaneSlotRow] = []
+            query("""
+                  SELECT pane_id, enrollment_id, host_workspace_id, slot_id FROM host_pane_slots
+                  WHERE enrollment_id = ? ORDER BY pane_id
+                  """, [.text(enrollmentId)]) { stmt in
+                guard let p = column(stmt, 0), let e = column(stmt, 1), let w = column(stmt, 2),
+                      let s = column(stmt, 3) else { return }
+                rows.append(HostPaneSlotRow(paneId: p, enrollmentId: e, hostWorkspaceId: w, slotId: s))
+            }
+            return rows
         }
     }
 
@@ -1472,6 +1822,8 @@ public final class StateStore {
         case text(String)
         case textOrNull(String?)
         case int(Int)
+        case intOrNull(Int?)
+        case blobOrNull(Data?)
     }
 
     private func exec(_ sql: String) {
@@ -1529,6 +1881,13 @@ public final class StateStore {
             case .textOrNull(let s?): sqlite3_bind_text(stmt, idx, s, -1, SQLITE_TRANSIENT)
             case .textOrNull(nil): sqlite3_bind_null(stmt, idx)
             case .int(let n): sqlite3_bind_int64(stmt, idx, Int64(n))
+            case .intOrNull(let n?): sqlite3_bind_int64(stmt, idx, Int64(n))
+            case .intOrNull(nil): sqlite3_bind_null(stmt, idx)
+            case .blobOrNull(let d?):
+                _ = d.withUnsafeBytes { raw in
+                    sqlite3_bind_blob(stmt, idx, raw.baseAddress, Int32(d.count), SQLITE_TRANSIENT)
+                }
+            case .blobOrNull(nil): sqlite3_bind_null(stmt, idx)
             }
         }
     }
@@ -1536,6 +1895,13 @@ public final class StateStore {
     private func column(_ stmt: OpaquePointer, _ idx: Int32) -> String? {
         guard let c = sqlite3_column_text(stmt, idx) else { return nil }
         return String(cString: c)
+    }
+
+    private func blob(_ stmt: OpaquePointer, _ idx: Int32) -> Data? {
+        guard sqlite3_column_type(stmt, idx) != SQLITE_NULL else { return nil }
+        let count = Int(sqlite3_column_bytes(stmt, idx))
+        guard count > 0, let bytes = sqlite3_column_blob(stmt, idx) else { return Data() }
+        return Data(bytes: bytes, count: count)
     }
 
     private func jsonString(_ obj: Any) -> String? {
