@@ -5,93 +5,156 @@ import Foundation
 /// host (Codex reviews 2026-12-07). A supervisor, not an exec:
 ///
 /// 1. It takes an exclusive flock on `file` without waiting (exit 75 if held).
-/// 2. If an earlier attempt's record names a login that is still running
-///    (same pid and same start time), it starts nothing and exits 76.
-///    Its supervisor died, and that login may still be authenticating.
-/// 3. It records itself, starts the command as its child, and records the
-///    child too. The record is written before anything can dial.
+/// 2. If an earlier attempt's record names a login that may still be running,
+///    it starts nothing and exits 76. That means a child that is still live
+///    (same pid and start time), or a record it can't read or parse.
+/// 3. It publishes its own record, then starts the command gated: the child
+///    gets a private startup pipe on descriptor 3 and must read "go" from it
+///    before doing anything (the wrapper's elected body does). Only once the
+///    child's pid and start time are durably recorded is "go" sent. If
+///    anything fails first, or the supervisor dies, the child sees end of
+///    file and exits without dialing.
 /// 4. It holds the lock until the child exits, reaps it, clears the record
 ///    and exits with the child's status.
 ///
-/// ssh closes inherited descriptors, so the lock is never left to the child.
-/// No signal is sent to any process here; identity is checked, never assumed.
-/// Exit 73 if the file can't be opened, 64 for bad usage, 71 if the command
-/// can't be started.
+/// No signal is sent to any process here. Exits: 73 can't open the lock, 74
+/// can't record, 64 bad usage, 71 can't start or reap.
 enum HostsLockCommand {
     static func run(_ arguments: [String]) -> Int32 {
         guard arguments.count >= 2 else { return 64 }
         let lockPath = arguments[0]
         let fd = open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { return 73 }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            close(fd)
-            return errno == EWOULDBLOCK ? 75 : 71
-        }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return errno == EWOULDBLOCK ? 75 : 71 }
         let recordPath = lockPath + ".attempt"
-        if let earlier = readRecord(recordPath) {
-            // Its login still running, or not yet recorded by a supervisor
-            // that died moments ago (identity uncertain): stay pending.
-            let recent = (try? FileManager.default.attributesOfItem(atPath: recordPath)[.modificationDate] as? Date)
-                .map { Date().timeIntervalSince($0) < 30 } ?? false
-            if stillRunning(earlier.child) || (earlier.child.pid == 0 && !stillRunning(earlier.supervisor) && recent)
-                || (earlier.child.pid == 0 && stillRunning(earlier.supervisor)) {
-                close(fd)
-                return 76
-            }
+        switch readRecord(recordPath) {
+        case .missing:
+            break
+        case .unreadable:
+            diagnose("an earlier login's record can't be read (\(recordPath)); not starting another")
+            return 76
+        case .record(let supervisor, let child):
+            // A live child, or a live supervisor: a login may be running.
+            // A dead supervisor whose child was never sent "go" never dialed.
+            if (child.map(stillRunning) ?? false) || stillRunning(supervisor) { return 76 }
         }
-        unlink(recordPath)
-        // The terminal's Ctrl-C and Ctrl-\ belong to the login (same process
-        // group), not to its supervisor.
+        guard unlink(recordPath) == 0 || errno == ENOENT else {
+            diagnose("can't clear \(recordPath)")
+            return 74
+        }
         signal(SIGINT, SIG_IGN)
         signal(SIGQUIT, SIG_IGN)
-        let me = (pid: getpid(), start: ProcessInspector.startTime(of: getpid()) ?? 0)
-        writeRecord(recordPath, supervisor: me, child: nil)
+        guard let me = identity(getpid()), writeRecord(recordPath, supervisor: me, child: nil) else {
+            diagnose("can't record this login (\(recordPath)); not starting it")
+            return 74
+        }
 
-        let command = Array(arguments.dropFirst())
+        var gate: [Int32] = [-1, -1]
+        guard pipe(&gate) == 0 else { unlink(recordPath); return 71 }
+        _ = fcntl(gate[1], F_SETFD, FD_CLOEXEC)
+        var actions: posix_spawn_file_actions_t?
         var attributes: posix_spawnattr_t?
+        posix_spawn_file_actions_init(&actions)
         posix_spawnattr_init(&attributes)
-        defer { posix_spawnattr_destroy(&attributes) }
+        defer {
+            posix_spawn_file_actions_destroy(&actions)
+            posix_spawnattr_destroy(&attributes)
+        }
+        posix_spawn_file_actions_adddup2(&actions, gate[0], 3)
+        posix_spawn_file_actions_addclose(&actions, gate[1])
         var defaults = sigset_t()
         sigemptyset(&defaults)
         sigaddset(&defaults, SIGINT)
         sigaddset(&defaults, SIGQUIT)
         posix_spawnattr_setsigdefault(&attributes, &defaults)
         posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGDEF))
+        let command = Array(arguments.dropFirst())
         let argv: [UnsafeMutablePointer<CChar>?] = command.map { strdup($0) } + [nil]
         defer { argv.forEach { free($0) } }
         var child: pid_t = 0
-        guard posix_spawn(&child, command[0], nil, &attributes, argv, environ) == 0 else {
+        let spawned = posix_spawn(&child, command[0], &actions, &attributes, argv, environ)
+        close(gate[0])
+        guard spawned == 0 else { close(gate[1]); unlink(recordPath); return 71 }
+
+        // The child waits on the gate. Record exactly who it is, then go.
+        guard let childIdentity = identity(child),
+              writeRecord(recordPath, supervisor: me, child: childIdentity) else {
+            diagnose("can't record the login's process; it will not start")
+            close(gate[1])  // end of file: the child exits without dialing
+            _ = reap(child)
             unlink(recordPath)
-            close(fd)
-            return 71
+            return 74
         }
-        writeRecord(recordPath, supervisor: me, child: (child, ProcessInspector.startTime(of: child) ?? 0))
-        var status: Int32 = 0
-        while waitpid(child, &status, 0) == -1 && errno == EINTR {}
+        if let pause = ProcessInfo.processInfo.environment["MEMTERM_HOSTS_LOCK_TEST_PAUSE"] {
+            // Test seam: hold here (before "go") until the file appears.
+            while !FileManager.default.fileExists(atPath: pause) { usleep(20_000) }
+        }
+        let go = Array("go\n".utf8)
+        _ = write(gate[1], go, go.count)
+        close(gate[1])
+        let status = reap(child)
         unlink(recordPath)
-        close(fd)
-        return (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
+        return status
     }
 
     typealias Identity = (pid: pid_t, start: Int64)
 
-    private static func writeRecord(_ path: String, supervisor: Identity, child: Identity?) {
-        let text = "\(supervisor.pid) \(supervisor.start) \(child?.pid ?? 0) \(child?.start ?? 0)\n"
-        let staging = path + ".\(getpid())"
-        guard (try? text.write(toFile: staging, atomically: false, encoding: .utf8)) != nil else { return }
-        rename(staging, path)
+    private static func identity(_ pid: pid_t) -> Identity? {
+        guard let start = ProcessInspector.startTime(of: pid), start > 0 else { return nil }
+        return (pid, start)
     }
 
-    private static func readRecord(_ path: String) -> (supervisor: Identity, child: Identity)? {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-        let fields = text.split(separator: " ").compactMap { Int64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        guard fields.count == 4 else { return nil }
-        return ((pid_t(fields[0]), fields[1]), (pid_t(fields[2]), fields[3]))
+    private static func reap(_ child: pid_t) -> Int32 {
+        var status: Int32 = 0
+        while true {
+            if waitpid(child, &status, 0) == child { break }
+            if errno == EINTR { continue }
+            return 71  // never zero by default
+        }
+        return (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
+    }
+
+    private static func diagnose(_ message: String) {
+        FileHandle.standardError.write(Data("memterm: \(message)\n".utf8))
+    }
+
+    /// Published atomically; false if it couldn't be written in full.
+    private static func writeRecord(_ path: String, supervisor: Identity, child: Identity?) -> Bool {
+        let text = "\(supervisor.pid) \(supervisor.start) \(child?.pid ?? 0) \(child?.start ?? 0)\n"
+        let staging = path + ".\(getpid())"
+        let fd = open(staging, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return false }
+        let bytes = Array(text.utf8)
+        let wrote = write(fd, bytes, bytes.count) == bytes.count && fsync(fd) == 0
+        close(fd)
+        guard wrote, rename(staging, path) == 0 else { unlink(staging); return false }
+        return true
+    }
+
+    enum Record {
+        case missing
+        case unreadable
+        case record(supervisor: Identity, child: Identity?)
+    }
+
+    static func readRecord(_ path: String) -> Record {
+        var info = stat()
+        if lstat(path, &info) != 0 { return errno == ENOENT ? .missing : .unreadable }
+        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_size <= 128,
+              let text = try? String(contentsOfFile: path, encoding: .utf8) else { return .unreadable }
+        let parts = text.split(separator: " ").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard parts.count == 4, let sp = Int64(parts[0]), let ss = Int64(parts[1]),
+              let cp = Int64(parts[2]), let cs = Int64(parts[3]),
+              let supervisorPid = Int32(exactly: sp), let childPid = Int32(exactly: cp),
+              supervisorPid > 0, ss > 0, childPid >= 0, cs >= 0 else { return .unreadable }
+        let child: Identity? = childPid > 0 && cs > 0 ? (childPid, cs) : nil
+        if childPid > 0 && cs == 0 { return .unreadable }
+        return .record(supervisor: (supervisorPid, ss), child: child)
     }
 
     /// Same pid *and* same start time: that very process is still running.
     private static func stillRunning(_ identity: Identity) -> Bool {
-        guard identity.pid > 0, identity.start > 0 else { return false }
-        return ProcessInspector.startTime(of: identity.pid) == identity.start
+        ProcessInspector.startTime(of: identity.pid) == identity.start
     }
 }

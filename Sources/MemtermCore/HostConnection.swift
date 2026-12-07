@@ -212,6 +212,9 @@ public struct HostConnection: Equatable, Sendable {
         let leader = "\(ssh) -o ControlMaster=yes -o ControlPersist=600 \(dest)"
         let follower = "\(ssh) -o ControlMaster=no -o ProxyCommand=/usr/bin/false \(dest)"
         let electedBody = [
+            // Nothing happens before the supervisor's "go" on descriptor 3
+            // (sent only once this attempt is recorded); end of file: stop.
+            #"IFS= read -r go <&3 && [ "$go" = go ] || exit 70; exec 3<&-"#,
             Self.generationShellFunctions(controlPath: controlPath),
             "answers() { [ -n \"$p\" ] && \(check); }",
             // "join <id>": the exact generation that answered.

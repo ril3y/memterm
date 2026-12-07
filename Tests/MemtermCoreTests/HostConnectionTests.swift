@@ -638,4 +638,61 @@ final class HostConnectionTests: XCTestCase {
         Thread.sleep(forTimeInterval: 3.5)
         XCTAssertEqual(try contend(), 0, "free once that ssh ended")
     }
+
+    private func lockRun(_ lock: String, _ command: [String], env: [String: String] = [:]) throws -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: Self.memtermBinary)
+        process.arguments = ["--hosts-lock", lock] + command
+        process.environment = ProcessInfo.processInfo.environment.merging(env) { $1 }
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        return process
+    }
+
+    /// Codex review: if the attempt can't be recorded, nothing starts.
+    func testAnUnrecordableAttemptStartsNothing() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-rec-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let lock = dir.appendingPathComponent("lock").path
+        try FileManager.default.createDirectory(atPath: lock + ".attempt", withIntermediateDirectories: true)
+        let marker = dir.appendingPathComponent("ran").path
+        let process = try lockRun(lock, ["/usr/bin/touch", marker])
+        process.waitUntilExit()
+        XCTAssertNotEqual(process.terminationStatus, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker), "zero commands started")
+    }
+
+    /// The supervisor dies before "go": its gated child never dials.
+    func testASupervisorKilledBeforeGoStartsNoLogin() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-gate-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let lock = dir.appendingPathComponent("lock").path
+        let marker = dir.appendingPathComponent("dialed").path
+        let pause = dir.appendingPathComponent("never").path
+        let body = #"IFS= read -r go <&3 && [ "$go" = go ] || exit 70; touch "# + "'\(marker)'"
+        let process = try lockRun(lock, ["/bin/sh", "-c", body], env: ["MEMTERM_HOSTS_LOCK_TEST_PAUSE": pause])
+        // Wait until the child is recorded (the supervisor then pauses before go).
+        for _ in 0..<100 {
+            if case .record(_, let child?) = HostsLockRecordProbe.read(lock + ".attempt"), child.pid > 0 { break }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        kill(process.processIdentifier, SIGKILL)
+        process.waitUntilExit()
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker), "no login started")
+    }
+}
+
+/// Reads the supervisor's record format in tests (the same grammar).
+enum HostsLockRecordProbe {
+    enum Record { case missing, unreadable, record(supervisor: (pid: Int32, start: Int64), child: (pid: Int32, start: Int64)?) }
+
+    static func read(_ path: String) -> Record {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return .missing }
+        let p = text.split(separator: " ").compactMap { Int64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard p.count == 4 else { return .unreadable }
+        return .record(supervisor: (Int32(p[0]), p[1]), child: p[2] > 0 ? (Int32(p[2]), p[3]) : nil)
+    }
 }
