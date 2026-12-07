@@ -26,10 +26,28 @@ public enum BoundedProcess {
         public var running = false
         public var inputWritten = false
         public var launched = false
+        /// Both outputs reached a real end of file (no read or poll error).
+        public var outputComplete = false
+        /// waitpid said the child is no longer ours (ECHILD): nothing was signalled.
+        public var ownershipLost = false
 
-        /// Exit 0, input written, everything read in time.
+        /// Exit 0, input written, both outputs read to EOF, all in time.
         public var succeeded: Bool {
-            launched && !timedOut && inputWritten && status == 0 && !stdoutOverflowed
+            launched && !timedOut && !ownershipLost && inputWritten && outputComplete
+                && status == 0 && !stdoutOverflowed
+        }
+    }
+
+    /// Test seams for error paths that can't be produced on demand.
+    enum Hooks {
+        nonisolated(unsafe) static var wait: (pid_t, UnsafeMutablePointer<Int32>, Int32) -> pid_t = { waitpid($0, $1, $2) }
+        nonisolated(unsafe) static var signal: (pid_t, Int32) -> Int32 = { kill($0, $1) }
+        nonisolated(unsafe) static var failReads = false
+
+        static func reset() {
+            wait = { waitpid($0, $1, $2) }
+            signal = { kill($0, $1) }
+            failReads = false
         }
     }
 
@@ -125,56 +143,76 @@ public enum BoundedProcess {
         Thread.detachNewThread {
             defer { close(outFd); close(errFd); reader.finish() }
             var open: [Int32: Capped] = [outFd: out, errFd: err]
+            var failed = false
             var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-            while !open.isEmpty, !reader.cancelled {
+            while !open.isEmpty, !reader.cancelled, !failed {
                 var fds = open.keys.map { pollfd(fd: $0, events: Int16(POLLIN), revents: 0) }
-                guard poll(&fds, nfds_t(fds.count), 50) >= 0 || errno == EINTR else { break }
+                if poll(&fds, nfds_t(fds.count), 50) < 0 {
+                    if errno == EINTR { continue }
+                    failed = true
+                    break
+                }
                 for entry in fds where entry.revents != 0 {
-                    let count = read(entry.fd, &buffer, buffer.count)
+                    let count = Hooks.failReads ? -1 : read(entry.fd, &buffer, buffer.count)
+                    if Hooks.failReads { errno = EIO }
                     if count > 0 {
                         open[entry.fd]?.append(Data(buffer[0..<count]))
-                    } else if count == 0 || (errno != EAGAIN && errno != EINTR) {
-                        open[entry.fd] = nil
+                    } else if count == 0 {
+                        open[entry.fd] = nil  // real end of file
+                    } else if errno != EAGAIN && errno != EINTR {
+                        failed = true
                     }
                 }
             }
-            if open.isEmpty { reader.markDone() }
+            // Done only when both streams reached a real end of file.
+            if open.isEmpty, !failed { reader.markDone() }
         }
 
         // The one place that reaps: poll waitpid until exit, input and EOF.
         var status: Int32 = 0
         var exited = false
+        var lost = false
+        /// Running (0), exited (reaped now), or ownership lost (ECHILD:
+        /// this PID is no longer ours to signal). EINTR is retried.
         func reap(blocking: Bool) {
-            guard !exited else { return }
-            let result = waitpid(pid, &status, blocking ? 0 : WNOHANG)
-            if result == pid { exited = true }
+            guard !exited, !lost else { return }
+            while true {
+                let result = Hooks.wait(pid, &status, blocking ? 0 : WNOHANG)
+                if result == pid { exited = true; return }
+                if result == 0 { return }
+                if errno == EINTR { continue }
+                lost = true
+                return
+            }
         }
         while Date() < until {
             reap(blocking: false)
-            if exited, writer.finished, reader.finished { break }
+            if lost || (exited && writer.finished && reader.finished) { break }
             usleep(10_000)
         }
         reap(blocking: false)
-        outcome.timedOut = !(exited && writer.finished && reader.finished)
+        outcome.timedOut = !lost && !(exited && writer.finished && reader.finished)
         writer.cancel()
 
-        if !exited {
-            // Not reaped, so this PID is still ours: TERM, then KILL.
+        if !exited, !lost {
+            // Not reaped and still ours: TERM, then KILL, then reap.
             outcome.signalled = true
-            kill(pid, SIGTERM)
+            _ = Hooks.signal(pid, SIGTERM)
             let graceEnd = Date().addingTimeInterval(killGrace)
-            while !exited, Date() < graceEnd { usleep(10_000); reap(blocking: false) }
-            if !exited {
+            while !exited, !lost, Date() < graceEnd { usleep(10_000); reap(blocking: false) }
+            if !exited, !lost {
                 outcome.killed = true
-                kill(pid, SIGKILL)
+                _ = Hooks.signal(pid, SIGKILL)
                 reap(blocking: true)
             }
         }
+        outcome.ownershipLost = lost
         // A descendant may hold a pipe open: stop reading after a moment.
         let drainEnd = Date().addingTimeInterval(0.5)
         while !reader.finished, Date() < drainEnd { usleep(10_000) }
         reader.cancel()
-        outcome.running = !exited
+        outcome.running = !exited && !lost
+        outcome.outputComplete = reader.done
         if exited { outcome.status = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f) }
         outcome.stdout = out.data
         outcome.stderr = err.data

@@ -79,4 +79,43 @@ final class BoundedProcessTests: XCTestCase {
         release.signal()
         XCTAssertEqual(released.wait(timeout: .now() + 5), .success, "released once the producer finishes")
     }
+
+    override func tearDown() {
+        BoundedProcess.Hooks.reset()
+        super.tearDown()
+    }
+
+    /// Ownership gone (ECHILD): never a numeric TERM or KILL.
+    func testLostOwnershipSendsNoSignal() {
+        BoundedProcess.Hooks.wait = { _, _, _ in errno = ECHILD; return -1 }
+        var signals: [Int32] = []
+        BoundedProcess.Hooks.signal = { _, sig in signals.append(sig); return 0 }
+        let outcome = sh("sleep 2", deadline: 0.5)
+        XCTAssertTrue(outcome.ownershipLost)
+        XCTAssertEqual(signals, [], "no signal once the child isn't ours")
+        XCTAssertFalse(outcome.succeeded)
+    }
+
+    /// An interrupted wait is retried and the exit recorded.
+    func testAnInterruptedWaitIsRetried() {
+        var interrupted = false
+        BoundedProcess.Hooks.wait = { pid, status, options in
+            if !interrupted { interrupted = true; errno = EINTR; return -1 }
+            return waitpid(pid, status, options)
+        }
+        let outcome = sh("exit 3")
+        XCTAssertTrue(interrupted)
+        XCTAssertEqual(outcome.status, 3)
+        XCTAssertFalse(outcome.ownershipLost)
+    }
+
+    /// A read error on an output stream fails the run even with exit 0.
+    func testAReadErrorIsNotASuccess() {
+        BoundedProcess.Hooks.failReads = true
+        let outcome = sh("echo partial; exit 0")
+        XCTAssertFalse(outcome.outputComplete)
+        XCTAssertFalse(outcome.succeeded)
+        BoundedProcess.Hooks.failReads = false
+        XCTAssertTrue(sh("echo whole").outputComplete)
+    }
 }
