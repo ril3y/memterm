@@ -269,12 +269,13 @@ extension MemtermAppDelegate {
         guard let parking = workspaces.first(where: { $0.id == id }) else { return }
         // A Connect still in flight for a host with sessions here must not
         // wake or focus anything in this workspace (others carry on).
+        let nonParked = workspaces.filter { !$0.isParked }
+        if nonParked.count <= 1, nonParked.first?.id == id { return }
+        // Only once the park will happen.
         var affected = Set(controllers.filter { $0.workspaceId == id }.flatMap { $0.allPanes() }
             .compactMap { $0.hostConnection?.enrollment.id ?? $0.hostSlotEnrollmentId })
         if let host = parking.hostEnrollmentId { affected.insert(host) }
         for host in affected { HostConnectCoordinator.shared.invalidate(host) }
-        let nonParked = workspaces.filter { !$0.isParked }
-        if nonParked.count <= 1, nonParked.first?.id == id { return }
         if id == activeWorkspaceId {
             guard let fallback = nonParked.first(where: { $0.id != id }) else { return }
             switchToWorkspace(fallback.id)  // hides this one; capture ran in the switch

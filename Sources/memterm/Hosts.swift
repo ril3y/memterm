@@ -433,10 +433,14 @@ extension MemtermAppDelegate {
             focus(leader, in: tab)
             return
         }
-        let workspaces = (memory?.store.listWorkspaces() ?? []).filter { $0.hostEnrollmentId == enrollment.id }
-        let open = workspaces.filter { !$0.isParked }
-        // Live sessions on this host count wherever they are (a Reopen'd or
-        // Shell-opened Hosts tab can live in a This Mac workspace).
+        let all = memory?.store.listWorkspaces() ?? []
+        let workspaces = all.filter { $0.hostEnrollmentId == enrollment.id }
+        // Its sessions count wherever they are: a Reopen'd or Shell-opened
+        // Hosts tab can sit in a This Mac workspace, open or only saved.
+        // (Bringing such a workspace back in the background also starts its
+        // local tabs, hidden, exactly as switching to it later would.)
+        let holding = Set(memory?.store.workspacesWithHostSessions(enrollmentId: enrollment.id) ?? [])
+        let open = all.filter { !$0.isParked && ($0.hostEnrollmentId == enrollment.id || holding.contains($0.id)) }
         guard !open.isEmpty || !liveHostsPanes(enrollmentId: enrollment.id).isEmpty else {
             offerParkedOrNew(enrollment, parked: workspaces)
             return
@@ -475,8 +479,7 @@ extension MemtermAppDelegate {
             }
             let waiting = panes.filter { $0.pane.hostWaitingAttempt != nil }
             guard let leader = waiting.first(where: { $0.tab.workspaceId == self.activeWorkspaceId }) ?? waiting.first,
-                  let attempt = leader.pane.hostWaitingAttempt,
-                  self.wake(leader.pane, enrollmentId: enrollment.id, mode: .leader) else {
+                  let attempt = self.wake(leader.pane, enrollmentId: enrollment.id, mode: .leader) else {
                 if let first = panes.first { self.focus(first.pane, in: first.tab) }
                 return
             }
@@ -525,13 +528,17 @@ extension MemtermAppDelegate {
 
     /// One wake, re-checked at the moment: the pane is open, still a Hosts
     /// pane on this host, its workspace isn't parked, and it is waiting now.
+    /// Returns the attempt it woke (nil: not woken). `attempt`, when given,
+    /// must still be the pane's current one.
     @discardableResult
-    func wake(_ pane: PaneView, enrollmentId: String, mode: HostConnection.WakeMode) -> Bool {
+    func wake(_ pane: PaneView, enrollmentId: String, mode: HostConnection.WakeMode, attempt expected: String? = nil) -> String? {
         guard pane.hostConnection?.enrollment.id == enrollmentId,
               let tab = controllers.first(where: { $0.allPanes().contains { $0 === pane } }),
               !isParked(tab.workspaceId),
-              let dir = pane.hostWakeDirectory, let attempt = pane.hostWaitingAttempt else { return false }
-        return HostConnection.requestWake(directory: dir, attempt: attempt, mode: mode)
+              let dir = pane.hostWakeDirectory, let attempt = pane.hostWaitingAttempt,
+              expected == nil || expected == attempt,
+              HostConnection.requestWake(directory: dir, attempt: attempt, mode: mode) else { return nil }
+        return attempt
     }
 
     func wakeWaiting(_ enrollmentId: String, mode: HostConnection.WakeMode) {

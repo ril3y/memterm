@@ -131,7 +131,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             if let connection = app.hostConnection(for: enrollment) {
                 root = makeHostPane(frame: contentFrame, connection: connection)
             } else {
-                root = makeHostErrorPane(frame: contentFrame, label: enrollment.label)
+                root = makeHostErrorPane(frame: contentFrame, enrollment: enrollment)
             }
             customTitle = enrollment.label
         } else {
@@ -539,8 +539,12 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     /// starts no local shell; the person logs in (if needed) right here.
     /// A host's session whose connection couldn't be set up: says so and
     /// waits (Enter closes it). Never a local shell under the host's name.
-    private func makeHostErrorPane(frame: NSRect, label: String) -> PaneView {
+    private func makeHostErrorPane(frame: NSRect, enrollment: HostEnrollmentRow, restoredId: String? = nil) -> PaneView {
+        let label = enrollment.label
         let pane = constructPane(frame: frame)
+        // Where it belongs doesn't change because its transport is missing.
+        if let restoredId { pane.paneId = restoredId }
+        pane.hostSlotEnrollmentId = enrollment.id
         let safe = label.filter { $0.isASCII && !$0.isNewline && $0 != "'" && $0 != "%" && $0 != "\\" }
         pane.startProcess(executable: "/bin/sh", args: ["-c",
             "printf '\\r\\n[memterm] This session is on \(safe), but its connection could not be set up. Press Enter to close it.\\r\\n'; read _"],
@@ -893,9 +897,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             }
             // Its connection can't be set up this launch: an error pane that
             // keeps the pane's identity and host, never a local shell.
-            let pane = makeHostErrorPane(frame: frame, label: enrollment.label)
-            pane.paneId = id
-            pane.hostSlotEnrollmentId = enrollment.id
+            let pane = makeHostErrorPane(frame: frame, enrollment: enrollment, restoredId: id)
             feedRestoredPreamble(into: pane, paneId: id)
             return pane
         }
@@ -1050,9 +1052,18 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         // Kernel-truth cwd first (works without shell integration), OSC 7 as
         // the fallback for a pane the 2 s poll hasn't visited yet.
         let inherited = pane.lastKnownCwd ?? pane.currentLocalDirectory
-        // Splitting a Hosts pane opens another pane on the same host.
-        let newPane = pane.hostConnection.map { makeHostPane(frame: oldFrame, connection: $0) }
-            ?? makePane(frame: oldFrame, cwd: inherited.map { CwdFallback.resolve($0).path })
+        // Splitting a Hosts pane opens another pane on the same host, even an
+        // error pane whose transport is missing (never a local shell).
+        let newPane: PaneView
+        if let connection = pane.hostConnection {
+            newPane = makeHostPane(frame: oldFrame, connection: connection)
+        } else if let host = pane.hostSlotEnrollmentId,
+                  let enrollment = app.memory?.store.hostEnrollments().first(where: { $0.id == host }) {
+            newPane = app.hostConnection(for: enrollment).map { makeHostPane(frame: oldFrame, connection: $0) }
+                ?? makeHostErrorPane(frame: oldFrame, enrollment: enrollment)
+        } else {
+            newPane = makePane(frame: oldFrame, cwd: inherited.map { CwdFallback.resolve($0).path })
+        }
         let split = ThemedSplitView(frame: oldFrame)
         split.themeDividerColor = ThemedSplitView.resolvedDividerColor(app.config)
         split.isVertical = vertical  // vertical divider = panes side by side

@@ -1726,6 +1726,22 @@ public final class StateStore {
         }
     }
 
+    /// Workspaces holding saved sessions on this host, whatever their own
+    /// home (a Hosts tab can sit in a This Mac workspace).
+    public func workspacesWithHostSessions(enrollmentId: String) -> [String] {
+        writer.sync {
+            var ids: [String] = []
+            query("""
+                  SELECT DISTINCT t.workspace_id FROM host_pane_slots s
+                  JOIN panes p ON p.id = s.pane_id JOIN tabs t ON t.id = p.tab_id
+                  WHERE s.enrollment_id = ? AND t.workspace_id IS NOT NULL ORDER BY t.workspace_id
+                  """, [.text(enrollmentId)]) { stmt in
+                if let id = column(stmt, 0) { ids.append(id) }
+            }
+            return ids
+        }
+    }
+
     public func hostPaneSlot(paneId: String) -> HostPaneSlotRow? {
         writer.sync {
             var found: HostPaneSlotRow?

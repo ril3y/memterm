@@ -191,6 +191,9 @@ final class WorkspaceStoreTests: XCTestCase {
                                                      syncRows: []))
         store.barrier()
         XCTAssertEqual(store.hostPaneSlot(paneId: "p1")?.enrollmentId, "E1")
+        XCTAssertEqual(store.workspacesWithHostSessions(enrollmentId: "E1"), [StateStore.defaultWorkspaceId],
+                       "found even in a This Mac workspace that isn't open")
+        XCTAssertEqual(store.workspacesWithHostSessions(enrollmentId: "nope"), [])
         XCTAssertNil(store.hostPaneSlot(paneId: "nope"))
         // A later capture without the mapping (the pane is no longer a Hosts pane) clears it.
         store.saveTopology([snap(windowId: "w", tabId: "t", paneId: "p1", cwd: "/tmp", workspaceId: StateStore.defaultWorkspaceId)],

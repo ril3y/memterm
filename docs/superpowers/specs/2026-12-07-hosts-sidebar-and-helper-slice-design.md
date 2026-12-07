@@ -59,6 +59,11 @@ Schema v10 adds `workspaces.host_enrollment_id TEXT` (null = this Mac).
   - The first pane to connect authenticates (it is selected so the person can log in), and the others join its
     shared connection.
   - Parked host workspaces are not touched.
+- Connect also restores, in the background, This Mac workspaces that hold a saved session on the host (from Reopen
+  or Shell ▸ New Hosts Tab). This is a deliberate side effect: those workspaces' local tabs start too, hidden,
+  exactly as switching to them later would.
+- A missing transport never changes where a pane belongs. A Hosts pane whose connection can't be set up is an
+  error pane that keeps its host and pane ID, and splitting it opens another pane on that host.
 - Right-clicking a header offers New Workspace on this host, Connect, and Remove Host. Remove asks for confirmation
   and keeps the panes as local shells.
 
