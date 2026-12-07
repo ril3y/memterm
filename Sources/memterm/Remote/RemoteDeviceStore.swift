@@ -43,7 +43,16 @@ final class RemoteDeviceStore {
     /// service/account pair is the plain, sync-free slot; no access group, so
     /// it stays inside this app's keychain partition.
     private static let keychainService = "com.memterm.remote"
-    private static let keychainAccount = "host-identity"
+    /// A copy launched with its own MEMTERM_STATE_DIR (a test build beside
+    /// the everyday app) is a separate Mac to the relay: its own identity,
+    /// in its own Keychain slot, so it can never read or replace the
+    /// everyday app's key (which would unpair every phone).
+    private static let keychainAccount: String = {
+        guard let dir = ProcessInfo.processInfo.environment["MEMTERM_STATE_DIR"], !dir.isEmpty else {
+            return "host-identity"
+        }
+        return "host-identity-" + String(HostRecord.digest(of: Data(dir.utf8)).suffix(12))
+    }()
 
     private let devicesURL: URL
     /// Probe and smoke runs must never read, write, or prompt against the
