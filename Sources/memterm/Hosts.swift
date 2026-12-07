@@ -314,18 +314,12 @@ extension MemtermAppDelegate {
         if let window = tab.window { alert.beginSheetModal(for: window, completionHandler: decide) } else { decide(alert.runModal()) }
     }
 
+    /// Whether the host's current generation answers (never prompts).
     nonisolated static func connectionAnswers(_ connection: HostConnection) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = connection.checkArguments()
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let done = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in done.signal() }
-        guard (try? process.run()) != nil else { return false }
-        if done.wait(timeout: .now() + 5) == .timedOut { process.terminate(); return false }
-        return process.terminationStatus == 0
+        guard let generation = connection.currentGeneration() else { return false }
+        let outcome = BoundedProcess.run(executable: "/usr/bin/ssh", arguments: connection.checkArguments(generation),
+                                         input: Data(), deadline: 5, outputLimit: 4096)
+        return outcome.succeeded
     }
 
 }
@@ -673,9 +667,10 @@ extension MemtermAppDelegate {
     /// on its own thread, stdout and stderr read as they arrive (capped),
     /// everything under one deadline; a stuck ssh is terminated, then
     /// killed. Only a clean exit with a strict framed reply counts.
-    nonisolated static func runInlineHelper(_ request: HostHelperRequest, connection: HostConnection) -> HostHelperResponse? {
+    nonisolated static func runInlineHelper(_ request: HostHelperRequest, connection: HostConnection,
+                                            generation: HostConnection.Generation) -> HostHelperResponse? {
         guard let input = try? request.encode() else { return nil }
-        let outcome = BoundedProcess.run(executable: "/usr/bin/ssh", arguments: connection.inlineHelperArguments(),
+        let outcome = BoundedProcess.run(executable: "/usr/bin/ssh", arguments: connection.inlineHelperArguments(generation),
                                          input: input, deadline: 20, outputLimit: HostHelperResponse.maxBytes)
         guard outcome.succeeded else { return nil }
         return try? HostHelperResponse.parse(outcome.stdout)
@@ -691,7 +686,9 @@ extension MemtermAppDelegate {
         let token = HostConnectCoordinator.shared.beginReport(enrollmentId)
         Task.detached(priority: .utility) {
             var entries: [HostStorageReport.Entry] = []
-            if let hello = Self.runInlineHelper(HostHelperRequest(op: "hello"), connection: connection),
+            // Every call of one check rides the same generation.
+            if let generation = connection.currentGeneration(),
+               let hello = Self.runInlineHelper(HostHelperRequest(op: "hello"), connection: connection, generation: generation),
                let home = hello.value("home"), home.hasPrefix("/"), !home.contains("\n") {
                 let root = enrollment.storeRoot == "~" ? home
                     : enrollment.storeRoot.hasPrefix("~/") ? home + "/" + enrollment.storeRoot.dropFirst(2) : enrollment.storeRoot
@@ -699,7 +696,7 @@ extension MemtermAppDelegate {
                                       ("Codex sessions (default location)", home + "/.codex/sessions"),
                                       ("Claude sessions (default location)", home + "/.claude/projects")] {
                     if let r = Self.runInlineHelper(HostHelperRequest(op: "storage", fields: [("path", path)]),
-                                                    connection: connection) {
+                                                    connection: connection, generation: generation) {
                         entries.append(.init(label: label, path: path, resolved: r.value("resolved"),
                                              exists: r.value("exists").map { $0 == "yes" },
                                              fstype: r.value("fstype"), unusable: r.value("unusable")))

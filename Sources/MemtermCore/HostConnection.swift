@@ -113,9 +113,31 @@ public struct HostConnection: Equatable, Sendable {
 
     public var destination: String { enrollment.sshAlias ?? enrollment.hostname }
 
-    /// Shared by every use: the socket, and no forwarding or local commands.
-    private var common: [String] {
-        var args = ["-o", "ControlPath=\(controlPath)", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+    /// One actual master connection (Codex helper review): a fresh socket
+    /// path per login, `<controlPath>-<id>`, published with its id in the
+    /// selector file. Helper jobs, uploads and checks take one generation
+    /// and use exactly that socket for their whole life, never a newer one.
+    public struct Generation: Equatable, Sendable {
+        public let id: String
+        public let path: String
+    }
+
+    public var selectorPath: String { controlPath + ".sel" }
+
+    /// The generation the selector names now (nil: none, or not well formed).
+    public func currentGeneration() -> Generation? {
+        guard let text = try? String(contentsOfFile: selectorPath, encoding: .utf8) else { return nil }
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").map(String.init)
+        guard parts.count == 2, (8...16).contains(parts[0].count),
+              parts[0].allSatisfy({ $0.isASCII && $0.isHexDigit && !$0.isUppercase }),
+              parts[1] == controlPath + "-" + parts[0] else { return nil }
+        return Generation(id: parts[0], path: parts[1])
+    }
+
+    /// Shared by every use: no forwarding or local commands (the socket is
+    /// added per generation).
+    private var base: [String] {
+        var args = ["-o", "ForwardAgent=no", "-o", "ForwardX11=no",
                     "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no"]
         guard enrollment.sshAlias == nil else { return args }
         if !enrollment.user.isEmpty { args += ["-l", enrollment.user] }
@@ -123,16 +145,20 @@ public struct HostConnection: Equatable, Sendable {
         return args
     }
 
-    /// An interactive pane: opens the connection if there is none (and keeps
-    /// it ten minutes after the last pane closes), otherwise joins it.
-    public func paneArguments() -> [String] {
-        common + ["-o", "ControlMaster=auto", "-o", "ControlPersist=600", "--", destination]
+    private func common(_ generation: Generation) -> [String] {
+        ["-o", "ControlPath=\(generation.path)"] + base
     }
 
-    /// A joining pane's ssh: rides the shared connection only. It never
-    /// prompts and never dials a connection of its own.
-    public func followerArguments() -> [String] {
-        common + ["-o", "ControlMaster=no", "-o", "ProxyCommand=/usr/bin/false", "--", destination]
+    /// An interactive pane on one generation: opens it if there is no
+    /// master there (kept ten minutes after the last pane), else joins it.
+    public func paneArguments(_ generation: Generation) -> [String] {
+        common(generation) + ["-o", "ControlMaster=auto", "-o", "ControlPersist=600", "--", destination]
+    }
+
+    /// A joining pane's ssh: rides that generation only. It never prompts and
+    /// never dials a connection of its own.
+    public func followerArguments(_ generation: Generation) -> [String] {
+        common(generation) + ["-o", "ControlMaster=no", "-o", "ProxyCommand=/usr/bin/false", "--", destination]
     }
 
     public enum WakeMode: String { case leader, follower }
@@ -147,12 +173,21 @@ public struct HostConnection: Equatable, Sendable {
     /// it logs in or joins. Nothing is ever typed into the terminal to wake it.
     public func paneWrapperArguments(waitFirst: Bool, wakeDirectory: String,
                                      sshPath: String = "/usr/bin/ssh") -> [String] {
-        let leader = ([sshPath] + paneArguments()).map(Self.quote).joined(separator: " ")
-        let follower = ([sshPath] + followerArguments()).map(Self.quote).joined(separator: " ")
+        // The socket is chosen per attempt: "$p" is the generation in use.
+        let ssh = ([sshPath] + base).map(Self.quote).joined(separator: " ") + #" -o "ControlPath=$p""#
+        let dest = "-- " + Self.quote(destination)
+        let check = "\(ssh) -O check \(dest) >/dev/null 2>&1"
+        let leader = "\(ssh) -o ControlMaster=auto -o ControlPersist=600 \(dest)"
+        let follower = "\(ssh) -o ControlMaster=no -o ProxyCommand=/usr/bin/false \(dest)"
         let connect = #"'\r\n[memterm] Hosts tab for %s. Press Enter to connect, or close the tab.\r\n'"#
         let reconnect = #"'\r\n[memterm] Disconnected from %s. Press Enter to reconnect, or close the tab.\r\n'"#
         let script = [
             "d=\(Self.quote(wakeDirectory)); label=\(Self.quote(enrollment.label)); mode=leader",
+            // Generations: the current one from the selector, or a new one
+            // (fresh socket path) published atomically for a new login.
+            "b=\(Self.quote(controlPath)); sel=\"$b.sel\"",
+            #"curgen() { g=; p=; [ -f "$sel" ] && read -r g p < "$sel"; case "$g" in ""|*[!0-9a-f]*) p=;; esac; [ "$p" = "$b-$g" ] || p=; }"#,
+            #"newgen() { g=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n'); p="$b-$g"; printf '%s %s\n' "$g" "$p" > "$sel.$$" && mv -f "$sel.$$" "$sel"; }"#,
             #"waitturn() { rm -f "$d"/wake.* 2>/dev/null; a=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n'); "#
                 + #"printf '%s\n' "$a" > "$d/.attempt" && mv -f "$d/.attempt" "$d/attempt"; printf "$1" "$label"; mode=; "#
                 // Only a complete request naming one of the two roles counts;
@@ -163,7 +198,11 @@ public struct HostConnection: Equatable, Sendable {
                 + #"t=$SECONDS; read -t 1 _; s=$?; if [ $s -eq 0 ]; then mode=leader; elif [ "$SECONDS" -eq "$t" ]; then rm -f "$d/attempt"; exit 0; fi; done; "#
                 + #"rm -f "$d/attempt"; }"#,
             waitFirst ? "waitturn \(connect)" : ":",
-            "while :; do if [ \"$mode\" = follower ]; then \(follower); else \(leader); fi; s=$?; "
+            // A leader joins the current generation if its master still
+            // answers (a new tab never forces a second login), otherwise
+            // starts a new one. A follower only ever joins the current one.
+            "while :; do if [ \"$mode\" = follower ]; then curgen; if [ -n \"$p\" ]; then \(follower); s=$?; else s=255; fi; "
+                + "else curgen; if [ -z \"$p\" ] || ! \(check); then newgen; fi; \(leader); s=$?; fi; "
                 + "[ \"$s\" -ne 255 ] && exit \"$s\"; waitturn \(reconnect); done",
         ].joined(separator: "; ")
         return ["-c", script]
@@ -195,9 +234,9 @@ public struct HostConnection: Equatable, Sendable {
         return id.isEmpty ? nil : id
     }
 
-    /// Whether the shared connection is up (exit 0).
-    public func checkArguments() -> [String] {
-        common + ["-O", "check", "--", destination]
+    /// Whether that generation's master is up (exit 0).
+    public func checkArguments(_ generation: Generation) -> [String] {
+        common(generation) + ["-O", "check", "--", destination]
     }
 
 
@@ -208,15 +247,15 @@ public struct HostConnection: Equatable, Sendable {
         "sh -c " + quote(HostHelperScript.source) + " memterm-helper"
     }
 
-    public func inlineHelperArguments() -> [String] {
-        common + ["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false",
+    public func inlineHelperArguments(_ generation: Generation) -> [String] {
+        common(generation) + ["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false",
                   "-T", "--", destination, Self.inlineHelperCommand()]
     }
 
     /// Copies stdin to the host's store and prints the file's path there.
     /// Only ever rides an existing connection: never prompts, never dials.
-    public func uploadArguments(fileName: String, size: Int) -> [String] {
-        common + ["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false",
+    public func uploadArguments(fileName: String, size: Int, generation: Generation) -> [String] {
+        common(generation) + ["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false",
                   "-T", "--", destination,
                   Self.uploadCommand(storeRoot: enrollment.storeRoot, fileName: fileName, size: size)]
     }

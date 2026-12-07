@@ -497,10 +497,12 @@ class PaneView: LocalProcessTerminalView {
     /// "pid:start" (nil while it sits at a connect/reconnect prompt).
     func hostSessionIdentity() -> String? {
         guard let connection = hostConnection, let process, process.running else { return nil }
-        let marker = "ControlPath=\(connection.controlPath)"
+        // Any generation of this host's socket.
+        let marker = "ControlPath=\(connection.controlPath)-"
         for pid in ProcessInspector.childPids(of: process.shellPid) {
             guard let start = ProcessInspector.startTime(of: pid), let argv = ProcessInspector.argv(of: pid),
-                  argv.first.map({ ($0 as NSString).lastPathComponent == "ssh" }) == true, argv.contains(marker),
+                  argv.first.map({ ($0 as NSString).lastPathComponent == "ssh" }) == true,
+                  argv.contains(where: { $0.hasPrefix(marker) }),
                   ProcessInspector.startTime(of: pid) == start else { continue }
             return "\(pid):\(start)"
         }
@@ -519,8 +521,9 @@ class PaneView: LocalProcessTerminalView {
             return
         }
         Task.detached(priority: .userInitiated) {
-            // Only over an established shared connection (not mid-login).
-            guard Self.connectionAnswers(connection) else {
+            // Only over an established shared connection (not mid-login),
+            // and only ever that one generation.
+            guard MemtermAppDelegate.connectionAnswers(connection), let generation = connection.currentGeneration() else {
                 await MainActor.run { [weak self] in
                     self?.showUploadFailure(host: host, reasons: ["Not connected: log in to \(host) in this tab first."])
                 }
@@ -538,7 +541,7 @@ class PaneView: LocalProcessTerminalView {
             var remote: [String] = []
             if failures.isEmpty {
                 for source in sources {
-                    switch Self.runUpload(source: source, connection: connection) {
+                    switch Self.runUpload(source: source, connection: connection, generation: generation) {
                     case .success(let copied): remote.append(copied)
                     case .failure(let reason):
                         failures.append("\((source.path as NSString).lastPathComponent): \(reason.text)")
@@ -550,6 +553,7 @@ class PaneView: LocalProcessTerminalView {
             let copied = remote, failed = failures
             let pasted: Bool = await MainActor.run { [weak self] in
                 guard let self, failed.isEmpty, self.hostSessionIdentity() == session,
+                      connection.currentGeneration() == generation,
                       let text = ImagePaste.pasteText(forPaths: copied) else { return false }
                 self.pasteAsTyped(text)
                 return true
@@ -608,15 +612,16 @@ class PaneView: LocalProcessTerminalView {
     /// (BoundedProcess: a host that stops reading can't hang the paste; only
     /// a still-running ssh is ever signalled). The host publishes only if
     /// exactly that many bytes arrived.
-    nonisolated private static func runUpload(source: (path: String, fd: Int32, size: Int),
-                                              connection: HostConnection) -> Result<String, UploadFailure> {
+    nonisolated private static func runUpload(source: (path: String, fd: Int32, size: Int), connection: HostConnection,
+                                              generation: HostConnection.Generation) -> Result<String, UploadFailure> {
         let name = ImagePaste.remoteFileName(forLocalPath: source.path)
         // The reader owns its own descriptor and is its only closer.
         let fd = dup(source.fd)
         guard fd >= 0 else { return .failure(.unreadable) }
         let reader = SourceReader(fd: fd, size: source.size)
         let outcome = BoundedProcess.run(executable: "/usr/bin/ssh",
-                                         arguments: connection.uploadArguments(fileName: name, size: source.size),
+                                         arguments: connection.uploadArguments(fileName: name, size: source.size,
+                                                                               generation: generation),
                                          input: .chunks({ try reader.next() }), deadline: 60, outputLimit: 4096)
         // A timeout returns at once; a reader still stuck (a stalled mount)
         // closes its descriptor whenever its thread lets go of it.
@@ -630,20 +635,6 @@ class PaneView: LocalProcessTerminalView {
         return .success(path)
     }
 
-    /// Whether the shared connection answers right now (never prompts).
-    nonisolated private static func connectionAnswers(_ connection: HostConnection) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = connection.checkArguments()
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let done = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in done.signal() }
-        guard (try? process.run()) != nil else { return false }
-        if done.wait(timeout: .now() + 5) == .timedOut { process.terminate(); return false }
-        return process.terminationStatus == 0
-    }
 
     private func offerHostsTabForPaste(_ offer: (endpoint: HostEndpoint, identity: String)) {
         let endpoint = offer.endpoint

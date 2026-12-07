@@ -31,26 +31,29 @@ final class HostConnectionTests: XCTestCase {
 
     func testAPaneSharesTheConnectionAndForwardsNothing() {
         let connection = HostConnection(enrollment: row(port: 2222), controlPath: "/s/abc")
-        XCTAssertEqual(connection.paneArguments(), [
-            "-o", "ControlPath=/s/abc", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+        let gen = HostConnection.Generation(id: "0a1b2c3d", path: "/s/abc-0a1b2c3d")
+        XCTAssertEqual(connection.paneArguments(gen), [
+            "-o", "ControlPath=/s/abc-0a1b2c3d", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
             "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
             "-l", "root", "-p", "2222",
             "-o", "ControlMaster=auto", "-o", "ControlPersist=600",
             "--", "192.168.1.113",
         ])
         let alias = HostConnection(enrollment: row(user: "", host: "prod", alias: "prod"), controlPath: "/s/x")
-        XCTAssertEqual(Array(alias.paneArguments().suffix(2)), ["--", "prod"])
-        XCTAssertFalse(alias.paneArguments().contains("-l"), "an alias keeps its own configured user")
-        XCTAssertFalse(alias.paneArguments().contains("-p"))
+        XCTAssertEqual(Array(alias.paneArguments(gen).suffix(2)), ["--", "prod"])
+        XCTAssertFalse(alias.paneArguments(gen).contains("-l"), "an alias keeps its own configured user")
+        XCTAssertFalse(alias.paneArguments(gen).contains("-p"))
         // No port given: ssh (and the person's config) decides, never a forced 22.
         let unspecified = HostConnection(enrollment: row(port: 0), controlPath: "/s/y")
-        XCTAssertFalse(unspecified.paneArguments().contains("-p"))
-        XCTAssertTrue(unspecified.paneArguments().contains("-l"))
+        XCTAssertFalse(unspecified.paneArguments(gen).contains("-p"))
+        XCTAssertTrue(unspecified.paneArguments(gen).contains("-l"))
     }
 
     func testAnUploadOnlyRidesTheExistingConnection() {
         let connection = HostConnection(enrollment: row(), controlPath: "/s/abc")
-        let args = connection.uploadArguments(fileName: "paste-1.png", size: 9)
+        let args = connection.uploadArguments(fileName: "paste-1.png", size: 9,
+                                              generation: .init(id: "0a1b2c3d", path: "/s/abc-0a1b2c3d"))
+        XCTAssertTrue(args.contains("ControlPath=/s/abc-0a1b2c3d"), "exactly the generation it was given")
         XCTAssertTrue(args.contains("ControlMaster=no"))
         XCTAssertTrue(args.contains("BatchMode=yes"), "never prompts")
         XCTAssertTrue(args.contains("ProxyCommand=/usr/bin/false"), "no master: fail rather than dial a new connection")
@@ -162,7 +165,7 @@ final class HostConnectionTests: XCTestCase {
     /// `drive` runs while it waits (e.g. dropping a wake file); `input` is
     /// what arrives on its stdin (EOF after it).
     private func runWrapper(waitFirst: Bool, sshExits: [Int32], input: String, holdInput: Double = 0,
-                            drive: ((URL) throws -> Void)? = nil) throws -> (output: String, status: Int32, log: String) {
+                            drive: ((URL) throws -> Void)? = nil) throws -> (output: String, status: Int32, log: String, paths: [String]) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-wrap-\(UUID().uuidString)")
         let wake = dir.appendingPathComponent("wake")
         try FileManager.default.createDirectory(at: wake, withIntermediateDirectories: true)
@@ -174,11 +177,14 @@ final class HostConnectionTests: XCTestCase {
         try """
         #!/bin/sh
         n=$(cat '\(counter)' 2>/dev/null || echo 0); echo $((n + 1)) > '\(counter)'
+        case "$*" in *"-O check"*) exit 1;; esac
+        for a in "$@"; do case "$a" in ControlPath=*) echo "${a#ControlPath=}" >> '\(log).paths';; esac; done
         case "$*" in *ControlMaster=no*) echo follower >> '\(log)';; *) echo leader >> '\(log)';; esac
         set -- \(codes); shift $n; echo "ssh-ran"; exit ${1:-0}
         """.write(toFile: fake, atomically: true, encoding: .utf8)
         chmod(fake, 0o755)
-        let connection = HostConnection(enrollment: row(), controlPath: "/s/abc")
+        let connection = HostConnection(enrollment: row(), controlPath: dir.appendingPathComponent("sock").path)
+        lastConnection = connection
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = connection.paneWrapperArguments(waitFirst: waitFirst, wakeDirectory: wake.path, sshPath: fake)
@@ -192,8 +198,11 @@ final class HostConnectionTests: XCTestCase {
         try stdin.fileHandleForWriting.close()
         process.waitUntilExit()
         let ran = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
-        return (String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), process.terminationStatus, ran)
+        let paths = ((try? String(contentsOfFile: log + ".paths", encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        return (String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), process.terminationStatus, ran, paths)
     }
+
+    private var lastConnection: HostConnection?
 
     /// Waits until the wrapper has published a waiting attempt; returns its id.
     private func waitingAttempt(_ wake: URL) throws -> String {
@@ -227,6 +236,9 @@ final class HostConnectionTests: XCTestCase {
     /// request naming its current attempt; zero bytes go to its terminal.
     func testAWakeRequestForTheCurrentAttemptConnectsOnce() throws {
         let woken = try runWrapper(waitFirst: true, sshExits: [0], input: "", holdInput: 2.5) { wake in
+            // A leader elsewhere published the current generation.
+            let sock = wake.deletingLastPathComponent().appendingPathComponent("sock").path
+            try "0a1b2c3d \(sock)-0a1b2c3d\n".write(toFile: sock + ".sel", atomically: true, encoding: .utf8)
             let id = try self.waitingAttempt(wake)
             XCTAssertTrue(HostConnection.requestWake(directory: wake.path, attempt: id, mode: .follower))
             XCTAssertFalse(HostConnection.requestWake(directory: wake.path, attempt: id, mode: .leader), "one use")
@@ -261,7 +273,9 @@ final class HostConnectionTests: XCTestCase {
     /// without prompting (key login) before swapping the pane in.
     func testMasterCheck() {
         let connection = HostConnection(enrollment: row(port: 2222), controlPath: "/s/abc")
-        XCTAssertEqual(Array(connection.checkArguments().suffix(4)), ["-O", "check", "--", "192.168.1.113"])
+        let gen = HostConnection.Generation(id: "0a1b2c3d", path: "/s/abc-0a1b2c3d")
+        XCTAssertEqual(Array(connection.checkArguments(gen).suffix(4)), ["-O", "check", "--", "192.168.1.113"])
+        XCTAssertTrue(connection.checkArguments(gen).contains("ControlPath=/s/abc-0a1b2c3d"))
     }
 
     /// Codex review 3: a short transfer is never published; every component
@@ -310,5 +324,33 @@ final class HostConnectionTests: XCTestCase {
         XCTAssertTrue(HostConnection.requestWake(directory: dir.path, attempt: "abc123", mode: .follower))
         XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("wake.abc123"), encoding: .utf8), "follower")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["wake.abc123"], "no staging left")
+    }
+
+    /// Codex helper review: each new login gets a fresh socket path, published
+    /// with its id; the current generation is read back exactly.
+    func testANewLoginPublishesAFreshGeneration() throws {
+        let run = try runWrapper(waitFirst: false, sshExits: [255, 0], input: "\n")
+        XCTAssertEqual(run.log, "leader\nleader\n")
+        // Two logins (the master never answered a check): two different sockets,
+        // each a generation of this host's base path.
+        XCTAssertEqual(run.paths.count, 2)
+        XCTAssertNotEqual(run.paths[0], run.paths[1])
+        let base = try XCTUnwrap(lastConnection).controlPath
+        XCTAssertTrue(run.paths.allSatisfy { $0.hasPrefix(base + "-") }, run.paths.joined(separator: ","))
+    }
+
+    func testTheCurrentGenerationIsReadOnlyWhenWellFormed() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-gen-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let connection = HostConnection(enrollment: row(), controlPath: dir.appendingPathComponent("s").path)
+        XCTAssertNil(connection.currentGeneration())
+        let sel = connection.selectorPath
+        try "0a1b2c3d \(connection.controlPath)-0a1b2c3d\n".write(toFile: sel, atomically: true, encoding: .utf8)
+        XCTAssertEqual(connection.currentGeneration(), .init(id: "0a1b2c3d", path: connection.controlPath + "-0a1b2c3d"))
+        for bad in ["0a1b2c3d /elsewhere-0a1b2c3d", "ZZZZZZZZ \(connection.controlPath)-ZZZZZZZZ", "0a1b \(connection.controlPath)-0a1b", ""] {
+            try bad.write(toFile: sel, atomically: true, encoding: .utf8)
+            XCTAssertNil(connection.currentGeneration(), bad)
+        }
     }
 }

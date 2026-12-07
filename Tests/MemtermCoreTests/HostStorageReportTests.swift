@@ -28,7 +28,8 @@ final class HostStorageReportTests: XCTestCase {
                                                                       port: 0, sshAlias: nil, storeRoot: "~/.memterm",
                                                                       storeId: nil, reconnectPaused: false),
                                         controlPath: "/s/x")
-        let args = connection.inlineHelperArguments()
+        let args = connection.inlineHelperArguments(.init(id: "0a1b2c3d", path: "/s/x-0a1b2c3d"))
+        XCTAssertTrue(args.contains("ControlPath=/s/x-0a1b2c3d"))
         for flag in ["ControlMaster=no", "BatchMode=yes", "ProxyCommand=/usr/bin/false"] { XCTAssertTrue(args.contains(flag), flag) }
         XCTAssertEqual(Array(args.suffix(3).prefix(2)), ["--", "nas"])
         XCTAssertEqual(args.last, HostConnection.inlineHelperCommand())
