@@ -92,7 +92,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     init(app: MemtermAppDelegate, workspaceId: String = StateStore.defaultWorkspaceId,
          restoredTab: TabRestore? = nil,
          initialCwd: String? = nil, initialSerial: SerialPaneView.Setup? = nil,
-         initialHost: HostConnection? = nil) {
+         initialHost: HostConnection? = nil, adoptedPane: PaneView? = nil) {
         self.app = app
         self.workspaceId = workspaceId
         super.init()
@@ -117,6 +117,12 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
                                   connectNow: true)
         } else if let initialHost {
             root = makeHostPane(frame: contentFrame, connection: initialHost)
+        } else if let adoptedPane {
+            // A live pane moving here from another tab (Reopen as a Hosts
+            // tab's "Original SSH"): this tab takes over its wiring.
+            stylePane(adoptedPane)
+            focusedPane = adoptedPane
+            root = adoptedPane
         } else {
             // A vanished inherited cwd falls back like a restore would —
             // never a broken pane (FR-25 spirit).
@@ -540,6 +546,19 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         pane.startProcess(executable: "/bin/sh", args: connection.paneWrapperArguments(waitFirst: restoredId != nil),
                           environment: nil, execName: "sh", currentDirectory: home)
         return pane
+    }
+
+    /// Reopen as a Hosts tab: a new Hosts pane takes `pane`'s exact place
+    /// (split, size, position). `pane` leaves this tab still alive, for the
+    /// caller to give its own tab. Nil if `pane` is not in this tab.
+    func swapInHostsPane(for pane: PaneView, connection: HostConnection) -> PaneView? {
+        guard allPanes().contains(where: { $0 === pane }) else { return nil }
+        let replacement = makeHostPane(frame: pane.frame, connection: connection)
+        replace(pane, with: replacement)
+        pane.translatesAutoresizingMaskIntoConstraints = true
+        focusedPane = replacement
+        if window != nil { window?.makeFirstResponder(replacement) }
+        return replacement
     }
 
     private func terminalOptions() -> TerminalOptions {

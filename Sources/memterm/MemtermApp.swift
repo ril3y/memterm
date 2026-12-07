@@ -1131,6 +1131,23 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         refreshWorkspaceChips()
     }
 
+    /// Adds `controller` to `host` right after `anchor` (after the end of
+    /// anchor's group, if it has one), without selecting it.
+    func adoptTab(_ controller: TerminalWindowController, into host: WindowHostController,
+                  after anchor: TerminalWindowController) {
+        controllers.append(controller)
+        host.attach(controller, select: false)
+        let tabs = host.tabs
+        guard var at = tabs.firstIndex(where: { $0 === anchor }),
+              let from = tabs.firstIndex(where: { $0 === controller }) else { return }
+        if let group = anchor.tabGroupId {
+            while at + 1 < tabs.count, tabs[at + 1] !== controller, tabs[at + 1].tabGroupId == group { at += 1 }
+        }
+        if at + 1 < from { host.reorderTab(from: from, to: at + 1) }
+        memory?.scheduleTopologySave()
+        refreshWorkspaceChips()
+    }
+
     /// View ▸ Hex View (⌘⇧X) — the per-pane hex lens; serial panes only.
     @objc func toggleHexView(_ sender: Any?) {
         guard let serial = keyController()?.currentPane() as? SerialPaneView else {

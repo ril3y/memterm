@@ -213,12 +213,12 @@ public final class HostSession: ObservableObject {
     /// Pastes an image (PNG or JPEG bytes) into the attached pane: the Mac
     /// types its path there, as if pasted on the Mac. Sent in chunks.
     public func pasteImage(_ data: Data) {
-        guard attachedPaneId != nil, !data.isEmpty else { return }
+        guard let paneId = attachedPaneId, !data.isEmpty else { return }
         let id = UUID().uuidString
         let chunks = RemoteImageAssembler.chunks(of: data)
         guard chunks.count <= RemoteImageAssembler.maxChunks else { return }
         for (index, chunk) in chunks.enumerated() {
-            send(.imageChunk(id: id, index: index, count: chunks.count, bytes: chunk))
+            send(.imageChunk(paneId: paneId, id: id, index: index, count: chunks.count, bytes: chunk))
         }
     }
 

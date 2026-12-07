@@ -26,7 +26,9 @@ public enum RemoteMessage: Equatable {
     case historyPage(before: Int, start: Int, text: String)
     /// Viewer → Mac: one piece of an image to paste into the attached pane
     /// (`RemoteImageAssembler` puts them back together).
-    case imageChunk(id: String, index: Int, count: Int, bytes: Data)
+    /// `paneId`: the pane it was sent to; the Mac drops chunks for any
+    /// pane other than the one attached now.
+    case imageChunk(paneId: String, id: String, index: Int, count: Int, bytes: Data)
     case output(Data)
     case treeChanged
     case refused(reason: String)
@@ -133,8 +135,8 @@ public enum RemoteMessage: Equatable {
             var request = Wire(t: "history-request")
             request.before = before
             wire = request
-        case .imageChunk(let id, let index, let count, let bytes):
-            var chunk = Wire(t: "image-chunk", b: bytes)
+        case .imageChunk(let paneId, let id, let index, let count, let bytes):
+            var chunk = Wire(t: "image-chunk", paneId: paneId, b: bytes)
             chunk.imageId = id
             chunk.index = index
             chunk.count = count
@@ -201,9 +203,9 @@ public enum RemoteMessage: Equatable {
             guard let before = wire.before, before >= 0 else { return nil }
             return .historyRequest(before: before)
         case "image-chunk":
-            guard let id = wire.imageId, let index = wire.index, let count = wire.count, let b = wire.b,
+            guard let paneId = wire.paneId, let id = wire.imageId, let index = wire.index, let count = wire.count, let b = wire.b,
                   count > 0, count <= RemoteImageAssembler.maxChunks, (0..<count).contains(index) else { return nil }
-            return .imageChunk(id: id, index: index, count: count, bytes: b)
+            return .imageChunk(paneId: paneId, id: id, index: index, count: count, bytes: b)
         case "history-page":
             guard let before = wire.before, let start = wire.start, let text = wire.history,
                   start >= 0, start <= before else { return nil }

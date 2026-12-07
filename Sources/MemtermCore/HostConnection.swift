@@ -5,6 +5,7 @@ import Foundation
 public struct HostEndpoint: Equatable, Sendable {
     public var user: String
     public var hostname: String
+    /// 0 when not given: ssh and the person's SSH config decide.
     public var port: Int
     /// Set when the input was a bare alias, resolved by the user's SSH config.
     public var alias: String?
@@ -31,7 +32,7 @@ public struct HostEndpoint: Equatable, Sendable {
             text = text[text.index(after: at)...]
             guard isName(user) else { return nil }
         }
-        var port = 22
+        var port = 0
         var hasPort = false
         if let colon = text.lastIndex(of: ":") {
             guard let value = Int(text[text.index(after: colon)...]), (1...65_535).contains(value) else { return nil }
@@ -118,7 +119,7 @@ public struct HostConnection: Equatable, Sendable {
                     "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no"]
         guard enrollment.sshAlias == nil else { return args }
         if !enrollment.user.isEmpty { args += ["-l", enrollment.user] }
-        args += ["-p", String(enrollment.port)]
+        if enrollment.port > 0 { args += ["-p", String(enrollment.port)] }
         return args
     }
 
@@ -147,6 +148,31 @@ public struct HostConnection: Equatable, Sendable {
         return ["-c", script]
     }
 
+    /// Whether the shared connection is up (exit 0).
+    public func checkArguments() -> [String] {
+        common + ["-O", "check", "--", destination]
+    }
+
+    /// Opens the shared connection in the background without any prompt
+    /// (works with keys; fails, rather than asks, for a password or an
+    /// unknown host key).
+    public func quietMasterArguments() -> [String] {
+        common + ["-o", "ControlMaster=yes", "-o", "ControlPersist=600", "-o", "BatchMode=yes",
+                  "-f", "-N", "--", destination]
+    }
+
+    /// Removes files this Mac just published (a multi-file paste that failed
+    /// part-way leaves nothing behind). Only ever given paths the host
+    /// itself returned for this paste.
+    public static func cleanupScript(paths: [String]) -> String {
+        "rm -f -- " + paths.map(quote).joined(separator: " ")
+    }
+
+    public func cleanupArguments(paths: [String]) -> [String] {
+        common + ["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false",
+                  "-T", "--", destination, "sh -c " + Self.quote(Self.cleanupScript(paths: paths))]
+    }
+
     /// Copies stdin to the host's store and prints the file's path there.
     /// Only ever rides an existing connection: never prompts, never dials.
     public func uploadArguments(fileName: String) -> [String] {
@@ -157,10 +183,11 @@ public struct HostConnection: Equatable, Sendable {
 
     /// The upload's reply: exactly one absolute, control-free path and its
     /// line break, or nil.
-    public static func parseUploadReply(_ data: Data) -> String? {
-        guard let text = String(data: data, encoding: .utf8), text.hasSuffix("\n") else { return nil }
+    public static func parseUploadReply(_ data: Data, expectedName: String? = nil) -> String? {
+        guard data.count <= 4096, let text = String(data: data, encoding: .utf8), text.hasSuffix("\n") else { return nil }
         let path = String(text.dropLast())
         guard path.hasPrefix("/"), !path.contains("\n"), ImagePaste.isSafePath(path) else { return nil }
+        if let expectedName, (path as NSString).lastPathComponent != expectedName || path.hasSuffix("/") { return nil }
         return path
     }
 
@@ -173,25 +200,36 @@ public struct HostConnection: Equatable, Sendable {
         "sh -c " + quote(uploadScript(storeRoot: storeRoot, fileName: fileName))
     }
 
-    /// Writes stdin into `<store root>/pasted/` (Codex review 2026-12-07):
-    /// the folder must be a real directory, not a symlink, and is made
-    /// private; the bytes go to a staging file created exclusively, then are
-    /// published under the final name only if that name is free (`ln` never
-    /// replaces), so nothing is overwritten and no partial file is left.
-    /// Prints the published path.
+    /// Writes stdin into `<store root>/pasted/<fileName>` (Codex reviews
+    /// 2026-12-07). Only the store root and its `pasted` folder are ever
+    /// created (one level each, never parents), and each must be a real
+    /// directory owned by this account. The final name must not exist in
+    /// any form. Bytes go to a staging file created exclusively; only a
+    /// staging file this run created is ever removed. Publication is a hard
+    /// link (never replaces), confirmed by inode. Prints the published path.
     public static func uploadScript(storeRoot: String, fileName: String) -> String {
-        let folder: String
+        let root: String
         if storeRoot == "~" {
-            folder = #""$HOME"/"# + quote("pasted")
+            root = #""$HOME""#
         } else if storeRoot.hasPrefix("~/") {
-            folder = #""$HOME"/"# + quote(String(storeRoot.dropFirst(2)) + "/pasted")
+            root = #""$HOME"/"# + quote(String(storeRoot.dropFirst(2)))
         } else {
-            folder = quote(storeRoot + "/pasted")
+            root = quote(storeRoot)
         }
         let name = quote(fileName)
-        return "umask 077; d=\(folder); mkdir -p \"$d\" && [ -d \"$d\" ] && [ ! -L \"$d\" ] && chmod 700 \"$d\" || exit 3; "
-            + "f=\"$d\"/\(name); t=\"$d\"/.\(name).$$; set -C; "
-            + "cat > \"$t\" || { rm -f \"$t\"; exit 4; }; "
-            + "ln \"$t\" \"$f\" || { rm -f \"$t\"; exit 5; }; rm -f \"$t\"; printf '%s\\n' \"$f\""
+        let inode = #"ls -di "$1" 2>/dev/null | awk '{print $1}'"#
+        return [
+            "umask 077",
+            "r=\(root); d=\"$r\"/pasted; f=\"$d\"/\(name); t=\"$d\"/.\(name).staging; u=$(id -u)",
+            #"for p in "$r" "$d"; do [ -L "$p" ] && exit 3; [ -e "$p" ] || mkdir "$p" || exit 3; [ -d "$p" ] && [ ! -L "$p" ] || exit 3; [ "$(ls -ldn "$p" | awk '{print $3}')" = "$u" ] || exit 3; done"#,
+            #"chmod 700 "$d" || exit 3"#,
+            #"if [ -e "$f" ] || [ -L "$f" ]; then exit 6; fi"#,
+            "ino() { \(inode); }",
+            #"set -C; ( : > "$t" ) 2>/dev/null || exit 4"#,
+            #"cat >> "$t" || { rm -f "$t"; exit 4; }"#,
+            #"ln "$t" "$f" 2>/dev/null || { rm -f "$t"; exit 5; }"#,
+            #"if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(ino "$f")" = "$(ino "$t")" ]; then rm -f "$t"; printf '%s\n' "$f"; exit 0; fi"#,
+            #"if [ -d "$f" ] && [ "$(ino "$f/${t##*/}")" = "$(ino "$t")" ]; then rm -f "$f/${t##*/}"; fi; rm -f "$t"; exit 5"#,
+        ].joined(separator: "; ")
     }
 }

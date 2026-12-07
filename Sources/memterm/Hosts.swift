@@ -81,7 +81,7 @@ extension MemtermAppDelegate {
         }
         let label = endpoint.alias
             ?? (endpoint.user.isEmpty ? endpoint.hostname : "\(endpoint.user)@\(endpoint.hostname)")
-            + (endpoint.port == 22 ? "" : ":\(endpoint.port)")
+            + (endpoint.port == 0 ? "" : ":\(endpoint.port)")
         let enrollment = HostEnrollmentRow(id: UUID().uuidString, label: label, user: endpoint.user,
                                            hostname: endpoint.hostname, port: endpoint.port,
                                            sshAlias: endpoint.alias, storeRoot: "~/.memterm", storeId: nil,
@@ -152,19 +152,25 @@ final class HostsOfferChip: NSView {
 }
 
 extension MemtermAppDelegate {
+    /// Saved hosts with exactly these fields (more than one: ambiguous, so
+    /// no offer is made).
+    func hostsEnrollmentMatches(_ endpoint: HostEndpoint) -> [HostEnrollmentRow] {
+        (memory?.store.hostEnrollments() ?? []).filter {
+            $0.user == endpoint.user && $0.hostname == endpoint.hostname && $0.port == endpoint.port
+                && $0.sshAlias == endpoint.alias
+        }
+    }
+
     /// The enrollment for this destination: an existing one with exactly
     /// these fields, or a new one (clicking the offer is the consent to add it).
     func enrollment(for endpoint: HostEndpoint) -> HostEnrollmentRow? {
         guard let store = memory?.store else { return nil }
-        if let existing = store.hostEnrollments().first(where: {
-            $0.user == endpoint.user && $0.hostname == endpoint.hostname && $0.port == endpoint.port
-                && $0.sshAlias == endpoint.alias
-        }) {
-            return existing
-        }
+        let matches = hostsEnrollmentMatches(endpoint)
+        if matches.count == 1 { return matches[0] }
+        guard matches.isEmpty else { return nil }
         let label = endpoint.alias
             ?? (endpoint.user.isEmpty ? endpoint.hostname : "\(endpoint.user)@\(endpoint.hostname)")
-            + (endpoint.port == 22 ? "" : ":\(endpoint.port)")
+            + (endpoint.port == 0 ? "" : ":\(endpoint.port)")
         let row = HostEnrollmentRow(id: UUID().uuidString, label: label, user: endpoint.user,
                                     hostname: endpoint.hostname, port: endpoint.port, sshAlias: endpoint.alias,
                                     storeRoot: "~/.memterm", storeId: nil, reconnectPaused: false)
@@ -172,17 +178,70 @@ extension MemtermAppDelegate {
         return row
     }
 
-    /// Opens the host as a Hosts tab right after the source pane's tab.
-    func reopenAsHostsTab(_ endpoint: HostEndpoint, from source: PaneView) {
-        guard let enrollment = enrollment(for: endpoint) else { return }
-        let sourceHost = source.window.flatMap { window in hosts.first { $0.window === window } }
-        let sourceTab = sourceHost?.tab(containing: source)
-        guard let controller = openHostsTab(enrollment) else { return }
-        if let sourceHost, let sourceTab, controller.host === sourceHost,
-           let from = sourceHost.tabs.firstIndex(where: { $0 === controller }),
-           let at = sourceHost.tabs.firstIndex(where: { $0 === sourceTab }), at + 1 < from {
-            sourceHost.reorderTab(from: from, to: at + 1)
-            sourceHost.reorderCommitted()
+    /// Reopen as a Hosts tab (founder decisions 2026-12-07): the Hosts
+    /// session takes the source pane's exact place, and the live original
+    /// moves to an adjacent "Original SSH" tab. The shared connection is
+    /// readied first: an existing one, or a quiet key login. If the host
+    /// needs a password or a new host key, the person is asked first and
+    /// logs in inside the new pane. Nothing changes if the source pane's ssh
+    /// is gone or different by then.
+    func reopenAsHostsTab(_ endpoint: HostEndpoint, from source: PaneView, sourceIdentity: String) {
+        guard !source.hostsReopenPending, let enrollment = enrollment(for: endpoint),
+              let connection = hostConnection(for: enrollment) else { return }
+        source.hostsReopenPending = true
+        Task.detached(priority: .userInitiated) {
+            let ready = Self.readyConnection(connection)
+            await MainActor.run { [weak self, weak source] in
+                guard let self, let source else { return }
+                source.hostsReopenPending = false
+                if ready {
+                    self.finishReopen(connection, source: source, sourceIdentity: sourceIdentity)
+                    return
+                }
+                let alert = NSAlert()
+                alert.messageText = "Log in to \(enrollment.label)?"
+                alert.informativeText = "memterm couldn't connect without asking (a password, a key passphrase or a new host key is needed). "
+                    + "Open the Hosts session in this pane and log in there? Your current session moves to an \"Original SSH\" tab beside it."
+                alert.addButton(withTitle: "Open and Log In")
+                alert.addButton(withTitle: "Cancel")
+                let finish: (NSApplication.ModalResponse) -> Void = { [weak self, weak source] response in
+                    guard response == .alertFirstButtonReturn, let self, let source else { return }
+                    self.finishReopen(connection, source: source, sourceIdentity: sourceIdentity)
+                }
+                if let window = source.window { alert.beginSheetModal(for: window, completionHandler: finish) }
+                else { finish(alert.runModal()) }
+            }
         }
+    }
+
+    private func finishReopen(_ connection: HostConnection, source: PaneView, sourceIdentity: String) {
+        guard source.liveHostsOfferCandidate()?.identity == sourceIdentity,
+              let host = hosts.first(where: { $0.tab(containing: source) != nil }),
+              let tab = host.tab(containing: source),
+              tab.swapInHostsPane(for: source, connection: connection) != nil else {
+            NSSound.beep()
+            return
+        }
+        let original = TerminalWindowController(app: self, workspaceId: tab.workspaceId, adoptedPane: source)
+        original.customTitle = "Original SSH"
+        adoptTab(original, into: host, after: tab)
+    }
+
+    /// The shared connection is up, or a background key login brought it up.
+    nonisolated static func readyConnection(_ connection: HostConnection) -> Bool {
+        func run(_ args: [String], timeout: Double) -> Bool {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            process.arguments = args
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            let done = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in done.signal() }
+            guard (try? process.run()) != nil else { return false }
+            if done.wait(timeout: .now() + timeout) == .timedOut { process.terminate(); return false }
+            return process.terminationStatus == 0
+        }
+        return run(connection.checkArguments(), timeout: 5) || run(connection.quietMasterArguments(), timeout: 20)
     }
 }

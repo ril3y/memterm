@@ -265,10 +265,12 @@ final class RemoteHistoryPageTests: XCTestCase {
 /// fit a relay frame, reassembled on the Mac, then pasted like a local one.
 final class RemoteImagePasteTests: XCTestCase {
     func testImageChunksRoundTrip() {
-        let message = RemoteMessage.imageChunk(id: "img-1", index: 2, count: 3, bytes: Data([1, 2, 3]))
+        let message = RemoteMessage.imageChunk(paneId: "pane-A", id: "img-1", index: 2, count: 3, bytes: Data([1, 2, 3]))
         XCTAssertEqual(RemoteMessage.decode(message.encode()), message)
-        XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"image-chunk","imageId":"x","index":3,"count":3,"b":"AQ=="}"#.utf8)),
+        XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"image-chunk","paneId":"p","imageId":"x","index":3,"count":3,"b":"AQ=="}"#.utf8)),
                      "index past the end")
+        XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"image-chunk","imageId":"x","index":0,"count":1,"b":"AQ=="}"#.utf8)),
+                     "every chunk names the pane it is for")
     }
 
     /// Codex review #4: a cursor below zero never reaches the Mac's arithmetic.
@@ -305,7 +307,8 @@ final class RemoteImagePasteTests: XCTestCase {
     }
 
     func testAFullChunkFitsOneRelayFrame() {
-        let message = RemoteMessage.imageChunk(id: String(repeating: "x", count: 36), index: 63, count: 64,
+        let message = RemoteMessage.imageChunk(paneId: String(repeating: "p", count: 36), id: String(repeating: "x", count: 36),
+                                               index: 63, count: 64,
                                                bytes: Data((0..<RemoteImageAssembler.chunkBytes).map { UInt8($0 & 0xFF) }))
         let sealed = Data((0..<(message.encode().count + 28)).map { _ in UInt8.random(in: 0...255) })
         let frame = RemoteEnvelope(to: String(repeating: "a", count: 64), from: String(repeating: "b", count: 64),

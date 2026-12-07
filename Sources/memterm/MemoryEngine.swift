@@ -241,7 +241,7 @@ final class MemoryEngine {
         }
         let exe = argv[0]
         // Reopen as a Hosts tab: a plain interactive ssh, this exact process.
-        pane.setHostsOffer(HostEndpoint.fromSSHArgv(argv).map { ($0, "\(pid):\(procStart)") })
+        pane.setHostsOffer(pane.liveHostsOfferCandidate())
         if let hit = Adapters.classify(argv: argv, cwd: pane.lastKnownCwd) {
             journalSnapshot(pane, decision: pane.restoredCarry.snapshotDecision(liveAdapter: hit.adapter),
                             live: (exe, argv, pid, procStart, hit.adapter, hit.state))

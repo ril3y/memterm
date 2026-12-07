@@ -71,13 +71,15 @@ extension RemoteHost {
             }
             send(stream.historyPage(before: before), to: session.deviceId)
 
-        case .imageChunk(let id, let index, let count, let bytes):
+        case .imageChunk(let chunkPane, let id, let index, let count, let bytes):
             // Pasted from the phone: typed into the attached pane as a path
             // (never submitted), exactly like an image pasted on the Mac.
             guard let paneId = session.attachedPaneId, let stream = streams[paneId] else {
                 send(.refused(reason: "unknown-pane"), to: session.deviceId)
                 return
             }
+            // Sent to another pane (a delayed transfer after a switch): dropped.
+            guard chunkPane == paneId else { return }
             if let image = session.image.add(id: id, index: index, count: count, bytes: bytes) {
                 stream.pasteImage(image.data, fileExtension: image.fileExtension)
             }

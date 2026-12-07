@@ -11,11 +11,11 @@ final class HostConnectionTests: XCTestCase {
     }
 
     func testAddHostAcceptsUserHostPortOrAnAlias() {
-        XCTAssertEqual(HostEndpoint.parse("root@192.168.1.113"), HostEndpoint(user: "root", hostname: "192.168.1.113", port: 22, alias: nil))
+        XCTAssertEqual(HostEndpoint.parse("root@192.168.1.113"), HostEndpoint(user: "root", hostname: "192.168.1.113", port: 0, alias: nil))
         XCTAssertEqual(HostEndpoint.parse(" me@nas.local:2222 "), HostEndpoint(user: "me", hostname: "nas.local", port: 2222, alias: nil))
-        XCTAssertEqual(HostEndpoint.parse("ssh root@box"), HostEndpoint(user: "root", hostname: "box", port: 22, alias: nil),
+        XCTAssertEqual(HostEndpoint.parse("ssh root@box"), HostEndpoint(user: "root", hostname: "box", port: 0, alias: nil),
                        "pasting a whole ssh command works")
-        XCTAssertEqual(HostEndpoint.parse("prod"), HostEndpoint(user: "", hostname: "prod", port: 22, alias: "prod"))
+        XCTAssertEqual(HostEndpoint.parse("prod"), HostEndpoint(user: "", hostname: "prod", port: 0, alias: "prod"))
         for bad in ["", "-oProxyCommand=x", "root@", "@host", "a b", "host:0", "host:99999", "root@-x", "a;b"] {
             XCTAssertNil(HostEndpoint.parse(bad), bad)
         }
@@ -42,6 +42,10 @@ final class HostConnectionTests: XCTestCase {
         XCTAssertEqual(Array(alias.paneArguments().suffix(2)), ["--", "prod"])
         XCTAssertFalse(alias.paneArguments().contains("-l"), "an alias keeps its own configured user")
         XCTAssertFalse(alias.paneArguments().contains("-p"))
+        // No port given: ssh (and the person's config) decides, never a forced 22.
+        let unspecified = HostConnection(enrollment: row(port: 0), controlPath: "/s/y")
+        XCTAssertFalse(unspecified.paneArguments().contains("-p"))
+        XCTAssertTrue(unspecified.paneArguments().contains("-l"))
     }
 
     func testAnUploadOnlyRidesTheExistingConnection() {
@@ -54,13 +58,95 @@ final class HostConnectionTests: XCTestCase {
         XCTAssertEqual(args.last, HostConnection.uploadCommand(storeRoot: "~/.memterm", fileName: "paste-1.png"))
     }
 
-    func testTheUploadCommandWritesPrivatelyAndPrintsThePath() {
-        let script = HostConnection.uploadScript(storeRoot: "~/.memterm", fileName: "paste-1.png")
-        XCTAssertEqual(script, #"umask 077; d="$HOME"/'.memterm/pasted'; mkdir -p "$d" && [ -d "$d" ] && [ ! -L "$d" ] && chmod 700 "$d" || exit 3; f="$d"/'paste-1.png'; t="$d"/.'paste-1.png'.$$; set -C; cat > "$t" || { rm -f "$t"; exit 4; }; ln "$t" "$f" || { rm -f "$t"; exit 5; }; rm -f "$t"; printf '%s\n' "$f""#)
-        XCTAssertEqual(HostConnection.uploadCommand(storeRoot: "~/.memterm", fileName: "paste-1.png"),
+    /// Runs the real upload script under sh against a scratch home.
+    private func upload(home: URL, root: String = "~/.memterm", name: String = "a-1.png",
+                        bytes: Data = Data("IMG".utf8)) throws -> (status: Int32, out: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", HostConnection.uploadScript(storeRoot: root, fileName: name)]
+        process.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin"]
+        let stdin = Pipe(), stdout = Pipe()
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        stdin.fileHandleForWriting.write(bytes)
+        try stdin.fileHandleForWriting.close()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+    }
+
+    private func scratch() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-up-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("home"), withIntermediateDirectories: true)
+        return dir
+    }
+
+    func testTheUploadPublishesPrivatelyAndPrintsThePath() throws {
+        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
+        let home = dir.appendingPathComponent("home")
+        let result = try upload(home: home)
+        XCTAssertEqual(result.status, 0)
+        let path = home.appendingPathComponent(".memterm/pasted/a-1.png").path
+        XCTAssertEqual(result.out, path + "\n")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), Data("IMG".utf8))
+        let mode = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent(".memterm/pasted").path),
+                       ["a-1.png"], "no staging file left")
+    }
+
+    func testTheUploadRefusesWithoutDisturbingAnything() throws {
+        let fm = FileManager.default
+        // Existing file with the name: kept, refused.
+        var dir = try scratch()
+        var home = dir.appendingPathComponent("home")
+        try fm.createDirectory(at: home.appendingPathComponent(".memterm/pasted"), withIntermediateDirectories: true)
+        try Data("OLD".utf8).write(to: home.appendingPathComponent(".memterm/pasted/a-1.png"))
+        XCTAssertNotEqual(try upload(home: home).status, 0)
+        XCTAssertEqual(try Data(contentsOf: home.appendingPathComponent(".memterm/pasted/a-1.png")), Data("OLD".utf8))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: home.appendingPathComponent(".memterm/pasted").path), ["a-1.png"])
+        try? fm.removeItem(at: dir)
+        // Existing directory with the name: nothing placed inside it.
+        dir = try scratch(); home = dir.appendingPathComponent("home")
+        try fm.createDirectory(at: home.appendingPathComponent(".memterm/pasted/a-1.png"), withIntermediateDirectories: true)
+        XCTAssertNotEqual(try upload(home: home).status, 0)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: home.appendingPathComponent(".memterm/pasted/a-1.png").path), [])
+        try? fm.removeItem(at: dir)
+        // A symlinked store root or pasted folder: refused, target untouched.
+        for link in [".memterm", ".memterm/pasted"] {
+            dir = try scratch(); home = dir.appendingPathComponent("home")
+            let target = dir.appendingPathComponent("elsewhere")
+            try fm.createDirectory(at: target, withIntermediateDirectories: true)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path)
+            if link.contains("/") { try fm.createDirectory(at: home.appendingPathComponent(".memterm"), withIntermediateDirectories: true) }
+            try fm.createSymbolicLink(at: home.appendingPathComponent(link), withDestinationURL: target)
+            XCTAssertNotEqual(try upload(home: home).status, 0, link)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: target.path), [], link)
+            XCTAssertEqual(try fm.attributesOfItem(atPath: target.path)[.posixPermissions] as? Int, 0o755, link)
+            try? fm.removeItem(at: dir)
+        }
+        // A staging name someone else already holds is never removed.
+        dir = try scratch(); home = dir.appendingPathComponent("home")
+        try fm.createDirectory(at: home.appendingPathComponent(".memterm/pasted"), withIntermediateDirectories: true)
+        let squatter = home.appendingPathComponent(".memterm/pasted/.a-1.png.staging")
+        try Data("THEIRS".utf8).write(to: squatter)
+        XCTAssertNotEqual(try upload(home: home).status, 0)
+        XCTAssertEqual(try Data(contentsOf: squatter), Data("THEIRS".utf8))
+        try? fm.removeItem(at: dir)
+    }
+
+    func testTheUploadCommandRunsTheScriptThroughSh() {
+        let script = HostConnection.uploadScript(storeRoot: "~/.memterm", fileName: "a.png")
+        XCTAssertEqual(HostConnection.uploadCommand(storeRoot: "~/.memterm", fileName: "a.png"),
                        "sh -c '" + script.replacingOccurrences(of: "'", with: #"'\''"#) + "'")
-        XCTAssertTrue(HostConnection.uploadScript(storeRoot: "/share/Data/my store", fileName: "a.png")
-            .hasPrefix(#"umask 077; d='/share/Data/my store/pasted';"#))
+    }
+
+    func testTheReplyMustNameTheRequestedFile() {
+        XCTAssertEqual(HostConnection.parseUploadReply(Data("/h/.memterm/pasted/a.png\n".utf8), expectedName: "a.png"),
+                       "/h/.memterm/pasted/a.png")
+        XCTAssertNil(HostConnection.parseUploadReply(Data("/h/.memterm/pasted\n".utf8), expectedName: "a.png"))
+        XCTAssertNil(HostConnection.parseUploadReply(Data("/h/other.png\n".utf8), expectedName: "a.png"))
     }
 
     /// Codex review #1: the host's reply is exactly one absolute path line.
@@ -125,9 +211,9 @@ final class HostConnectionTests: XCTestCase {
     /// Reopen as a Hosts tab: only a plain interactive `ssh` offers it.
     func testOnlyAPlainSSHCommandOffersAHostsTab() {
         XCTAssertEqual(HostEndpoint.fromSSHArgv(["ssh", "snowcrash"]),
-                       HostEndpoint(user: "", hostname: "snowcrash", port: 22, alias: "snowcrash"))
+                       HostEndpoint(user: "", hostname: "snowcrash", port: 0, alias: "snowcrash"))
         XCTAssertEqual(HostEndpoint.fromSSHArgv(["/usr/bin/ssh", "root@192.168.1.113"]),
-                       HostEndpoint(user: "root", hostname: "192.168.1.113", port: 22, alias: nil))
+                       HostEndpoint(user: "root", hostname: "192.168.1.113", port: 0, alias: nil))
         XCTAssertEqual(HostEndpoint.fromSSHArgv(["ssh", "-p", "2222", "-l", "me", "box"]),
                        HostEndpoint(user: "me", hostname: "box", port: 2222, alias: nil))
         XCTAssertEqual(HostEndpoint.fromSSHArgv(["ssh", "-p2222", "me@box"]),
@@ -137,5 +223,31 @@ final class HostConnectionTests: XCTestCase {
                      ["ssh", "-p"], ["mosh", "box"], ["ssh", "-l", "me", "you@box"], ["ssh", "--", "box"], ["ssh", "a", "b"]] {
             XCTAssertNil(HostEndpoint.fromSSHArgv(argv), argv.joined(separator: " "))
         }
+    }
+
+    /// Codex review 2 #5: a failed multi-file paste removes the copies it made.
+    func testCleanupRemovesOnlyTheNamedFiles() throws {
+        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
+        let home = dir.appendingPathComponent("home")
+        _ = try upload(home: home, name: "a-1.png")
+        _ = try upload(home: home, name: "keep-2.png")
+        let pasted = home.appendingPathComponent(".memterm/pasted")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", HostConnection.cleanupScript(paths: [pasted.appendingPathComponent("a-1.png").path])]
+        try process.run(); process.waitUntilExit()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: pasted.path), ["keep-2.png"])
+        XCTAssertEqual(HostConnection.cleanupScript(paths: ["/a b/it's.png"]), #"rm -f -- '/a b/it'\''s.png'"#)
+    }
+
+    /// Reopen as a Hosts tab: check for a live shared connection, or open one
+    /// without prompting (key login) before swapping the pane in.
+    func testMasterCheckAndQuietOpen() {
+        let connection = HostConnection(enrollment: row(port: 2222), controlPath: "/s/abc")
+        XCTAssertEqual(Array(connection.checkArguments().suffix(4)), ["-O", "check", "--", "192.168.1.113"])
+        let open = connection.quietMasterArguments()
+        for flag in ["ControlMaster=yes", "ControlPersist=600", "BatchMode=yes"] { XCTAssertTrue(open.contains(flag), flag) }
+        XCTAssertEqual(Array(open.suffix(4)), ["-f", "-N", "--", "192.168.1.113"])
+        XCTAssertTrue(open.contains("ClearAllForwardings=yes"))
     }
 }
