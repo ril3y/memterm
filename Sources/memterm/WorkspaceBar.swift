@@ -463,7 +463,7 @@ final class WorkspaceBarView: NSVisualEffectView {
         let hosts = app.memory?.store.hostEnrollments() ?? []
         let status = HostConnectCoordinator.shared.status
         return [position.axis == .vertical ? "v" : "h"]
-            + hosts.map { "\($0.id):\($0.label):\(String(describing: status[$0.id]))" }
+            + hosts.map { "\($0.id):\($0.label):\(String(describing: status[$0.id])):\(HostConnectCoordinator.shared.reports[$0.id]?.headline ?? "")" }
             + workspaces.map { "\($0.id)@\($0.hostEnrollmentId ?? "")" }
     }
 
@@ -1343,8 +1343,17 @@ final class HostSectionHeader: NSView {
             views.append(dot)
             toolTip = status == .connected ? "Connected. Click to show its sessions."
                 : status == .connecting ? "Connecting…" : "Click to connect and reopen its sessions"
+            if let headline = HostConnectCoordinator.shared.reports[enrollment.id]?.headline {
+                toolTip = (toolTip ?? "") + "\n⚠ " + headline
+            }
         }
         views.append(label)
+        if let enrollment, HostConnectCoordinator.shared.reports[enrollment.id]?.headline != nil {
+            let warn = NSTextField(labelWithString: "⚠")
+            warn.font = .systemFont(ofSize: 10)
+            warn.textColor = .systemOrange
+            views.append(warn)
+        }
         let stack = NSStackView(views: views)
         stack.spacing = 5
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 2, bottom: 2, right: 2)
@@ -1370,6 +1379,7 @@ final class HostSectionHeader: NSView {
         let menu = NSMenu()
         menu.addItem(withTitle: "Connect", action: #selector(connect), keyEquivalent: "").target = self
         menu.addItem(withTitle: "New Workspace on This Host", action: #selector(newWorkspace), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Storage Report…", action: #selector(storage), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Remove Host…", action: #selector(remove), keyEquivalent: "").target = self
         return menu
@@ -1378,4 +1388,5 @@ final class HostSectionHeader: NSView {
     @objc private func connect() { if let enrollment { app?.connectHost(enrollment) } }
     @objc private func newWorkspace() { if let enrollment { app?.newWorkspace(onHost: enrollment) } }
     @objc private func remove() { if let enrollment { app?.removeHost(enrollment) } }
+    @objc private func storage() { if let enrollment { app?.showStorageReport(enrollment) } }
 }

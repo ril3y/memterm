@@ -217,6 +217,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         // Hosts sidebar: a host's connection state redraws the bar.
         HostConnectCoordinator.shared.onChange = { [weak self] in self?.refreshWorkspaceChips() }
         HostConnectCoordinator.shared.startRefreshing(self)
+        HostConnectCoordinator.shared.onConnected = { [weak self] id in self?.checkHostStorage(id) }
 
         // FR-24: one restore pipeline, exercised on every normal launch.
         let engine = MemoryEngine(app: self, config: config)

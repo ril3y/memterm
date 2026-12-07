@@ -985,10 +985,13 @@ final class ReplyBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var bytes = Data()
     private(set) var overflowed = false
+    private let limit: Int
+
+    init(limit: Int = 4096) { self.limit = limit }
 
     func append(_ chunk: Data) {
         lock.lock(); defer { lock.unlock() }
-        if bytes.count + chunk.count > 4096 { overflowed = true; return }
+        if bytes.count + chunk.count > limit { overflowed = true; return }
         bytes.append(chunk)
     }
 

@@ -201,6 +201,18 @@ public struct HostConnection: Equatable, Sendable {
     }
 
 
+    /// Runs the shipped helper in place on the host (read-only operations;
+    /// nothing is installed): the login shell runs `sh -c <helper>`, and the
+    /// request arrives on stdin.
+    public static func inlineHelperCommand() -> String {
+        "sh -c " + quote(HostHelperScript.source) + " memterm-helper"
+    }
+
+    public func inlineHelperArguments() -> [String] {
+        common + ["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false",
+                  "-T", "--", destination, Self.inlineHelperCommand()]
+    }
+
     /// Copies stdin to the host's store and prints the file's path there.
     /// Only ever rides an existing connection: never prompts, never dials.
     public func uploadArguments(fileName: String, size: Int) -> [String] {
