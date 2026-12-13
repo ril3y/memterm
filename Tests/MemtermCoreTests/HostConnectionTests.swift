@@ -174,6 +174,7 @@ final class HostConnectionTests: XCTestCase {
     /// `drive` runs while it waits (e.g. dropping a wake file); `input` is
     /// what arrives on its stdin (EOF after it).
     private func runWrapper(waitFirst: Bool, sshExits: [Int32], input: String, holdInput: Double = 0,
+                            remoteCommand: String? = nil,
                             drive: ((URL) throws -> Void)? = nil) throws -> (output: String, status: Int32, log: String, paths: [String]) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-wrap-\(UUID().uuidString)")
         let wake = dir.appendingPathComponent("wake")
@@ -189,6 +190,7 @@ final class HostConnectionTests: XCTestCase {
         n=$(cat '\(counter)' 2>/dev/null || echo 0); echo $((n + 1)) > '\(counter)'
         case "$*" in *ControlMaster=yes*) mkdir '\(dir.path)/dialing' 2>/dev/null || echo OVERLAP >> '\(log)'; sleep ${DIAL_SECONDS:-0}; rmdir '\(dir.path)/dialing';; esac
         for a in "$@"; do case "$a" in ControlPath=*) echo "${a#ControlPath=}" >> '\(log).paths';; esac; done
+        seen=; tty=; for a in "$@"; do if [ -n "$seen" ]; then printf '%s\\n' "$a" >> '\(log).args'; fi; [ "$a" = "--" ] && seen=1; [ "$a" = "-t" ] && [ -z "$seen" ] && tty=1; done; [ -n "$tty" ] && echo TTY >> '\(log).args'
         case "$*" in *ControlMaster=no*) echo follower >> '\(log)';; *) echo leader >> '\(log)';; esac
         set -- \(codes); shift $n; echo "ssh-ran"; exit ${1:-0}
         """.write(toFile: fake, atomically: true, encoding: .utf8)
@@ -197,7 +199,8 @@ final class HostConnectionTests: XCTestCase {
         lastConnection = connection
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = connection.paneWrapperArguments(waitFirst: waitFirst, wakeDirectory: wake.path, sshPath: fake, lockCommand: Self.lockCommand)
+        process.arguments = connection.paneWrapperArguments(waitFirst: waitFirst, wakeDirectory: wake.path, sshPath: fake,
+                                                            lockCommand: Self.lockCommand, remoteCommand: remoteCommand)
         let stdin = Pipe(), stdout = Pipe()
         process.standardInput = stdin
         process.standardOutput = stdout
@@ -209,10 +212,25 @@ final class HostConnectionTests: XCTestCase {
         process.waitUntilExit()
         let ran = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
         let paths = ((try? String(contentsOfFile: log + ".paths", encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        lastArgs = (try? String(contentsOfFile: log + ".args", encoding: .utf8)) ?? ""
         return (String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), process.terminationStatus, ran, paths)
     }
 
     private var lastConnection: HostConnection?
+    /// What the last run's ssh got after `--` (one per line), then "TTY" if
+    /// it was asked for a terminal.
+    private var lastArgs = ""
+
+    /// Session keeper: the pane's ssh asks for a terminal and runs exactly
+    /// the keeper's attach command on the host (byte for byte, through every
+    /// layer of quoting), as the one who logs in and as a joiner.
+    func testTheKeeperAttachCommandReachesSshIntact() throws {
+        let command = HostHolder.attachCommand(id: "8AD6ADF0-1A2B", cwd: "/srv/it's here", replay: 32768)!
+        _ = try runWrapper(waitFirst: false, sshExits: [0], input: "", remoteCommand: command)
+        XCTAssertEqual(lastArgs, "192.168.1.113\n" + command + "\nTTY\n")
+        _ = try runWrapper(waitFirst: false, sshExits: [0], input: "")
+        XCTAssertEqual(lastArgs, "192.168.1.113\n", "no keeper: a plain login shell, no forced terminal")
+    }
 
     /// Waits until the wrapper has published a waiting attempt; returns its id.
     private func waitingAttempt(_ wake: URL) throws -> String {

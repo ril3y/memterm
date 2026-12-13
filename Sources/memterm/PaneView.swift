@@ -58,6 +58,12 @@ class PaneView: LocalProcessTerminalView {
     var shellPath: String?
     /// Set on a Hosts pane: the host's shared SSH connection (2026-12-07).
     var hostConnection: HostConnection?
+    /// The agent this Hosts pane runs on its host, as journaled.
+    var hostAgentMemory: HostAgentMemory?
+    /// A restored Hosts pane's resume command, armed for ⌘R once connected.
+    var hostResumeOffer: String?
+    /// The resume command it armed, while ⌘R hasn't typed it.
+    var hostArmedOffer: String?
     /// The host this pane belongs to, kept even when its connection couldn't
     /// be set up this launch, so a save never drops the pane's mapping.
     var hostSlotEnrollmentId: String?

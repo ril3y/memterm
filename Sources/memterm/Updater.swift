@@ -9,15 +9,29 @@ import Sparkle
 // must never touch the network — both stay updater-less.
 final class UpdaterHost {
     let controller: SPUStandardUpdaterController
+    private let delegate: UpdaterDelegate
 
     static var isSupported: Bool {
         guard !ProbeSupport.isUIProbe, !ProbeSupport.isSmoke else { return false }
         return Bundle.main.infoDictionary?["SUFeedURL"] != nil
     }
 
-    init() {
+    init(app: MemtermAppDelegate) {
+        delegate = UpdaterDelegate(app: app)
         controller = SPUStandardUpdaterController(startingUpdater: true,
-                                                  updaterDelegate: nil,
+                                                  updaterDelegate: delegate,
                                                   userDriverDelegate: nil)
+    }
+}
+
+/// Founder ask 2026-12-08: an update first takes a snapshot of everything
+/// (the journal flushed, then a copy of the database), and the first launch
+/// of the new version offers to restore all active sessions.
+final class UpdaterDelegate: NSObject, SPUUpdaterDelegate {
+    weak var app: MemtermAppDelegate?
+    init(app: MemtermAppDelegate) { self.app = app }
+
+    func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        MainActor.assumeIsolated { app?.snapshotBeforeUpdate(to: item.displayVersionString) }
     }
 }

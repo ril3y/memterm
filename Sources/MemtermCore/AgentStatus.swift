@@ -10,7 +10,9 @@ import Foundation
 
 /// A coding agent memterm recognizes by its foreground process.
 public enum AgentKind: String, CaseIterable, Sendable {
-    case claude, codex, gemini
+    /// hermes: Hermes Agent, recognized on hosts by its screen only (no
+    /// local adapter or status rules yet: it lists as idle).
+    case claude, codex, gemini, hermes
 
     /// The agent behind a journaled adapter name, if that adapter is an agent.
     public init?(adapterName: String) {
@@ -22,6 +24,7 @@ public enum AgentKind: String, CaseIterable, Sendable {
         case .claude: return "Claude Code"
         case .codex: return "Codex"
         case .gemini: return "Gemini"
+        case .hermes: return "Hermes"
         }
     }
 }

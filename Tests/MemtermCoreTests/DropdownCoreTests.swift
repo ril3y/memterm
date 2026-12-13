@@ -189,6 +189,17 @@ final class WindowRoleJournalTests: XCTestCase {
         XCTAssertTrue(restored[1].isDropdown)
     }
 
+    /// Open in New Window (founder ask 2026-12-08): a workspace in its own
+    /// window comes back in its own window after a relaunch, and the legacy
+    /// panel merge never folds it away.
+    func testOwnWindowRoleRoundTrips() {
+        let store = StateStore(url: dbURL)
+        store.saveTopology([window("main", role: nil), window("own", role: WindowRestore.ownWindowRole)])
+        let restored = store.loadState(workspaceId: StateStore.defaultWorkspaceId)
+        XCTAssertEqual(restored.map(\.isOwnWindow), [false, true])
+        XCTAssertEqual(WindowRestore.mergingLegacyPanels(restored).map(\.isOwnWindow), [false, true])
+    }
+
     /// A v6 database (no role column) opens, migrates in place, and reads
     /// its old windows as normal ones.
     func testPreRoleDatabaseMigrates() {

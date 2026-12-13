@@ -280,6 +280,7 @@ final class WorkspaceBarView: NSVisualEffectView {
             return
         }
         pendingUpdate = nil
+        mtdrag("rebuild")
         for view in stack.arrangedSubviews {
             stack.removeArrangedSubview(view)
             view.removeFromSuperview()
@@ -516,7 +517,10 @@ final class WorkspaceBarView: NSVisualEffectView {
             chipDragParticipants = chipViews.filter { !$0.isHidden && $0.sectionKey == chip.sectionKey }.map(\.workspaceId)
         }
         let visible = chipViews.filter { !$0.isHidden && $0.sectionKey == chip.sectionKey }
-        guard let from = visible.firstIndex(of: chip) else { return }
+        guard let from = visible.firstIndex(of: chip) else {
+            mtdrag("dragChip: chip not among visible \(visible.count)")
+            return
+        }
         let point = stack.convert(windowPoint, from: nil)
         let vertical = position.axis == .vertical
         // Down the sidebar y decreases (unflipped), so negate it to keep
@@ -525,6 +529,7 @@ final class WorkspaceBarView: NSVisualEffectView {
         let to = WorkspaceReorder.targetIndex(midpoints: visible.map { along($0.frame) },
                                               pointer: vertical ? -Double(point.y) : Double(point.x),
                                               dragged: from)
+        mtdrag("dragChip from=\(from) to=\(to) visible=\(visible.count) pointer=\(point) mids=\(visible.map { Int($0.frame.midY) })")
         guard to != from, visible.indices.contains(to) else { return }
         let anchor = visible[to]
         stack.removeArrangedSubview(chip)
@@ -538,6 +543,7 @@ final class WorkspaceBarView: NSVisualEffectView {
         guard let participants = chipDragParticipants.map(Set.init) else { return }
         chipDragParticipants = nil
         let order = chipViews.map(\.workspaceId).filter(participants.contains)
+        mtdrag("end order=\(order.map { $0.prefix(6) })")
         // A refresh that waited holds the old order; the reorder below
         // refreshes every bar with the new one, which supersedes it.
         pendingUpdate = nil
@@ -1146,16 +1152,21 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
         // reorders instead.
         pressPoint = event.locationInWindow
         dragging = false
+        mtdrag("down \(workspaceId.prefix(6)) section=\(sectionKey.prefix(6)) bar=\(bar != nil)")
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let start = pressPoint, editor == nil else { return }
+        guard let start = pressPoint, editor == nil else {
+            mtdrag("dragged ignored press=\(pressPoint != nil) editor=\(editor != nil)")
+            return
+        }
         let point = event.locationInWindow
         if !dragging, hypot(point.x - start.x, point.y - start.y) > 4 { dragging = true }
         if dragging { bar?.dragChip(self, toWindowPoint: point) }
     }
 
     override func mouseUp(with event: NSEvent) {
+        mtdrag("up press=\(pressPoint != nil) dragging=\(dragging)")
         guard pressPoint != nil else { return }
         pressPoint = nil
         if dragging {
@@ -1378,7 +1389,9 @@ final class HostSectionHeader: NSView {
         guard enrollment != nil else { return nil }
         let menu = NSMenu()
         menu.addItem(withTitle: "Connect", action: #selector(connect), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Restore Sessions", action: #selector(restoreSessions), keyEquivalent: "").target = self
         menu.addItem(withTitle: "New Workspace on This Host", action: #selector(newWorkspace), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Open in New Window", action: #selector(openInNewWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Storage Report…", action: #selector(storage), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Remove Host…", action: #selector(remove), keyEquivalent: "").target = self
@@ -1386,7 +1399,15 @@ final class HostSectionHeader: NSView {
     }
 
     @objc private func connect() { if let enrollment { app?.connectHost(enrollment) } }
+    @objc private func openInNewWindow() { if let enrollment { app?.openHostInNewWindow(enrollment) } }
+    @objc private func restoreSessions() { if let enrollment { app?.restoreHostSessions(enrollment) } }
     @objc private func newWorkspace() { if let enrollment { app?.newWorkspace(onHost: enrollment) } }
     @objc private func remove() { if let enrollment { app?.removeHost(enrollment) } }
     @objc private func storage() { if let enrollment { app?.showStorageReport(enrollment) } }
+}
+
+
+/// TEMPORARY (founder drag bug 2026-12-07): remove once found.
+func mtdrag(_ message: String) {
+    FileHandle.standardError.write(Data("mtdrag \(Date().timeIntervalSince1970) \(message)\n".utf8))
 }

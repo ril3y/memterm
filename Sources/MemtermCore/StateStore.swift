@@ -211,6 +211,10 @@ public struct WindowRestore {
 
     public static let dropdownRole = "dropdown"
     public var isDropdown: Bool { role == Self.dropdownRole }
+    /// A workspace opened in its own window (founder ask 2026-12-08): it
+    /// stays on screen beside the main window and switching leaves it alone.
+    public static let ownWindowRole = "own-window"
+    public var isOwnWindow: Bool { role == Self.ownWindowRole }
 
     /// Spec 2026-10-02 §7 (one-way journal migration): the drop-down is a
     /// presentation mode of the one window now, so restore never builds a
@@ -609,6 +613,9 @@ public final class StateStore {
                                                         PRIMARY KEY (enrollment_id, host_workspace_id));
         CREATE TABLE IF NOT EXISTS host_pane_slots (pane_id TEXT PRIMARY KEY, enrollment_id TEXT,
                                                     host_workspace_id TEXT, slot_id TEXT);
+        CREATE TABLE IF NOT EXISTS host_pane_agents (pane_id TEXT PRIMARY KEY, agent TEXT);
+        CREATE TABLE IF NOT EXISTS host_closed_sessions (session_id TEXT PRIMARY KEY, enrollment_id TEXT,
+                                                         closed_at INTEGER);
         """)
         // v9 → v10 (Hosts sidebar, 2026-12-07): each workspace belongs to
         // this Mac (NULL) or one enrolled host.
@@ -796,7 +803,7 @@ public final class StateStore {
                 ok = run("DELETE FROM windows WHERE workspace_id = ?", [.text(id)]) == SQLITE_OK && ok
                 ok = run("DELETE FROM tab_groups WHERE workspace_id = ?", [.text(id)]) == SQLITE_OK && ok
                 ok = run("DELETE FROM workspaces WHERE id = ?", [.text(id)]) == SQLITE_OK && ok
-                ok = run(Self.pruneHostPaneSlotsSQL) == SQLITE_OK && ok
+                ok = pruneHostPanes() && ok
                 // FR-57 on this Mac: its cached/pending host copy goes too, and
                 // a marker stops it being re-imported automatically.
                 ok = run(Self.forgetHostSyncSQL(where: "local_workspace_id = ?"), [.text(id)]) == SQLITE_OK && ok
@@ -974,7 +981,7 @@ public final class StateStore {
             let paneBinds = paneIds.map { Bind.text($0) }
             ok = run("DELETE FROM pane_snapshot WHERE pane_id IN (\(paneMarks))", paneBinds) == SQLITE_OK && ok
             ok = run("DELETE FROM panes WHERE id IN (\(paneMarks))", paneBinds) == SQLITE_OK && ok
-            ok = run(Self.pruneHostPaneSlotsSQL) == SQLITE_OK && ok
+            ok = pruneHostPanes() && ok
             if !alsoDeleteTabs.isEmpty {
                 let tabMarks = Array(repeating: "?", count: alsoDeleteTabs.count).joined(separator: ",")
                 let tabBinds = alsoDeleteTabs.map { Bind.text($0) }
@@ -1182,7 +1189,7 @@ public final class StateStore {
                 var ok = true
                 ok = run("DELETE FROM pane_snapshot WHERE pane_id IN (\(marks))", binds) == SQLITE_OK && ok
                 ok = run("DELETE FROM panes WHERE id IN (\(marks))", binds) == SQLITE_OK && ok
-                ok = run(Self.pruneHostPaneSlotsSQL) == SQLITE_OK && ok
+                ok = pruneHostPanes() && ok
                 return ok
             }
             if committed {
@@ -1226,7 +1233,7 @@ public final class StateStore {
                 // A window row whose tabs are all gone describes nothing.
                 ok = run("DELETE FROM windows WHERE id NOT IN (SELECT DISTINCT window_id FROM tabs)") == SQLITE_OK && ok
                 ok = run(Self.deleteEmptyTabGroupsSQL) == SQLITE_OK && ok
-                ok = run(Self.pruneHostPaneSlotsSQL) == SQLITE_OK && ok
+                ok = pruneHostPanes() && ok
                 return ok
             }
             if committed {
@@ -1477,7 +1484,7 @@ public final class StateStore {
                         ok = run(sql, hostSyncBinds(row, now: now) + scope.sorted().map { Bind.text($0) }) == SQLITE_OK && ok
                     }
                 }
-                ok = run(Self.pruneHostPaneSlotsSQL) == SQLITE_OK && ok
+                ok = pruneHostPanes() && ok
                 if let fail = Self.probeFailHostTopologyWrite, fail { ok = false }
                 return ok
             }
@@ -1559,6 +1566,13 @@ public final class StateStore {
     /// A slot mapping whose local pane row is gone (forgotten, archived,
     /// workspace forgotten) describes nothing.
     static let pruneHostPaneSlotsSQL = "DELETE FROM host_pane_slots WHERE pane_id NOT IN (SELECT id FROM panes)"
+
+    /// Slots of panes that are gone, then remembered agents of panes that are
+    /// no longer Hosts panes (run on the writer queue, inside a transaction).
+    private func pruneHostPanes() -> Bool {
+        run(Self.pruneHostPaneSlotsSQL) == SQLITE_OK
+            && run("DELETE FROM host_pane_agents WHERE pane_id NOT IN (SELECT pane_id FROM host_pane_slots)") == SQLITE_OK
+    }
 
     public func upsertHostEnrollment(_ row: HostEnrollmentRow) {
         let now = Int(Date().timeIntervalSince1970)
@@ -1742,6 +1756,67 @@ public final class StateStore {
         }
     }
 
+    /// The agent a Hosts pane was last seen running on its host (an
+    /// AgentKind raw value), so a relaunch can offer to resume it. Kept apart
+    /// from the slot row, which every topology capture rewrites.
+    public func setHostPaneAgent(paneId: String, agent: String?) {
+        writer.async { [self] in
+            if let agent {
+                run("INSERT OR REPLACE INTO host_pane_agents (pane_id, agent) VALUES (?, ?)", [.text(paneId), .text(agent)])
+            } else {
+                run("DELETE FROM host_pane_agents WHERE pane_id = ?", [.text(paneId)])
+            }
+        }
+    }
+
+    /// Hosts session keeper: a Hosts pane the person closed. Its session on
+    /// the host is ended over the connection; until that is confirmed it
+    /// stays listed here, so it is ended on the next connect and never
+    /// brought back as a "found" session.
+    public func markHostSessionClosed(_ sessionId: String, enrollmentId: String) {
+        writer.async { [self] in
+            run("INSERT OR REPLACE INTO host_closed_sessions (session_id, enrollment_id, closed_at) VALUES (?, ?, ?)",
+                [.text(sessionId), .text(enrollmentId), .int(Int(Date().timeIntervalSince1970))])
+        }
+    }
+
+    public func clearHostSessionClosed(_ sessionId: String) {
+        writer.async { [self] in
+            run("DELETE FROM host_closed_sessions WHERE session_id = ?", [.text(sessionId)])
+        }
+    }
+
+    public func closedHostSessions(enrollmentId: String) -> [String] {
+        writer.sync {
+            var ids: [String] = []
+            query("SELECT session_id FROM host_closed_sessions WHERE enrollment_id = ?", [.text(enrollmentId)]) { stmt in
+                if let id = column(stmt, 0) { ids.append(id) }
+            }
+            return ids
+        }
+    }
+
+    /// Every journaled pane id, in any workspace (parked included).
+    public func allPaneIds() -> Set<String> {
+        writer.sync {
+            var ids = Set<String>()
+            query("SELECT id FROM panes", []) { stmt in
+                if let id = column(stmt, 0) { ids.insert(id) }
+            }
+            return ids
+        }
+    }
+
+    public func hostPaneAgent(paneId: String) -> String? {
+        writer.sync {
+            var agent: String?
+            query("SELECT agent FROM host_pane_agents WHERE pane_id = ?", [.text(paneId)]) { stmt in
+                agent = column(stmt, 0)
+            }
+            return agent
+        }
+    }
+
     public func hostPaneSlot(paneId: String) -> HostPaneSlotRow? {
         writer.sync {
             var found: HostPaneSlotRow?
@@ -1877,6 +1952,13 @@ public final class StateStore {
     /// Blocks until every queued write has committed (quit/poweroff flush).
     public func barrier() {
         writer.sync {}
+    }
+
+    /// A consistent copy of the whole database at `path` (VACUUM INTO),
+    /// after every queued write. False if SQLite refused.
+    @discardableResult
+    public func backup(to path: String) -> Bool {
+        writer.sync { run("VACUUM INTO ?", [.text(path)]) == SQLITE_OK }
     }
 
     // MARK: SQLite plumbing

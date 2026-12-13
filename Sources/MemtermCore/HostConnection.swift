@@ -201,16 +201,21 @@ public struct HostConnection: Equatable, Sendable {
     /// the person's Return (as the one who logs in) or on a one-use wake
     /// request for exactly that attempt (`requestWake`), which says whether
     /// it logs in or joins. Nothing is ever typed into the terminal to wake it.
+    /// `remoteCommand` (the session keeper's attach, HostHolder): what the
+    /// pane runs on the host instead of a bare login shell, on a terminal
+    /// (`-t`). The connection check never carries it.
     public func paneWrapperArguments(waitFirst: Bool, wakeDirectory: String,
-                                     sshPath: String = "/usr/bin/ssh", lockCommand: [String]) -> [String] {
+                                     sshPath: String = "/usr/bin/ssh", lockCommand: [String],
+                                     remoteCommand: String? = nil) -> [String] {
         // The socket is chosen per attempt: "$p" is the generation in use.
         let ssh = ([sshPath] + base).map(Self.quote).joined(separator: " ") + #" -o "ControlPath=$p""#
         let dest = "-- " + Self.quote(destination)
         let check = "\(ssh) -O check \(dest) >/dev/null 2>&1"
+        let session = remoteCommand.map { "-t " + dest + " " + Self.quote($0) } ?? dest
         // Only a freshly made generation ever dials (ControlMaster=yes on a
         // path nothing has used); joining is always mux-only.
-        let leader = "\(ssh) -o ControlMaster=yes -o ControlPersist=600 \(dest)"
-        let follower = "\(ssh) -o ControlMaster=no -o ProxyCommand=/usr/bin/false \(dest)"
+        let leader = "\(ssh) -o ControlMaster=yes -o ControlPersist=600 \(session)"
+        let follower = "\(ssh) -o ControlMaster=no -o ProxyCommand=/usr/bin/false \(session)"
         let electedBody = [
             // Nothing happens before the supervisor's "go" on descriptor 3
             // (sent only once this attempt is recorded); end of file: stop.
@@ -316,6 +321,13 @@ public struct HostConnection: Equatable, Sendable {
     public func inlineHelperArguments(_ generation: Generation) -> [String] {
         common(generation) + ["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false",
                   "-T", "--", destination, Self.inlineHelperCommand()]
+    }
+
+    /// One session keeper request (HostHolder list/kill) on that
+    /// generation: never prompts, never dials.
+    public func holderArguments(_ generation: Generation, command: String) -> [String] {
+        common(generation) + ["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false",
+                  "-T", "--", destination, command]
     }
 
     /// Copies stdin to the host's store and prints the file's path there.

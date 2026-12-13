@@ -36,6 +36,10 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
     /// The workspace this host's tabs belong to (all tabs of a host share
     /// one workspace — ⌘T inherits, moveTab re-homes across hosts).
     var workspaceId: String? { tabs.first?.workspaceId }
+    /// Its workspace opened in its own window (Open in New Window): on
+    /// screen beside the main window; workspace switching passes it by, and
+    /// closing it puts the workspace back in the main window's switcher.
+    var ownWindow = false
 
     // -- Chrome --
     private let chromeStack = NSStackView()
@@ -908,6 +912,10 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
     /// closes (quit, park, switch, emptied hosts) call close(), which never
     /// comes here — nor does the confirmed close below.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if ownWindow, !app.isTerminating {
+            app.returnToMainWindow(self)
+            return false
+        }
         guard WindowCloseConfirm.shouldAsk(tabCount: tabs.count, confirmCloseTab: app.config.confirmCloseTab,
                                            terminating: app.isTerminating, switching: app.isSwitchingWorkspaces)
         else { return true }
@@ -952,6 +960,7 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         // the same discrimination the old per-tab windowWillClose applied.
         for tab in remaining {
             if tab.host === self { tab.host = nil }
+            tab.closingWithWindow = true
             tab.teardown(userInitiated: tab.inferUserInitiatedClose())
         }
         app.hostClosed(self)
@@ -1016,6 +1025,10 @@ final class HostWindow: NSWindow {
     /// FR-67: Esc clears the tab strip's multi-selection when there is one;
     /// otherwise it reaches the terminal as always.
     override func sendEvent(_ event: NSEvent) {
+        if [.leftMouseDown, .leftMouseDragged, .leftMouseUp].contains(event.type) {
+            let hit = contentView?.superview?.hitTest(event.locationInWindow)
+            mtdrag("window \(event.type == .leftMouseDown ? "down" : event.type == .leftMouseUp ? "up" : "dragged") at=\(event.locationInWindow) hit=\(hit.map { String(describing: type(of: $0)) } ?? "nil") key=\(isKeyWindow)")
+        }
         if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil,
            let host = windowController as? WindowHostController, host.tabStrip.hasSelection {
             host.tabStrip.clearSelection()

@@ -84,6 +84,7 @@ public enum AgentRules {
         case .claude: return claude
         case .codex: return codex
         case .gemini: return gemini
+        case .hermes: return hermes
         }
     }
 
@@ -301,6 +302,20 @@ public enum AgentRules {
                               G(regex: [#"(?:^| )[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: |$)"#]),
                               G(contains: ["Action Required"]),
                           ])),
+    ]
+
+    // MARK: hermes (memterm's own, 2026-12-07; no herdr manifest)
+
+    /// Only what has been observed (zeus, 2026-12-07): the status line under
+    /// the prompt box when idle, the redirect hint while a turn runs. No
+    /// blocked rule yet.
+    static let hermes: [AgentRule] = [
+        AgentRule(id: "turn_running", state: .working, priority: 200,
+                  region: .bottomNonEmptyLines(6),
+                  gate: G(contains: ["type to redirect this turn"])),
+        AgentRule(id: "status_line_idle", state: .idle, priority: 100,
+                  region: .bottomNonEmptyLines(3), visibleIdle: true,
+                  gate: G(contains: ["/ commands · @ files"])),
     ]
 
     // MARK: gemini.toml 2026.06.10.1

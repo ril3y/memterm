@@ -310,3 +310,26 @@ final class WorkspaceStoreTests: XCTestCase {
             .tabs[0].panes["dp"]?.cwd, "/tmp")
     }
 }
+
+extension WorkspaceStoreTests {
+    /// A Hosts pane's remembered agent survives topology captures (which
+    /// rewrite its slot) and goes when the pane stops being a Hosts pane.
+    func testHostsPaneAgentSurvivesCapturesAndGoesWithTheSlot() {
+        let store = StateStore(url: dbURL)
+        store.upsertHostEnrollment(HostEnrollmentRow(id: "E1", label: "zeus", user: "", hostname: "zeus", port: 22,
+                                                     sshAlias: nil, storeRoot: "~/.memterm", storeId: nil,
+                                                     reconnectPaused: false))
+        let pane = [snap(windowId: "w", tabId: "t", paneId: "p1", cwd: "/tmp", workspaceId: StateStore.defaultWorkspaceId)]
+        let slot = HostPaneSlotRow(paneId: "p1", enrollmentId: "E1", hostWorkspaceId: "", slotId: "p1")
+        store.saveTopology(pane, groups: [], forWorkspaces: nil, hosts: HostTopologyUpdate(slots: [slot], syncRows: []))
+        store.setHostPaneAgent(paneId: "p1", agent: "hermes")
+        XCTAssertEqual(store.hostPaneAgent(paneId: "p1"), "hermes")
+        store.saveTopology(pane, groups: [], forWorkspaces: nil, hosts: HostTopologyUpdate(slots: [slot], syncRows: []))
+        XCTAssertEqual(store.hostPaneAgent(paneId: "p1"), "hermes", "a capture rewrites the slot, not the agent")
+        store.setHostPaneAgent(paneId: "p1", agent: nil)
+        XCTAssertNil(store.hostPaneAgent(paneId: "p1"))
+        store.setHostPaneAgent(paneId: "p1", agent: "codex")
+        store.saveTopology(pane, groups: [], forWorkspaces: nil, hosts: HostTopologyUpdate(slots: [], syncRows: []))
+        XCTAssertNil(store.hostPaneAgent(paneId: "p1"), "no longer a Hosts pane")
+    }
+}

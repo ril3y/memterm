@@ -170,7 +170,7 @@ final class MemoryEngine {
             let f = group.restingFrame ?? firstWindow.frame
             let frame = "\(Int(f.origin.x)),\(Int(f.origin.y)),\(Int(f.width)),\(Int(f.height))"
             return WindowSnap(id: tabs[0].id, frame: frame, focusedTab: group.focusedTabId,
-                              tabs: tabs, workspaceId: group.members[0].workspaceId)
+                              tabs: tabs, workspaceId: group.members[0].workspaceId, role: group.role)
         }
     }
 
@@ -234,6 +234,7 @@ final class MemoryEngine {
               ProcessInspector.startTime(of: pid) == procStart else {
             journalSnapshot(pane, decision: pane.restoredCarry.snapshotDecision(liveAdapter: nil),
                             live: nil)
+            if pane.hostConnection != nil { mtdrag("hostagent pane=\(pane.paneId.prefix(6)) no foreground process (waiting to connect)") }
             pane.setHostsOffer(nil)
             pane.lastClaudeSessionId = nil
             pane.agentKind = nil
@@ -256,6 +257,44 @@ final class MemoryEngine {
                             live: (exe, argv, pid, procStart, "", [:]))
             pane.lastClaudeSessionId = nil
             pane.agentKind = nil
+        }
+        // An agent on a host (Hosts tab or plain ssh): the local process is
+        // ssh, so recognize it from its title and on-screen UI instead.
+        if pane.agentKind == nil,
+           pane.hostConnection != nil || (exe as NSString).lastPathComponent == "ssh" {
+            pane.agentKind = RemoteAgentGuess.kind(title: pane.paneTitle, screen: pane.liveScreenText())
+        }
+        if pane.hostConnection != nil {
+            trackHostAgent(pane)
+            app.syncHostSessionsIfNeeded(pane)
+        }
+    }
+
+    /// Hosts panes remember which agent they ran (founder bug 2026-12-07: a
+    /// relaunch reconnected to the host but left the agent behind), and a
+    /// restored one arms ⌘R with its resume command once it is connected and
+    /// back at a shell. Typed, never run.
+    private func trackHostAgent(_ pane: PaneView) {
+        let connected = pane.hostSession() != nil
+        var memory = pane.hostAgentMemory
+            ?? HostAgentMemory(recorded: store.hostPaneAgent(paneId: pane.paneId).flatMap(AgentKind.init(rawValue:)))
+        // While a resume offer is outstanding, the shell prompt it waits at
+        // is not "the agent ended".
+        let offerOutstanding = pane.hostResumeOffer != nil
+            || (pane.hostArmedOffer != nil && pane.pendingResumeCommand == pane.hostArmedOffer)
+        let change = memory.observe(seen: pane.agentKind, connected: connected && !offerOutstanding)
+        mtdrag("hostagent pane=\(pane.paneId.prefix(6)) connected=\(connected) seen=\(pane.agentKind?.rawValue ?? "-") recorded=\(memory.recorded?.rawValue ?? "-") offer=\(pane.hostResumeOffer ?? "-") armed=\(pane.pendingResumeCommand ?? "-") change=\(change.map { "\($0)" } ?? "-")")
+        if case .record(let kind)? = change {
+            store.setHostPaneAgent(paneId: pane.paneId, agent: kind?.rawValue)
+        }
+        pane.hostAgentMemory = memory
+        guard let offer = pane.hostResumeOffer else { return }
+        if pane.agentKind != nil {
+            pane.hostResumeOffer = nil  // already running again
+        } else if connected, pane.pendingResumeCommand == nil {
+            pane.pendingResumeCommand = offer
+            pane.hostArmedOffer = offer
+            pane.hostResumeOffer = nil
         }
     }
 
@@ -394,7 +433,8 @@ final class MemoryEngine {
     /// timeline archive, live tables cleaned exactly as the old forget did.
     /// The closed tab still never restores; its bytes are now searchable
     /// instead of gone.
-    func archiveTab(tabId: String, panes: [PaneView], reason: SessionCloseReason) {
+    func archiveTab(tabId: String, panes: [PaneView], reason: SessionCloseReason, endingHostSessions: Bool = true) {
+        if endingHostSessions { app.endHostSessions(panes) }
         let openedAt = freezeScrollback(panes)
         store.archiveTabs([tabId], closeReason: reason, scrollbackDir: scrollbackDir,
                           historyDir: historyDir, archiveDir: archiveDir,
@@ -404,6 +444,7 @@ final class MemoryEngine {
 
     /// FR-56 (amended) for a pane closed inside a still-open tab.
     func archivePane(_ pane: PaneView, reason: SessionCloseReason) {
+        app.endHostSessions([pane])
         let openedAt = freezeScrollback([pane])
         store.archivePanes([pane.paneId], closeReason: reason,
                            scrollbackDir: scrollbackDir, historyDir: historyDir,

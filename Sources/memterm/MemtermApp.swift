@@ -60,6 +60,11 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     /// Workspaces with windows on screen this session; scopes topology saves
     /// so switched-away / parked workspaces' journal rows are never erased.
     var materializedWorkspaceIds: Set<String> = []
+    /// Hosts session keeper: the connection (generation) each host was last
+    /// synced on, so discovery runs once per connection.
+    var hostSessionSync: [String: String] = [:]
+    /// Hosts whose Restore Sessions runs on the next sync.
+    var hostRestoreRequested: Set<String> = []
     /// Sparkle self-update (packaged app only; nil in bare/automated runs).
     var updater: UpdaterHost?
     /// Quake-style drop-down terminal (Dropdown.swift).
@@ -165,7 +170,8 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
             groups.append(CaptureGroup(members: host.tabs,
                                        focusedTabId: host.selectedTab?.tabId
                                            ?? host.tabs[0].tabId,
-                                       restingFrame: host.restingFrame))
+                                       restingFrame: host.restingFrame,
+                                       role: host.ownWindow ? WindowRestore.ownWindowRole : nil))
         }
         // Safety net: a tab mid-re-homing (no host) still journals alone.
         for controller in controllers where !claimed.contains(ObjectIdentifier(controller)) {
@@ -257,6 +263,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
             restoreWindows(restored, workspaceId: activeWorkspaceId)
         }
         materializedWorkspaceIds.insert(activeWorkspaceId)
+        restoreOwnWindows()
         if controllers.isEmpty {
             openNewWindow()
         } else {
@@ -266,6 +273,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         engine.start()
         engine.scheduleTopologySave()
         agentStatus.start()
+        offerRestoreAfterUpdateIfNeeded()
 
         // ExtensionKit v0: build the Host and activate the compiled-in
         // extension list (empty until the Claude-browser stage).
@@ -284,7 +292,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
 
         // iTerm2-style self-update: scheduled checks against the GitHub
         // Releases appcast, packaged app only (see Updater.swift).
-        if UpdaterHost.isSupported { updater = UpdaterHost() }
+        if UpdaterHost.isSupported { updater = UpdaterHost(app: self) }
 
         // Quake-style drop-down: register the global hotkey per config.
         dropdown.applyConfig(config)
@@ -602,6 +610,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
             let frame = adoptFrame ?? parseFrame(win.frame)
             adoptFrame = nil
             let host = makeHost(frame: frame)
+            host.ownWindow = win.isOwnWindow
             for tab in win.tabs {
                 let controller = TerminalWindowController(app: self, workspaceId: workspaceId,
                                                           restoredTab: tab)
@@ -617,8 +626,8 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
             // Quake style on (spec §7): restored windows stay hidden;
             // dropdown.show() presents the workspace's one window as the
             // panel and keeps any other group a hidden holder.
-            guard !isDropdownMode, presenting else { continue }
-            if fadeInPending { host.window?.alphaValue = 0 }
+            guard !isDropdownMode, presenting || host.ownWindow else { continue }
+            if fadeInPending && !host.ownWindow { host.window?.alphaValue = 0 }
             host.showWindow(nil)
         }
         // FR-67: repair what the journal brought back (split or shared ids).
@@ -1159,6 +1168,13 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         refreshWorkspaceChips()
     }
 
+    /// Adds `controller` to the end of `host` without selecting it (a found
+    /// Hosts session).
+    func adoptBackgroundTab(_ controller: TerminalWindowController, into host: WindowHostController) {
+        controllers.append(controller)
+        host.attach(controller, select: false)
+    }
+
     /// Drops a tab whose pane moved elsewhere (Reopen's login tab): nothing
     /// to archive or close, it only leaves the strip.
     func discardEmptyTab(_ controller: TerminalWindowController) {
@@ -1212,4 +1228,5 @@ struct CaptureGroup {
     /// The host's frame as a normal window (WindowHostController
     /// .restingFrame): the journal never records drop-down panel geometry.
     var restingFrame: NSRect? = nil
+    var role: String? = nil
 }

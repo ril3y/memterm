@@ -51,6 +51,11 @@ extension MemtermAppDelegate {
         let panelWasDown = dropdown.isShowing
         let workspaces = engine.store.listWorkspaces()
         guard let target = workspaces.first(where: { $0.id == id }) else { return }
+        // In its own window: just bring that window forward.
+        if let own = hosts.first(where: { $0.ownWindow && $0.workspaceId == id }) {
+            own.focusWindow()
+            return
+        }
         guard id != activeWorkspaceId else {
             focusWindows(ofWorkspace: id)
             return
@@ -74,14 +79,14 @@ extension MemtermAppDelegate {
         // the incoming primary group into the window the user is looking at.
         // With quake style on that window IS the panel (spec §7), so a swap
         // keeps the panel and simply shows the other workspace's tabs in it.
-        var outgoing = hosts.filter { $0.workspaceId == outgoingId }
+        var outgoing = hosts.filter { $0.workspaceId == outgoingId && !$0.ownWindow }
         if let keyWindow = NSApp.keyWindow ?? NSApp.mainWindow
             ?? lastFocusedHost?.window,
            let keyIndex = outgoing.firstIndex(where: { $0.window === keyWindow }),
            keyIndex != 0 {
             outgoing.swapAt(0, keyIndex)
         }
-        let incoming = hosts.filter { $0.workspaceId == id }
+        let incoming = hosts.filter { $0.workspaceId == id && !$0.ownWindow }
         if !incoming.isEmpty {
             swapTabSets(incoming: incoming, outgoing: outgoing, fade: fade)
         } else if controllers.contains(where: { $0.workspaceId == id }) {
@@ -642,6 +647,13 @@ extension MemtermAppDelegate {
             add("Connect to \(enrollment.label)", #selector(connectHostItem(_:)), represented: host)
             menu.addItem(.separator())
         }
+        if !isDropdownMode {
+            if hosts.contains(where: { $0.ownWindow && $0.workspaceId == id }) {
+                add("Move Back to Main Window", #selector(returnWorkspaceToMainWindowItem(_:)), represented: id)
+            } else {
+                add("Open in New Window", #selector(openWorkspaceInNewWindowItem(_:)), represented: id)
+            }
+        }
         add("Rename", #selector(chipRenameWorkspaceItem(_:)), represented: id)
 
         let colorItem = NSMenuItem(title: "Color", action: nil, keyEquivalent: "")
@@ -995,6 +1007,90 @@ extension MemtermAppDelegate: NSMenuItemValidation {
             return isDropdownMode
         default:
             return true
+        }
+    }
+}
+
+// MARK: - Open in New Window (founder ask 2026-12-08)
+
+extension MemtermAppDelegate {
+    @objc func openWorkspaceInNewWindowItem(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { openWorkspaceInNewWindow(id) }
+    }
+
+    @objc func returnWorkspaceToMainWindowItem(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        for host in hosts where host.ownWindow && host.workspaceId == id { returnToMainWindow(host) }
+    }
+
+    /// A host's workspaces, each in its own window.
+    func openHostInNewWindow(_ enrollment: HostEnrollmentRow) {
+        let ids = (memory?.store.listWorkspaces() ?? [])
+            .filter { $0.hostEnrollmentId == enrollment.id && !$0.isParked }.map(\.id)
+        guard !ids.isEmpty else { NSSound.beep(); return }
+        for id in ids { openWorkspaceInNewWindow(id) }
+    }
+
+    /// Takes workspace `id`'s live sessions (nothing restarts) out of the
+    /// main window into a window of their own, kept on screen beside it.
+    func openWorkspaceInNewWindow(_ id: String) {
+        guard !isDropdownMode, let store = memory?.store,
+              let workspace = store.listWorkspaces().first(where: { $0.id == id }) else { return }
+        if let own = hosts.first(where: { $0.ownWindow && $0.workspaceId == id }) {
+            own.focusWindow()
+            return
+        }
+        let mainFrame = keyHost()?.restingFrame
+        if workspace.isParked { store.setWorkspaceParked(id, parked: false) }
+        // The main window moves on to another workspace first, so this one's
+        // tabs are free to leave it.
+        if id == activeWorkspaceId {
+            let others = store.listWorkspaces().filter { $0.id != id && !$0.isParked }
+            let next = workspaceMRU.first { mru in others.contains { $0.id == mru } } ?? others.first?.id
+            guard let next else {
+                NSSound.beep()   // the only workspace: nothing else to show in the main window
+                return
+            }
+            switchToWorkspace(next)
+        }
+        if !materializedWorkspaceIds.contains(id) { materializeHidden(id) }
+        if !hosts.contains(where: { $0.workspaceId == id }), controllers.contains(where: { $0.workspaceId == id }) {
+            // Live tabs with no window (mid re-homing): give them one.
+            let tabs = controllers.filter { $0.workspaceId == id && $0.host == nil }
+            let fresh = makeHost(frame: nil)
+            for tab in tabs { fresh.attach(tab, select: tab === tabs.first) }
+        }
+        var offset: CGFloat = 32
+        for host in hosts where host.workspaceId == id && !host.ownWindow {
+            host.ownWindow = true
+            if let mainFrame { host.window?.setFrame(mainFrame.offsetBy(dx: offset, dy: -offset), display: false) }
+            offset += 32
+            host.restoreGPUSurfaces()
+            host.window?.alphaValue = 1
+            host.showWindow(nil)
+            host.focusWindow()
+        }
+        memory?.scheduleTopologySave()
+        refreshWorkspaceChips()
+    }
+
+    /// Closing (or Move Back on) a workspace's own window: its tabs stay
+    /// live and the workspace goes back to the main window's switcher.
+    func returnToMainWindow(_ host: WindowHostController) {
+        host.ownWindow = false
+        if host.workspaceId != activeWorkspaceId { host.orderOutReleasingSurfaces() }
+        memory?.scheduleTopologySave()
+        refreshWorkspaceChips()
+    }
+
+    /// Launch: workspaces last open in their own windows come back that way.
+    func restoreOwnWindows() {
+        guard !isDropdownMode, let store = memory?.store else { return }
+        for workspace in store.listWorkspaces() where !workspace.isParked && workspace.id != activeWorkspaceId {
+            let stored = store.loadState(workspaceId: workspace.id)
+            guard stored.contains(where: \.isOwnWindow) else { continue }
+            restoreWindows(stored, workspaceId: workspace.id, presenting: false)
+            materializedWorkspaceIds.insert(workspace.id)
         }
     }
 }

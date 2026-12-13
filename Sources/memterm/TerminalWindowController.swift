@@ -92,7 +92,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     init(app: MemtermAppDelegate, workspaceId: String = StateStore.defaultWorkspaceId,
          restoredTab: TabRestore? = nil,
          initialCwd: String? = nil, initialSerial: SerialPaneView.Setup? = nil,
-         initialHost: HostConnection? = nil, adoptedPane: PaneView? = nil) {
+         initialHost: HostConnection? = nil, hostSessionId: String? = nil, adoptedPane: PaneView? = nil) {
         self.app = app
         self.workspaceId = workspaceId
         super.init()
@@ -116,7 +116,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             root = makeSerialPane(frame: contentFrame, setup: initialSerial,
                                   connectNow: true)
         } else if let initialHost {
-            root = makeHostPane(frame: contentFrame, connection: initialHost)
+            root = makeHostPane(frame: contentFrame, connection: initialHost, foundSession: hostSessionId)
         } else if let adoptedPane {
             // A live pane moving here from another tab (Reopen as a Hosts
             // tab's "Original SSH"): this tab takes over its wiring.
@@ -213,6 +213,11 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     /// Set just before close() when the ROOT pane's shell died on its own
     /// (processTerminated) so teardown archives with the honest close_reason.
     private var teardownCloseReason: SessionCloseReason?
+    /// Founder bug 2026-12-08: closing the whole window (red button) took
+    /// every Hosts session on it down with it, agents included. Only closing
+    /// a tab or pane ends a host session; a closed window leaves them running
+    /// on the host, and the next connect brings them back as found tabs.
+    var closingWithWindow = false
 
     /// Kills the tab's panes and (only for a user gesture) ARCHIVES its
     /// journal rows + scrollback bytes into the timeline (founder-amended
@@ -238,7 +243,8 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             // next debounced topology save runs — and its bytes must already
             // be safe in the archive.
             app.memory?.archiveTab(tabId: tabId, panes: panes,
-                                   reason: teardownCloseReason ?? .userClose)
+                                   reason: teardownCloseReason ?? .userClose,
+                                   endingHostSessions: !closingWithWindow)
         }
         app.memory?.scheduleTopologySave()
         // FR-59 corollary: never leave the app windowless while other
@@ -555,12 +561,24 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     /// The pane runs `sh` looping around `ssh` (HostConnection.paneWrapperArguments):
     /// a dropped link waits for Enter instead of closing the tab, and a pane
     /// restored at launch (`waitFirst`) connects only when Enter is pressed.
-    private func makeHostPane(frame: NSRect, connection: HostConnection, restoredId: String? = nil) -> PaneView {
+    /// `foundSession`: a session the host's keeper is already holding that
+    /// no tab here knows (HostHolder discovery); the pane takes its id and
+    /// attaches at once.
+    private func makeHostPane(frame: NSRect, connection: HostConnection, restoredId: String? = nil,
+                              foundSession: String? = nil) -> PaneView {
         let pane = constructPane(frame: frame)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if let foundSession { pane.paneId = foundSession }
         if let restoredId {
             pane.paneId = restoredId
             feedRestoredPreamble(into: pane, paneId: restoredId)
+            if let kind = app.memory?.store.hostPaneAgent(paneId: restoredId).flatMap(AgentKind.init(rawValue:)),
+               let command = RemoteAgentGuess.resumeCommand(for: kind) {
+                // The keeper normally still holds it; the offer is for a host
+                // that restarted (it is dropped once the agent is seen).
+                pane.hostResumeOffer = command
+                pane.feed(text: "\u{1b}[36mmemterm: was running \(kind.displayName) on \(connection.enrollment.label). If it isn't there once connected, press ⌘R to type: \(command)\u{1b}[0m\r\n")
+            }
         }
         pane.hostConnection = connection
         pane.hostSlotEnrollmentId = connection.enrollment.id
@@ -578,7 +596,13 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
                           args: connection.paneWrapperArguments(waitFirst: restoredId != nil,
                                                                 wakeDirectory: wake ?? "/nonexistent/memterm-wake",
                                                                 lockCommand: [Bundle.main.executablePath ?? CommandLine.arguments[0],
-                                                                              "--hosts-lock"]),
+                                                                              "--hosts-lock"],
+                                                                // A reattach after a restore shows a little of what it
+                                                                // missed (the journaled scrollback is above it); a found
+                                                                // session shows more.
+                                                                remoteCommand: HostHolder.attachCommand(
+                                                                    id: pane.paneId, cwd: nil,
+                                                                    replay: restoredId != nil ? 32 * 1024 : 512 * 1024)),
                           environment: nil, execName: "sh", currentDirectory: home)
         return pane
     }

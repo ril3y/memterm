@@ -110,6 +110,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 	<true/>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Programs you run in memterm (for example BLE and mesh radio tools) use Bluetooth through memterm.</string>
 	<key>SUFeedURL</key>
 	<string>$SPARKLE_FEED_URL</string>
 	<key>SUPublicEDKey</key>

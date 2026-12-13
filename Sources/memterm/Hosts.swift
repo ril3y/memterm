@@ -570,7 +570,7 @@ extension MemtermAppDelegate {
 
     /// Restores a saved workspace's tabs without showing it (its windows
     /// stay hidden, like any non-active workspace's).
-    private func materializeHidden(_ workspaceId: String) {
+    func materializeHidden(_ workspaceId: String) {
         guard let engine = memory else { return }
         let stored = engine.store.loadState(workspaceId: workspaceId)
         guard !stored.isEmpty else { return }
@@ -757,5 +757,257 @@ extension MemtermAppDelegate {
             alert.informativeText = "Not checked yet. Connect to \(enrollment.label) and memterm checks it."
         }
         alert.runModal()
+    }
+}
+
+// MARK: - Session keeper (founder decision 2026-12-07, after herdr)
+
+extension MemtermAppDelegate {
+    /// One keeper request (list/kill) over that generation: never prompts or
+    /// dials. nil unless ssh exited cleanly.
+    nonisolated static func runHolder(_ command: String, connection: HostConnection,
+                                      generation: HostConnection.Generation) -> Data? {
+        let outcome = BoundedProcess.run(executable: "/usr/bin/ssh",
+                                         arguments: connection.holderArguments(generation, command: command),
+                                         input: Data(), deadline: 15, outputLimit: 4 << 20)
+        return outcome.succeeded ? outcome.stdout : nil
+    }
+
+    /// Ends session `id` on the host. True once the keeper answered (whether
+    /// or not it still held it).
+    nonisolated static func endHostSession(_ id: String, connection: HostConnection,
+                                           generation: HostConnection.Generation) -> Bool {
+        guard let command = HostHolder.killCommand(id: id),
+              let data = runHolder(command, connection: connection, generation: generation),
+              let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return reply["ok"] as? Bool == true
+    }
+
+    /// Hosts panes the person closed: their sessions on the host end too.
+    /// Each is noted first, so one that can't be reached now is ended on the
+    /// next connect and is never brought back as found.
+    func endHostSessions(_ panes: [PaneView]) {
+        guard let store = memory?.store else { return }
+        for pane in panes {
+            guard let connection = pane.hostConnection, HostHolder.isSessionId(pane.paneId) else { continue }
+            let id = pane.paneId
+            store.markHostSessionClosed(id, enrollmentId: connection.enrollment.id)
+            Task.detached(priority: .utility) {
+                guard let generation = connection.currentGeneration(),
+                      Self.endHostSession(id, connection: connection, generation: generation) else { return }
+                await MainActor.run { store.clearHostSessionClosed(id) }
+            }
+        }
+    }
+
+    /// Once per connection (generation) of a host: end the sessions closed
+    /// while it was unreachable, then ask its keeper what it holds and open a
+    /// tab for each session no tab here knows (running agents included).
+    func syncHostSessionsIfNeeded(_ pane: PaneView) {
+        guard let connection = pane.hostConnection, let store = memory?.store,
+              let generation = pane.hostSession()?.generation else { return }
+        let hostId = connection.enrollment.id
+        let restore = hostRestoreRequested.remove(hostId) != nil
+        guard restore || hostSessionSync[hostId] != generation.id else { return }
+        hostSessionSync[hostId] = generation.id
+        let closed = store.closedHostSessions(enrollmentId: hostId)
+        Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .utility) { () -> ([String], [HostHolder.Session]?, RestoreReport?) in
+                let ended = closed.filter { Self.endHostSession($0, connection: connection, generation: generation) }
+                let report = restore ? Self.reviveHostAgents(connection: connection, generation: generation,
+                                                             skipping: Set(ended).union(closed)) : nil
+                let list = Self.runHolder(HostHolder.listCommand(), connection: connection, generation: generation)
+                return (ended, list.flatMap(HostHolder.parseList), report)
+            }.value
+            guard let self else { return }
+            for id in result.0 { store.clearHostSessionClosed(id) }
+            if let found = result.1 { self.openFoundHostSessions(found, connection: connection) }
+            if let report = result.2 { self.showRestoreReport(report, host: connection.enrollment.label) }
+        }
+    }
+
+    struct RestoreReport: Sendable {
+        var revived: [String] = []   // agents started again
+        var failed: [String] = []
+        var olderKeeper = false
+    }
+
+    /// Restore Sessions on a host's menu (founder decision 2026-12-08):
+    /// connect, start every agent the host's keeper remembers whose session
+    /// is gone or back at its prompt, and open a tab for every session no tab
+    /// here shows. The keeper runs only the resume command it recorded.
+    func restoreHostSessions(_ enrollment: HostEnrollmentRow) {
+        hostRestoreRequested.insert(enrollment.id)
+        let panes = controllers.flatMap { $0.allPanes() }.filter { $0.hostConnection?.enrollment.id == enrollment.id }
+        if let live = panes.first(where: { $0.hostSession() != nil }) {
+            syncHostSessionsIfNeeded(live)
+        } else {
+            // Once connected, the pane poll runs the restore.
+            connectHost(enrollment)
+        }
+    }
+
+    /// Revives each remembered agent: a gone session is started again with
+    /// its resume command; a live one whose agent quit gets it typed and run.
+    nonisolated static func reviveHostAgents(connection: HostConnection, generation: HostConnection.Generation,
+                                             skipping closed: Set<String>) -> RestoreReport {
+        var report = RestoreReport()
+        guard let data = runHolder(HostHolder.listCommand(), connection: connection, generation: generation),
+              let listing = HostHolder.parseListing(data) else {
+            report.failed.append("the keeper did not answer")
+            return report
+        }
+        var targets = listing.gone.map { ($0.id, $0.kind, $0.cwd) }
+        for session in listing.sessions {
+            guard let agent = session.agent else { continue }
+            let shells: Set<String> = ["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"]
+            let front = (session.cmd.first.map { ($0 as NSString).lastPathComponent } ?? "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            if shells.contains(front) { targets.append((session.id, agent.kind, agent.cwd)) }
+        }
+        for (id, kind, cwd) in targets where !closed.contains(id) {
+            let name = "\(kind) in \((cwd as NSString).lastPathComponent)"
+            guard let command = HostHolder.reviveCommand(id: id),
+                  let reply = runHolder(command, connection: connection, generation: generation) else {
+                report.failed.append(name)
+                continue
+            }
+            guard let state = HostHolder.parseRevive(reply) else {
+                if String(decoding: reply, as: UTF8.self).contains("unknown op") { report.olderKeeper = true }
+                else { report.failed.append(name) }
+                continue
+            }
+            if state != "running" { report.revived.append(name) }
+        }
+        return report
+    }
+
+    func showRestoreReport(_ report: RestoreReport, host: String) {
+        var lines: [String] = []
+        if !report.revived.isEmpty { lines.append("Started again: " + report.revived.joined(separator: ", ") + ".") }
+        if !report.failed.isEmpty { lines.append("Could not start: " + report.failed.joined(separator: ", ") + ".") }
+        if report.olderKeeper {
+            lines.append("\(host) is running an older session keeper that doesn't remember agents. It updates once its current sessions end.")
+        }
+        if lines.isEmpty { lines.append("Every session on \(host) is already open and running.") }
+        let alert = NSAlert()
+        alert.messageText = "Restored \(host)"
+        alert.informativeText = lines.joined(separator: "\n\n")
+        alert.addButton(withTitle: "OK")
+        if let window = keyHost()?.window { alert.beginSheetModal(for: window) } else { alert.runModal() }
+    }
+
+    private func openFoundHostSessions(_ sessions: [HostHolder.Session], connection: HostConnection) {
+        guard let store = memory?.store else { return }
+        let hostId = connection.enrollment.id
+        var known = store.allPaneIds().union(store.closedHostSessions(enrollmentId: hostId))
+        for tab in controllers { for pane in tab.allPanes() { known.insert(pane.paneId) } }
+        let found = sessions.filter { !known.contains($0.id) }.sorted { $0.created < $1.created }
+        guard !found.isEmpty else { return }
+        // Beside this host's open tabs: its own workspace if one is open,
+        // else wherever a tab on it is, else the front window.
+        let hostWorkspaces = Set(store.listWorkspaces().filter { !$0.isParked && $0.hostEnrollmentId == hostId }.map(\.id))
+        let anchor = controllers.first { hostWorkspaces.contains($0.workspaceId) && $0.host != nil }
+            ?? controllers.first { tab in tab.host != nil && tab.allPanes().contains { $0.hostConnection?.enrollment.id == hostId } }
+        guard let windowHost = anchor?.host ?? keyHost() else { return }
+        for session in found {
+            let tab = TerminalWindowController(app: self, workspaceId: anchor?.workspaceId ?? windowHost.workspaceId ?? activeWorkspaceId,
+                                               initialHost: connection, hostSessionId: session.id)
+            tab.customTitle = Self.foundSessionTitle(session, host: connection.enrollment.label)
+            adoptBackgroundTab(tab, into: windowHost)
+        }
+        memory?.scheduleTopologySave()
+        refreshWorkspaceChips()
+    }
+
+    /// The program in front (an agent's name), else the title it set, else
+    /// the host.
+    nonisolated static func foundSessionTitle(_ session: HostHolder.Session, host: String) -> String {
+        if let name = session.agent?.name?.trimmingCharacters(in: .whitespaces), !name.isEmpty { return name }
+        let shells: Set<String> = ["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"]
+        if let first = session.cmd.first {
+            let name = (first as NSString).lastPathComponent.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            if !name.isEmpty, !shells.contains(name), !["node", "python", "python3"].contains(name) { return name }
+        }
+        let title = session.title.trimmingCharacters(in: .whitespaces)
+        return title.isEmpty ? host : title
+    }
+}
+
+// MARK: - Restore after an update (founder ask 2026-12-08)
+
+extension MemtermAppDelegate {
+    static let agentAdapters: Set<String> = ["claude", "codex", "gemini", "hermes"]
+
+    static var buildIdentity: String { "\(BuildStamp.version) (\(BuildStamp.gitHash)) \(BuildStamp.buildTimeUTC)" }
+
+    /// Before Sparkle swaps the app: flush the journal and keep a copy of the
+    /// database in `update-snapshots/` (the newest five are kept).
+    func snapshotBeforeUpdate(to version: String) {
+        guard let engine = memory else { return }
+        engine.flushSync()
+        let dir = MemoryEngine.baseDir.appendingPathComponent("update-snapshots")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let safeVersion = String(version.filter { $0.isLetter || $0.isNumber || $0 == "." }.prefix(32))
+        let path = dir.appendingPathComponent("\(stamp)-before-\(safeVersion).db").path
+        engine.store.backup(to: path)
+        engine.store.setMeta("update_snapshot", path)
+        let old = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
+            .filter { $0.hasSuffix(".db") }.sorted().dropLast(5)
+        for name in old { try? FileManager.default.removeItem(at: dir.appendingPathComponent(name)) }
+    }
+
+    /// First launch of a new version: offer to bring every active session
+    /// back. Restore All starts each remembered agent here (its resume
+    /// command, run: the founder's explicit choice for this one gesture) and
+    /// runs Restore Sessions on every host.
+    func offerRestoreAfterUpdateIfNeeded() {
+        guard !ProbeSupport.isUIProbe, !ProbeSupport.isSmoke, let store = memory?.store else { return }
+        let current = Self.buildIdentity
+        let previous = store.getMeta("last_launch_build")
+        store.setMeta("last_launch_build", current)
+        // A journal from before this was recorded (an older memterm) counts
+        // as an update when it holds tabs.
+        let workspaces = store.listWorkspaces().filter { !$0.isParked }
+        let resumable = workspaces.filter { workspace in
+            store.loadState(workspaceId: workspace.id).contains { window in
+                window.tabs.contains { tab in tab.panes.values.contains { Self.agentAdapters.contains($0.snapshot?.adapter ?? "") } }
+            }
+        }
+        let hosts = store.hostEnrollments()
+        guard previous != current, previous != nil || !workspaces.isEmpty,
+              !resumable.isEmpty || !hosts.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "memterm was updated"
+        var lines = ["Restore all active sessions?"]
+        if !resumable.isEmpty {
+            lines.append("Agents in \(resumable.count) workspace\(resumable.count == 1 ? "" : "s") on this Mac start again where they left off.")
+        }
+        if !hosts.isEmpty {
+            lines.append("Hosts (\(hosts.map(\.label).joined(separator: ", "))) reconnect and restore their sessions.")
+        }
+        alert.informativeText = lines.joined(separator: "\n\n")
+        alert.addButton(withTitle: "Restore All")
+        alert.addButton(withTitle: "Not Now")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        restoreAllSessions(workspaces: resumable.map(\.id), hosts: hosts)
+    }
+
+    func restoreAllSessions(workspaces: [String], hosts: [HostEnrollmentRow]) {
+        for id in workspaces where !materializedWorkspaceIds.contains(id) { materializeHidden(id) }
+        // Give the restored shells a moment to start before the commands go in.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self else { return }
+            // Agents only: an old plain-ssh tab is not redialed (its host's
+            // own Restore Sessions brings that work back properly).
+            for pane in self.controllers.flatMap({ $0.allPanes() }) {
+                guard let command = pane.pendingResumeCommand,
+                      let first = command.split(separator: " ").first, Self.agentAdapters.contains(String(first)) else { continue }
+                if self.typeResumeOffer(into: pane) != nil { pane.send(txt: "\r") }
+            }
+            for host in hosts { self.restoreHostSessions(host) }
+        }
     }
 }
