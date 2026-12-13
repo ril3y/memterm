@@ -65,6 +65,8 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     var hostSessionSync: [String: String] = [:]
     /// Hosts whose Restore Sessions runs on the next sync.
     var hostRestoreRequested: Set<String> = []
+    /// Hosts whose saved sessions this launch already offered to restore.
+    var hostRestoreOffered: Set<String> = []
     /// Sparkle self-update (packaged app only; nil in bare/automated runs).
     var updater: UpdaterHost?
     /// Quake-style drop-down terminal (Dropdown.swift).

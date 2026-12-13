@@ -812,18 +812,48 @@ extension MemtermAppDelegate {
         hostSessionSync[hostId] = generation.id
         let closed = store.closedHostSessions(enrollmentId: hostId)
         Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .utility) { () -> ([String], [HostHolder.Session]?, RestoreReport?) in
+            let result = await Task.detached(priority: .utility) { () -> ([String], HostHolder.Listing?, RestoreReport?) in
                 let ended = closed.filter { Self.endHostSession($0, connection: connection, generation: generation) }
                 let report = restore ? Self.reviveHostAgents(connection: connection, generation: generation,
                                                              skipping: Set(ended).union(closed)) : nil
                 let list = Self.runHolder(HostHolder.listCommand(), connection: connection, generation: generation)
-                return (ended, list.flatMap(HostHolder.parseList), report)
+                return (ended, list.flatMap(HostHolder.parseListing), report)
             }.value
             guard let self else { return }
             for id in result.0 { store.clearHostSessionClosed(id) }
-            if let found = result.1 { self.openFoundHostSessions(found, connection: connection) }
-            if let report = result.2 { self.showRestoreReport(report, host: connection.enrollment.label) }
+            if let listing = result.1 { self.openFoundHostSessions(listing.sessions, connection: connection) }
+            if let report = result.2 {
+                self.showRestoreReport(report, host: connection.enrollment.label)
+            } else if let listing = result.1 {
+                let saved = listing.gone.filter { !closed.contains($0.id) }
+                self.offerHostRestore(saved, enrollment: connection.enrollment)
+            }
         }
+    }
+
+    /// A plain connect only reattaches sessions still running. When the
+    /// host's keeper also remembers agents whose sessions ended (a reboot,
+    /// a quit), ask once per launch whether to bring them back; Restore runs
+    /// the same path as the host menu's Restore Sessions.
+    private func offerHostRestore(_ saved: [HostHolder.Gone], enrollment: HostEnrollmentRow) {
+        guard !saved.isEmpty, !hostRestoreOffered.contains(enrollment.id),
+              !ProbeSupport.isUIProbe, !ProbeSupport.isSmoke else { return }
+        hostRestoreOffered.insert(enrollment.id)
+        let names = saved.map { gone -> String in
+            if let name = gone.name?.trimmingCharacters(in: .whitespaces), !name.isEmpty { return name }
+            return "\(gone.kind) in \((gone.cwd as NSString).lastPathComponent)"
+        }
+        let alert = NSAlert()
+        alert.messageText = "\(enrollment.label) has \(saved.count) saved session\(saved.count == 1 ? "" : "s")"
+        alert.informativeText = "Restore them? Each one opens in a tab and its agent continues where it left off.\n\n"
+            + names.joined(separator: ", ")
+        alert.addButton(withTitle: "Restore")
+        alert.addButton(withTitle: "Not Now")
+        let respond: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            if response == .alertFirstButtonReturn { self?.restoreHostSessions(enrollment) }
+        }
+        if let window = keyHost()?.window { alert.beginSheetModal(for: window, completionHandler: respond) }
+        else { respond(alert.runModal()) }
     }
 
     struct RestoreReport: Sendable {
@@ -976,22 +1006,42 @@ extension MemtermAppDelegate {
                 window.tabs.contains { tab in tab.panes.values.contains { Self.agentAdapters.contains($0.snapshot?.adapter ?? "") } }
             }
         }
-        let hosts = store.hostEnrollments()
+        // Hosts the old plain-ssh tabs point at (added on Restore All) plus
+        // the hosts already saved.
+        let sshArgvs = workspaces.flatMap { workspace in
+            store.loadState(workspaceId: workspace.id).flatMap { window in
+                window.tabs.flatMap { tab in tab.panes.values.compactMap { pane -> [String]? in
+                    guard let snapshot = pane.snapshot, snapshot.adapter == "ssh" else { return nil }
+                    return snapshot.argv
+                } }
+            }
+        }
+        let saved = store.hostEnrollments()
+        let newEndpoints = HostEndpoint.uniqueSSHDestinations(sshArgvs).filter { endpoint in
+            !saved.contains { $0.user == endpoint.user && $0.hostname == endpoint.hostname
+                && $0.port == endpoint.port && $0.sshAlias == endpoint.alias }
+        }
+        let hostLabels = saved.map(\.label) + newEndpoints.map(\.label)
         guard previous != current, previous != nil || !workspaces.isEmpty,
-              !resumable.isEmpty || !hosts.isEmpty else { return }
+              !resumable.isEmpty || !hostLabels.isEmpty else { return }
         let alert = NSAlert()
         alert.messageText = "memterm was updated"
         var lines = ["Restore all active sessions?"]
         if !resumable.isEmpty {
             lines.append("Agents in \(resumable.count) workspace\(resumable.count == 1 ? "" : "s") on this Mac start again where they left off.")
         }
-        if !hosts.isEmpty {
-            lines.append("Hosts (\(hosts.map(\.label).joined(separator: ", "))) reconnect and restore their sessions.")
+        if !hostLabels.isEmpty {
+            lines.append("Hosts (\(hostLabels.joined(separator: ", "))) reconnect and restore their sessions."
+                + (newEndpoints.isEmpty ? "" : " Hosts your SSH tabs used are added to the sidebar."))
         }
         alert.informativeText = lines.joined(separator: "\n\n")
         alert.addButton(withTitle: "Restore All")
         alert.addButton(withTitle: "Not Now")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let added = newEndpoints.compactMap { enrollment(for: $0) }
+        var seen = Set<String>()
+        let hosts = (saved + added).filter { seen.insert($0.id).inserted }
+        if !added.isEmpty { refreshWorkspaceChips() }
         restoreAllSessions(workspaces: resumable.map(\.id), hosts: hosts)
     }
 

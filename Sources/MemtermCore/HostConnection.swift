@@ -92,6 +92,24 @@ extension HostEndpoint {
     }
 }
 
+extension HostEndpoint {
+    /// What the sidebar calls this host (matches Add Host's naming).
+    public var label: String {
+        alias ?? (user.isEmpty ? hostname : "\(user)@\(hostname)") + (port == 0 ? "" : ":\(port)")
+    }
+
+    /// The distinct hosts a set of saved plain-ssh argvs point at, in first
+    /// seen order; argvs that aren't a plain interactive ssh are skipped.
+    public static func uniqueSSHDestinations(_ argvs: [[String]]) -> [HostEndpoint] {
+        var result: [HostEndpoint] = []
+        for argv in argvs {
+            guard let endpoint = fromSSHArgv(argv), !result.contains(endpoint) else { continue }
+            result.append(endpoint)
+        }
+        return result
+    }
+}
+
 /// One enrolled host's memterm-owned SSH connection (Hosts spec
 /// 2026-12-04, "Connection and pane identity"): an OpenSSH control socket in
 /// a private local folder that every pane on the host and every helper job

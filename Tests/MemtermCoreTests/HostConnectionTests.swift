@@ -733,4 +733,14 @@ enum HostsLockRecordProbe {
         guard p.count == 4 else { return .unreadable }
         return .record(supervisor: (Int32(p[0]), p[1]), child: p[2] > 0 ? (Int32(p[2]), p[3]) : nil)
     }
+
+    func testSavedSSHTabsYieldEachHostOnce() {
+        let argvs = [["ssh", "zeus.local"], ["ssh", "snowcrash"], ["ssh", "zeus.local"],
+                     ["ssh", "root@192.168.1.113"], ["ssh", "-L", "8080:x:80", "zeus.local"], ["zsh"]]
+        let hosts = HostEndpoint.uniqueSSHDestinations(argvs)
+        XCTAssertEqual(hosts.map(\.label), ["zeus.local", "snowcrash", "root@192.168.1.113"])
+        XCTAssertEqual(hosts[2].user, "root")
+        XCTAssertNil(hosts[2].alias)
+        XCTAssertEqual(HostEndpoint.parse("zeus.local"), hosts[0], "Restore All must match a host added by hand")
+    }
 }
