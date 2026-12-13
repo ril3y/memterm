@@ -64,7 +64,13 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     /// synced on, so discovery runs once per connection.
     var hostSessionSync: [String: String] = [:]
     /// Hosts whose Restore Sessions runs on the next sync.
-    var hostRestoreRequested: Set<String> = []
+    /// Restore Sessions asked for, by host, with when (see syncHostSessionsIfNeeded).
+    var hostRestores = HostRestoreQueue()
+    var hostSyncInFlight: Set<String> = []
+    var closedHostSessionsThisRun: Set<String> = []
+    var humanInputMonitor: Any?
+    var updateSnapshotTask: Task<String?, Never>?
+    var updateSnapshotVersion: String?
     /// Hosts whose saved sessions this launch already offered to restore.
     var hostRestoreOffered: Set<String> = []
     /// Sparkle self-update (packaged app only; nil in bare/automated runs).
@@ -221,6 +227,8 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Before any pane exists, so every key press is counted (Restore All).
+        installHumanInputMonitor()
         NSApp.mainMenu = buildMainMenu(for: self)
         // Hosts sidebar: a host's connection state redraws the bar.
         HostConnectCoordinator.shared.onChange = { [weak self] in self?.refreshWorkspaceChips() }

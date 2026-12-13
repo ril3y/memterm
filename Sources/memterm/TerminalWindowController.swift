@@ -714,6 +714,18 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         pane.getTerminal().registerOscHandler(code: 7501) { [weak self, weak pane] payload in
             if let pane { self?.app.agentStatus.paneReported(pane, payload: payload) }
         }
+        // Restore All's in-shell widget (ShellIntegration): it announces
+        // itself and reports whether it ran the command (only on an empty
+        // line) or left the line alone.
+        pane.getTerminal().registerOscHandler(code: 7502) { [weak pane] payload in
+            guard let pane, let report = RestoreHandoff.parse(String(decoding: payload, as: UTF8.self)) else { return }
+            if report == .widgetReady { pane.restoreWidgetReady = true; return }
+            // Only reports for this pane's own current hand-off count; the
+            // offer is cleared only if it is still the one handed off.
+            if pane.restoreSlot.receive(report, inputCount: pane.humanInputCount) {
+                pane.send(txt: RestoreHandoff.marker)
+            }
+        }
         pane.onBell = { [weak self] in self?.paneRangBell() }
     }
 

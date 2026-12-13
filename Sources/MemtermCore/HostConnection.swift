@@ -98,12 +98,21 @@ extension HostEndpoint {
         alias ?? (user.isEmpty ? hostname : "\(user)@\(hostname)") + (port == 0 ? "" : ":\(port)")
     }
 
+    /// Whether a saved host is this one. Host names and aliases compare
+    /// without case (ssh lowercases them); user names compare exactly.
+    public func isSameHost(user: String, hostname: String, port: Int, alias: String?) -> Bool {
+        self.user == user && self.hostname.lowercased() == hostname.lowercased() && self.port == port
+            && self.alias?.lowercased() == alias?.lowercased()
+    }
+
     /// The distinct hosts a set of saved plain-ssh argvs point at, in first
     /// seen order; argvs that aren't a plain interactive ssh are skipped.
     public static func uniqueSSHDestinations(_ argvs: [[String]]) -> [HostEndpoint] {
         var result: [HostEndpoint] = []
         for argv in argvs {
-            guard let endpoint = fromSSHArgv(argv), !result.contains(endpoint) else { continue }
+            guard let endpoint = fromSSHArgv(argv),
+                  !result.contains(where: { endpoint.isSameHost(user: $0.user, hostname: $0.hostname, port: $0.port, alias: $0.alias) })
+            else { continue }
             result.append(endpoint)
         }
         return result

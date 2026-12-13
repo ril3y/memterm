@@ -1045,13 +1045,20 @@ extension MemtermAppDelegate {
         // The main window moves on to another workspace first, so this one's
         // tabs are free to leave it.
         if id == activeWorkspaceId {
-            let others = store.listWorkspaces().filter { $0.id != id && !$0.isParked }
+            // Only a workspace that can live in the main window (not one
+            // already in its own window) can take over there.
+            let inOwnWindows = Set(hosts.filter(\.ownWindow).compactMap(\.workspaceId))
+            let others = store.listWorkspaces().filter { $0.id != id && !$0.isParked && !inOwnWindows.contains($0.id) }
             let next = workspaceMRU.first { mru in others.contains { $0.id == mru } } ?? others.first?.id
             guard let next else {
-                NSSound.beep()   // the only workspace: nothing else to show in the main window
+                NSSound.beep()   // nothing else to show in the main window
                 return
             }
             switchToWorkspace(next)
+            guard activeWorkspaceId == next else {
+                NSSound.beep()
+                return
+            }
         }
         if !materializedWorkspaceIds.contains(id) { materializeHidden(id) }
         if !hosts.contains(where: { $0.workspaceId == id }), controllers.contains(where: { $0.workspaceId == id }) {
@@ -1078,7 +1085,10 @@ extension MemtermAppDelegate {
     /// live and the workspace goes back to the main window's switcher.
     func returnToMainWindow(_ host: WindowHostController) {
         host.ownWindow = false
-        if host.workspaceId != activeWorkspaceId { host.orderOutReleasingSurfaces() }
+        // Hidden like any other background workspace, unless it is the one
+        // the main window shows or no main window is showing at all.
+        let mainShowing = hosts.contains { $0 !== host && !$0.ownWindow && $0.window?.isVisible == true }
+        if host.workspaceId != activeWorkspaceId, mainShowing { host.orderOutReleasingSurfaces() }
         memory?.scheduleTopologySave()
         refreshWorkspaceChips()
     }

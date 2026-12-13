@@ -424,6 +424,28 @@ final class ShellIntegrationZshTests: XCTestCase {
         XCTAssertLessThan(delta, budget,
                           "integration adds \(Int(delta * 1000))ms (budget \(Int(budget * 1000))ms\(onCI ? " on CI" : ""))")
     }
+
+    /// Restore All (Codex review 2026-12-13): the in-shell widget runs the
+    /// resume command only on an empty line; a line prefilled by a
+    /// zle-line-init hook or partly typed is left untouched. Real zsh on a pty.
+    func testRestoreWidgetRunsOnlyOnAnEmptyLine() throws {
+        let python = ["/usr/bin/python3", "/opt/homebrew/bin/python3"].first { FileManager.default.isExecutableFile(atPath: $0) }
+        guard let python else { throw XCTSkip("no python3") }
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("scripts/restore_widget_checks.py").path
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = ["-u", script, integrationDir.path]
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = out
+        try process.run()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let output = String(decoding: data, as: UTF8.self)
+        XCTAssertEqual(process.terminationStatus, 0, output)
+        XCTAssertTrue(output.contains("ALL PASS"), output)
+    }
 }
 
 /// A real interactive zsh on a PTY, so ZLE runs (piped stdin has no ZLE).

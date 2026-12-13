@@ -434,7 +434,10 @@ final class MemoryEngine {
     /// The closed tab still never restores; its bytes are now searchable
     /// instead of gone.
     func archiveTab(tabId: String, panes: [PaneView], reason: SessionCloseReason, endingHostSessions: Bool = true) {
-        if endingHostSessions { app.endHostSessions(panes) }
+        // Only the person closing the tab ends its host sessions. The local
+        // attach process exiting (a dropped wrapper, or the remote shell
+        // already gone) never asks the host to kill anything.
+        if endingHostSessions, reason == .userClose { app.endHostSessions(panes) }
         let openedAt = freezeScrollback(panes)
         store.archiveTabs([tabId], closeReason: reason, scrollbackDir: scrollbackDir,
                           historyDir: historyDir, archiveDir: archiveDir,
@@ -444,7 +447,7 @@ final class MemoryEngine {
 
     /// FR-56 (amended) for a pane closed inside a still-open tab.
     func archivePane(_ pane: PaneView, reason: SessionCloseReason) {
-        app.endHostSessions([pane])
+        if reason == .userClose { app.endHostSessions([pane]) }
         let openedAt = freezeScrollback([pane])
         store.archivePanes([pane.paneId], closeReason: reason,
                            scrollbackDir: scrollbackDir, historyDir: historyDir,

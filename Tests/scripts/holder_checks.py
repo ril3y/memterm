@@ -101,6 +101,120 @@ ok("alternate screen replay")
 os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
 run("kill", "tab-4")
 
+# 10. revive (Codex review 2026-12-13): a gone session's recorded resume
+# command runs in a NEW session in its recorded folder; nothing is typed into
+# a session that is still there; a missing folder runs nothing.
+bindir = tempfile.mkdtemp(prefix="mthb")
+with open(os.path.join(bindir, "hermes"), "w") as f:
+    f.write("#!/bin/sh\necho HERMES-RAN-IN-$(pwd) \"$@\"\n[ -f .wait ] && exec sleep 60\nexit 0\n")
+os.chmod(os.path.join(bindir, "hermes"), 0o755)
+env["PATH"] = bindir + ":" + env.get("PATH", "/usr/bin:/bin")
+work = os.path.realpath(tempfile.mkdtemp(prefix="mthw"))
+d2 = tempfile.mkdtemp(prefix="mth")
+env["MEMTERM_HOLDER_DIR"] = d2  # a fresh keeper loads these records at start
+records = {"rv-1": {"kind": "hermes", "resume": "hermes --continue", "cwd": work, "at": 1},
+           "rv-2": {"kind": "hermes", "resume": "hermes --continue", "cwd": "/nonexistent-mth", "at": 1},
+           "rv-bad": {"kind": "codex", "resume": "codex resume --last", "cwd": work, "at": 1}}
+with open(os.path.join(d2, "agents.json"), "w") as f:
+    json.dump(records, f)
+r = run("revive", "rv-1")
+assert r["ok"] and r["state"] == "started", r
+pid, fd = attach("rv-1", prompt=False)
+read_until(fd, ("HERMES-RAN-IN-" + work + " --continue").encode())
+ok("revive runs the recorded command in a new session, in its folder")
+r = run("revive", "rv-1")
+assert r["ok"] and r["state"] in ("shell", "running"), r
+ok("revive never types into a session that is still there")
+os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0); os.close(fd)
+r = run("revive", "rv-2")
+assert not r["ok"] and r["error"] == "folder missing", r
+assert "rv-2" not in [s["id"] for s in run("list")["sessions"]]
+ok("a missing folder runs nothing")
+r = run("revive", "rv-bad")
+assert not r["ok"], r
+ok("a guessed resume (--last) is never run")
+
+# 11. with no keeper running, a kill whose save fails is not reported done,
+# and the record stays (the Mac keeps its close note and tries again).
+d3 = tempfile.mkdtemp(prefix="mth")
+env["MEMTERM_HOLDER_DIR"] = d3
+with open(os.path.join(d3, "agents.json"), "w") as f:
+    json.dump({"k-1": records["rv-1"]}, f)
+rec_path = os.path.join(d3, "agents.json")
+if hasattr(os, "chflags"):
+    import stat as st
+    os.chflags(rec_path, st.UF_IMMUTABLE)  # the save can't replace it
+    try:
+        r = run("kill", "k-1")
+    finally:
+        os.chflags(rec_path, 0)
+    assert r["ok"] is False, r
+    assert "k-1" in json.load(open(rec_path))
+    r = run("kill", "k-1")
+    assert r["ok"] is True and "k-1" not in json.load(open(rec_path)), r
+    ok("an offline kill is ok only once its record is really gone")
+env["MEMTERM_HOLDER_DIR"] = d
+
+# 12. after a restart, opening a saved agent's tab holds the session: it stays
+# restorable (listed as gone), Restore starts the agent in that same session
+# exactly once, and a key press instead gives a plain shell.
+d4 = tempfile.mkdtemp(prefix="mth")
+env["MEMTERM_HOLDER_DIR"] = d4
+with open(os.path.join(d4, "agents.json"), "w") as f:
+    json.dump({"h-1": dict(records["rv-1"], name="g2 hermes"), "h-2": records["rv-1"]}, f)
+pid, fd = attach("h-1", cwd=work, prompt=False)
+read_until(fd, b"Restore Sessions")
+lst = run("list")
+assert [g["id"] for g in lst["gone"]] == ["h-1", "h-2"] and lst["sessions"] == [], lst
+r = run("revive", "h-1")
+assert r["ok"] and r["state"] == "started", r
+read_until(fd, ("HERMES-RAN-IN-" + work).encode())
+r = run("revive", "h-1")
+assert r["ok"] and r["state"] in ("shell", "running"), r
+ok("a held tab stays restorable and Restore starts it there once")
+p2, f2 = attach("h-2", cwd=work, prompt=False)
+read_until(f2, b"plain shell")
+os.write(f2, b"x")
+read_until(f2, b"$ ")
+os.write(f2, b"echo shell-$((6*7))\n")
+read_until(f2, b"shell-42")
+ok("a key press in a held tab gives a plain shell")
+for p_, f_ in ((pid, fd), (p2, f2)):
+    os.kill(p_, signal.SIGKILL); os.waitpid(p_, 0); os.close(f_)
+
+# 13. an inventory that can't be read never acknowledges a close.
+d5 = tempfile.mkdtemp(prefix="mth")
+env["MEMTERM_HOLDER_DIR"] = d5
+os.mkdir(os.path.join(d5, "agents.json"))
+r = run("kill", "k-9")
+assert r["ok"] is False, r
+r = run("list")
+assert r["inventory"] is False and r["gone"] == [], r
+ok("an unreadable inventory never acknowledges a close, and says it can't be read")
+env["MEMTERM_HOLDER_DIR"] = d
+
+# 14. close cleanup targets (Codex review 2026-12-13): only groups whose live
+# processes are still in the closed session; a session number now led by a
+# different process (reused) gets nothing; never group 0/1 or negative.
+keeper = {"__name__": "keeper-under-test"}
+exec(compile(SRC, "keeper", "exec"), keeper)
+ct = keeper["close_targets"]
+table = [(500, 500, 500, 10), (501, 501, 500, 11), (502, 501, 500, 12), (600, 600, 600, 13), (1, 1, 1, 0), (700, 0, 500, 14)]
+assert ct(500, 10, {501}, table) == {500, 501}, ct(500, 10, {501}, table)
+# the shell (500) is gone; its job that ignored the hangup is still found
+assert ct(500, 10, set(), [r for r in table if r[0] != 500]) == {501}
+# 500 is now a different process (another start time): nothing at all
+assert ct(500, 10, {501}, [(500, 500, 500, 99), (501, 501, 500, 11)]) == set()
+# a group that vanished (and whose number another session now uses): skipped
+assert ct(500, 10, {600}, [(500, 500, 500, 10), (600, 600, 600, 13)]) == {500}
+# Later (the 3 s escalation), identity must be proven: same numbers but no
+# /proc, or no start time recorded at close, signal nothing.
+assert ct(500, 10, {500, 501}, None, delayed=True) == set()
+assert ct(500, None, {501}, table, delayed=True) == set()
+assert ct(500, 10, {501}, table, delayed=True) == {500, 501}
+assert ct(500, 10, {501}, [(500, 500, 500, 99), (501, 501, 500, 11)], delayed=True) == set()
+ok("close cleanup signals only what is still in the closed session")
+
 # 9. bad id refused
 r = subprocess.run([sys.executable, "-c", SRC, "attach", "../x", "/tmp"], env=env, capture_output=True)
 assert r.returncode != 0

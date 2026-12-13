@@ -38,7 +38,12 @@ class PaneView: LocalProcessTerminalView {
     /// sits in the FR-25 fallback, else `lastKnownCwd`.
     var journalCwd: String? { restoredCarry.journalCwd(observed: lastKnownCwd) }
     /// The captured command ⌘R types into the pty (never executed — FR-29).
-    var pendingResumeCommand: String?
+    var pendingResumeCommand: String? {
+        get { restoreSlot.offer }
+        set { restoreSlot.offer = newValue }  // any assignment ends a Restore All hand-off
+    }
+    /// The offer and Restore All's hand-off for it (MemtermCore.RestoreOfferSlot).
+    var restoreSlot = RestoreOfferSlot()
     /// Stage 3 (claude-browser badges): the session id of the claude this
     /// pane's foreground process classified as, kept current by
     /// MemoryEngine.pollPane (nil whenever the fg process is not claude).
@@ -464,6 +469,7 @@ class PaneView: LocalProcessTerminalView {
     /// image on the clipboard is saved and its path pasted, and files copied
     /// in Finder paste their paths. Text pastes exactly as before.
     override func paste(_ sender: Any) {
+        humanInputCount += 1
         let board = NSPasteboard.general
         let urls = (board.readObjects(forClasses: [NSURL.self],
                                       options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
@@ -678,6 +684,7 @@ class PaneView: LocalProcessTerminalView {
 
     /// A paste the program sees as one (bracketed when it asked for that).
     func pasteAsTyped(_ text: String) {
+        humanInputCount += 1
         send(data: ArraySlice(ImagePaste.payload(text, bracketed: getTerminal().bracketedPasteMode)))
     }
 
@@ -776,6 +783,20 @@ class PaneView: LocalProcessTerminalView {
     /// assert that agent mail never writes into a terminal.
     private(set) var probeInputBytes = 0
 
+    /// Keystrokes and pastes the person made in this pane (not terminal
+    /// replies): Restore All never types into a pane once this moves.
+    /// Input the person sent this pane from any source: keys (the app's key
+    /// monitor, since SwiftTerm's keyDown is not open), pastes, the phone.
+    /// Restore All types only into a pane that has never had any.
+    var humanInputCount = 0
+    /// This pane's zsh has the Restore All widget bound (it said so).
+    var restoreWidgetReady = false
+    /// Restore All's hand-off now in progress for this pane, if any.
+    var restoreHandoff: RestoreHandoff? {
+        get { restoreSlot.handoff }
+        set { restoreSlot.handoff = newValue }
+    }
+
     override func send(source: TerminalView, data: ArraySlice<UInt8>) {
         probeInputBytes += data.count
         super.send(source: source, data: data)
@@ -783,6 +804,7 @@ class PaneView: LocalProcessTerminalView {
 
     func remoteInput(_ bytes: Data) {
         guard !bytes.isEmpty else { return }
+        humanInputCount += 1  // the phone types too
         send(data: ArraySlice(bytes))
     }
 

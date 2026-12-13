@@ -10,3 +10,6 @@ ios/*.xcodeproj
 # hundreds of untracked files after every build of the iOS app.
 ios/build/
 /build/
+
+# brainstorm mockups (local only)
+.superpowers/

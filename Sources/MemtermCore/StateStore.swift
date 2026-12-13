@@ -1347,6 +1347,13 @@ public final class StateStore {
                         try? fm.removeItem(at: file)
                     }
                 }
+                // A Restore All pipe (<pane>.restore) left by a shell that
+                // was killed: only its name is looked at, it is never opened.
+                for file in files where file.pathExtension == "restore" {
+                    if !liveHist.contains(file.deletingPathExtension().lastPathComponent) {
+                        try? fm.removeItem(at: file)
+                    }
+                }
                 // <pane>.hist.trimmed sidecars orphan with their .hist.
                 for file in files where file.pathExtension == "trimmed" {
                     let paneId = file.deletingPathExtension()  // strips .trimmed

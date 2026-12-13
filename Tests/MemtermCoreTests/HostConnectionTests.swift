@@ -461,7 +461,20 @@ final class HostConnectionTests: XCTestCase {
             holder.executableURL = URL(fileURLWithPath: Self.memtermBinary)
             holder.arguments = ["--hosts-lock", lock, "/bin/sleep", "2"]
             try holder.run()
-            Thread.sleep(forTimeInterval: 0.3)
+            // Its login (the sleep) must be running, so the lock is held,
+            // before the supervisor dies: a fixed wait was too short when
+            // the whole suite loads the machine.
+            let deadline = Date().addingTimeInterval(10)
+            while Date() < deadline {
+                let probe = Process()
+                probe.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+                probe.arguments = ["-P", String(holder.processIdentifier), "sleep"]
+                probe.standardOutput = FileHandle.nullDevice
+                try probe.run()
+                probe.waitUntilExit()
+                if probe.terminationStatus == 0 { break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
             kill(holder.processIdentifier, SIGKILL)  // the supervisor dies; its login lives on
             holder.waitUntilExit()
         }
@@ -721,6 +734,20 @@ final class HostConnectionTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 76)
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker))
     }
+
+    func testSavedSSHTabsYieldEachHostOnce() {
+        let argvs = [["ssh", "zeus.local"], ["ssh", "snowcrash"], ["ssh", "zeus.local"],
+                     ["ssh", "root@192.168.1.113"], ["ssh", "-L", "8080:x:80", "zeus.local"], ["zsh"]]
+        let hosts = HostEndpoint.uniqueSSHDestinations(argvs)
+        XCTAssertEqual(hosts.map(\.label), ["zeus.local", "snowcrash", "root@192.168.1.113"])
+        XCTAssertEqual(hosts[2].user, "root")
+        XCTAssertNil(hosts[2].alias)
+        XCTAssertEqual(HostEndpoint.parse("zeus.local"), hosts[0], "Restore All must match a host added by hand")
+        // DNS names are case-insensitive; user names are not.
+        XCTAssertEqual(HostEndpoint.uniqueSSHDestinations([["ssh", "Zeus.Local"], ["ssh", "zeus.local"]]).count, 1)
+        XCTAssertTrue(hosts[0].isSameHost(user: "", hostname: "ZEUS.local", port: 0, alias: "ZEUS.local"))
+        XCTAssertFalse(hosts[2].isSameHost(user: "Root", hostname: "192.168.1.113", port: 0, alias: nil))
+    }
 }
 
 /// Reads the supervisor's record format in tests (the same grammar).
@@ -734,13 +761,4 @@ enum HostsLockRecordProbe {
         return .record(supervisor: (Int32(p[0]), p[1]), child: p[2] > 0 ? (Int32(p[2]), p[3]) : nil)
     }
 
-    func testSavedSSHTabsYieldEachHostOnce() {
-        let argvs = [["ssh", "zeus.local"], ["ssh", "snowcrash"], ["ssh", "zeus.local"],
-                     ["ssh", "root@192.168.1.113"], ["ssh", "-L", "8080:x:80", "zeus.local"], ["zsh"]]
-        let hosts = HostEndpoint.uniqueSSHDestinations(argvs)
-        XCTAssertEqual(hosts.map(\.label), ["zeus.local", "snowcrash", "root@192.168.1.113"])
-        XCTAssertEqual(hosts[2].user, "root")
-        XCTAssertNil(hosts[2].alias)
-        XCTAssertEqual(HostEndpoint.parse("zeus.local"), hosts[0], "Restore All must match a host added by hand")
-    }
 }

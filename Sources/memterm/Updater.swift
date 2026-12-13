@@ -31,7 +31,11 @@ final class UpdaterDelegate: NSObject, SPUUpdaterDelegate {
     weak var app: MemtermAppDelegate?
     init(app: MemtermAppDelegate) { self.app = app }
 
-    func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+    func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) {
         MainActor.assumeIsolated { app?.snapshotBeforeUpdate(to: item.displayVersionString) }
+    }
+
+    func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        MainActor.assumeIsolated { app?.snapshotBeforeUpdate(to: item.displayVersionString, waitSeconds: 3) }
     }
 }

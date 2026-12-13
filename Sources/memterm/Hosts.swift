@@ -192,8 +192,7 @@ extension MemtermAppDelegate {
     /// no offer is made).
     func hostsEnrollmentMatches(_ endpoint: HostEndpoint) -> [HostEnrollmentRow] {
         (memory?.store.hostEnrollments() ?? []).filter {
-            $0.user == endpoint.user && $0.hostname == endpoint.hostname && $0.port == endpoint.port
-                && $0.sshAlias == endpoint.alias
+            endpoint.isSameHost(user: $0.user, hostname: $0.hostname, port: $0.port, alias: $0.sshAlias)
         }
     }
 
@@ -502,7 +501,10 @@ extension MemtermAppDelegate {
             && !controllers.contains(where: { $0.workspaceId == workspace.id }) {
             materializeHidden(workspace.id)
         }
-        guard let connection = hostConnection(for: enrollment) else { return }
+        guard let connection = hostConnection(for: enrollment) else {
+            hostRestores.cancel(enrollment.id)
+            return
+        }
         Task { @MainActor [weak self] in
             // Let restored wrappers start and publish their waiting attempts.
             for _ in 0..<25 {
@@ -533,6 +535,7 @@ extension MemtermAppDelegate {
             guard let leader = waiting.first(where: { $0.tab.workspaceId == self.activeWorkspaceId }) ?? waiting.first,
                   let attempt = self.wake(leader.pane, enrollmentId: enrollment.id, mode: .leader) else {
                 if let first = panes.first { self.focus(first.pane, in: first.tab) }
+                self.hostRestores.cancel(enrollment.id)  // nothing to log in with
                 return
             }
             coordinator.set(enrollment.id, .connecting, leader: leader.pane, attempt: attempt)
@@ -564,7 +567,9 @@ extension MemtermAppDelegate {
             switchToWorkspace(first.id)
             connectHost(enrollment)
         case .alertSecondButtonReturn: newWorkspace(onHost: enrollment)
-        default: break
+        default:
+            // Cancel: a Restore asked for with this connect is dropped too.
+            hostRestores.cancel(enrollment.id)
         }
     }
 
@@ -628,7 +633,11 @@ extension MemtermAppDelegate {
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
-            if coordinator.isCurrent(enrollment.id, token) { coordinator.invalidate(enrollment.id) }
+            if coordinator.isCurrent(enrollment.id, token) {
+                coordinator.invalidate(enrollment.id)
+                // The login this Restore rode on failed or was abandoned.
+                self?.hostRestores.cancel(enrollment.id)
+            }
         }
     }
 
@@ -777,7 +786,8 @@ extension MemtermAppDelegate {
     /// or not it still held it).
     nonisolated static func endHostSession(_ id: String, connection: HostConnection,
                                            generation: HostConnection.Generation) -> Bool {
-        guard let command = HostHolder.killCommand(id: id),
+        guard connection.currentGeneration()?.id == generation.id,
+              let command = HostHolder.killCommand(id: id),
               let data = runHolder(command, connection: connection, generation: generation),
               let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
         return reply["ok"] as? Bool == true
@@ -789,9 +799,16 @@ extension MemtermAppDelegate {
     func endHostSessions(_ panes: [PaneView]) {
         guard let store = memory?.store else { return }
         for pane in panes {
-            guard let connection = pane.hostConnection, HostHolder.isSessionId(pane.paneId) else { continue }
+            // A restored pane that never connected still names its host: its
+            // close is noted and carried out on the next connect.
+            guard let hostId = pane.hostConnection?.enrollment.id ?? pane.hostSlotEnrollmentId,
+                  HostHolder.isSessionId(pane.paneId) else { continue }
             let id = pane.paneId
-            store.markHostSessionClosed(id, enrollmentId: connection.enrollment.id)
+            // Never reopened as found this run, whatever an in-flight list
+            // says (its close marker may clear before that list lands).
+            closedHostSessionsThisRun.insert(id)
+            store.markHostSessionClosed(id, enrollmentId: hostId)
+            guard let connection = pane.hostConnection else { continue }
             Task.detached(priority: .utility) {
                 guard let generation = connection.currentGeneration(),
                       Self.endHostSession(id, connection: connection, generation: generation) else { return }
@@ -807,26 +824,60 @@ extension MemtermAppDelegate {
         guard let connection = pane.hostConnection, let store = memory?.store,
               let generation = pane.hostSession()?.generation else { return }
         let hostId = connection.enrollment.id
-        let restore = hostRestoreRequested.remove(hostId) != nil
+        // One reconciliation per host at a time; a later poll picks up what
+        // is still to do.
+        guard !hostSyncInFlight.contains(hostId) else { return }
+        // A Restore request lives for a few minutes (a login can be slow);
+        // an older one is dropped, never acted on later by a plain connect.
+        // A Restore request is taken by exactly one reconciliation. It goes
+        // back only if that one asked the host nothing and no newer request
+        // has been made since; nothing an older run reports touches a newer
+        // request.
+        let request = hostRestores.take(hostId)
+        let restore = request != nil
         guard restore || hostSessionSync[hostId] != generation.id else { return }
-        hostSessionSync[hostId] = generation.id
+        hostSyncInFlight.insert(hostId)
         let closed = store.closedHostSessions(enrollmentId: hostId)
+        let closedThisRun = closedHostSessionsThisRun
+        let cancellation = request?.cancellation ?? RestoreCancellation()
         Task { @MainActor [weak self] in
             let result = await Task.detached(priority: .utility) { () -> ([String], HostHolder.Listing?, RestoreReport?) in
                 let ended = closed.filter { Self.endHostSession($0, connection: connection, generation: generation) }
+                // Revive only after every pending close is settled: a close
+                // that didn't go through stays skipped.
                 let report = restore ? Self.reviveHostAgents(connection: connection, generation: generation,
-                                                             skipping: Set(ended).union(closed)) : nil
+                                                             skipping: Set(closed).union(closedThisRun),
+                                                             cancellation: cancellation) : nil
                 let list = Self.runHolder(HostHolder.listCommand(), connection: connection, generation: generation)
                 return (ended, list.flatMap(HostHolder.parseListing), report)
             }.value
             guard let self else { return }
+            self.hostSyncInFlight.remove(hostId)
             for id in result.0 { store.clearHostSessionClosed(id) }
-            if let listing = result.1 { self.openFoundHostSessions(listing.sessions, connection: connection) }
-            if let report = result.2 {
-                self.showRestoreReport(report, host: connection.enrollment.label)
-            } else if let listing = result.1 {
-                let saved = listing.gone.filter { !closed.contains($0.id) }
-                self.offerHostRestore(saved, enrollment: connection.enrollment)
+            // A Restore that sent anything to the host is done and reported,
+            // even if the final list is lost or the connection changed
+            // midway (it is never replayed). One that sent nothing goes back.
+            if let request {
+                let outcome: HostRestoreQueue.Outcome = result.2.map { $0.finished ? .finished(sentAny: $0.sentAny) : .notAsked } ?? .notAsked
+                if self.hostRestores.complete(hostId, request, outcome: outcome,
+                                              attemptStillCurrent: connection.currentGeneration()?.id == generation.id),
+                   let report = result.2 {
+                    self.showRestoreReport(report, host: connection.enrollment.label)
+                }
+            }
+            // The keeper didn't answer (still logging in, link down): the
+            // generation isn't counted as synced.
+            guard let listing = result.1 else { return }
+            // Results for a connection that has since dropped, or a host
+            // since removed, are not applied.
+            guard connection.currentGeneration()?.id == generation.id,
+                  store.hostEnrollments().contains(where: { $0.id == hostId }) else { return }
+            self.hostSessionSync[hostId] = generation.id
+            self.openFoundHostSessions(listing.sessions, connection: connection)
+            if result.2 == nil, listing.version >= HostHolder.safeReviveVersion {
+                let closedNow = store.closedHostSessions(enrollmentId: hostId)
+                self.offerHostRestore(listing.gone.filter { !closedNow.contains($0.id) && !self.closedHostSessionsThisRun.contains($0.id) },
+                                      enrollment: connection.enrollment)
             }
         }
     }
@@ -856,18 +907,14 @@ extension MemtermAppDelegate {
         else { respond(alert.runModal()) }
     }
 
-    struct RestoreReport: Sendable {
-        var revived: [String] = []   // agents started again
-        var failed: [String] = []
-        var olderKeeper = false
-    }
+    typealias RestoreReport = HostRestoreReport
 
     /// Restore Sessions on a host's menu (founder decision 2026-12-08):
     /// connect, start every agent the host's keeper remembers whose session
     /// is gone or back at its prompt, and open a tab for every session no tab
     /// here shows. The keeper runs only the resume command it recorded.
     func restoreHostSessions(_ enrollment: HostEnrollmentRow) {
-        hostRestoreRequested.insert(enrollment.id)
+        hostRestores.request(enrollment.id)
         let panes = controllers.flatMap { $0.allPanes() }.filter { $0.hostConnection?.enrollment.id == enrollment.id }
         if let live = panes.first(where: { $0.hostSession() != nil }) {
             syncHostSessionsIfNeeded(live)
@@ -877,47 +924,48 @@ extension MemtermAppDelegate {
         }
     }
 
-    /// Revives each remembered agent: a gone session is started again with
-    /// its resume command; a live one whose agent quit gets it typed and run.
+    /// Revives each remembered agent whose session is gone: the keeper
+    /// starts it in a new session in its recorded folder. A session still
+    /// there is never typed into. Needs a keeper that answers as v3+ (an
+    /// older server still running on the host would type into a shell).
     nonisolated static func reviveHostAgents(connection: HostConnection, generation: HostConnection.Generation,
-                                             skipping closed: Set<String>) -> RestoreReport {
-        var report = RestoreReport()
-        guard let data = runHolder(HostHolder.listCommand(), connection: connection, generation: generation),
-              let listing = HostHolder.parseListing(data) else {
-            report.failed.append("the keeper did not answer")
-            return report
-        }
-        var targets = listing.gone.map { ($0.id, $0.kind, $0.cwd) }
-        for session in listing.sessions {
-            guard let agent = session.agent else { continue }
-            let shells: Set<String> = ["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"]
-            let front = (session.cmd.first.map { ($0 as NSString).lastPathComponent } ?? "")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-            if shells.contains(front) { targets.append((session.id, agent.kind, agent.cwd)) }
-        }
-        for (id, kind, cwd) in targets where !closed.contains(id) {
-            let name = "\(kind) in \((cwd as NSString).lastPathComponent)"
-            guard let command = HostHolder.reviveCommand(id: id),
-                  let reply = runHolder(command, connection: connection, generation: generation) else {
-                report.failed.append(name)
-                continue
-            }
-            guard let state = HostHolder.parseRevive(reply) else {
-                if String(decoding: reply, as: UTF8.self).contains("unknown op") { report.olderKeeper = true }
-                else { report.failed.append(name) }
-                continue
-            }
-            if state != "running" { report.revived.append(name) }
-        }
-        return report
+                                             skipping closed: Set<String>,
+                                             cancellation: RestoreCancellation) -> RestoreReport {
+        HostRestoreRun.perform(
+            skipping: closed, cancellation: cancellation,
+            stillCurrent: { connection.currentGeneration()?.id == generation.id },
+            list: { runHolder(HostHolder.listCommand(), connection: connection, generation: generation)
+                .flatMap(HostHolder.parseListing) },
+            revive: { id in HostHolder.reviveCommand(id: id)
+                .flatMap { runHolder($0, connection: connection, generation: generation) }
+                .flatMap(HostHolder.parseRevive) },
+            settle: { Thread.sleep(forTimeInterval: 3) })
     }
 
     func showRestoreReport(_ report: RestoreReport, host: String) {
         var lines: [String] = []
         if !report.revived.isEmpty { lines.append("Started again: " + report.revived.joined(separator: ", ") + ".") }
-        if !report.failed.isEmpty { lines.append("Could not start: " + report.failed.joined(separator: ", ") + ".") }
+        if !report.cancelled.isEmpty { lines.append("Cancelled before starting: " + report.cancelled.joined(separator: ", ") + ".") }
+        if !report.unconfirmed.isEmpty {
+            lines.append("Asked to start, but the host didn't answer to confirm: " + report.unconfirmed.joined(separator: ", ") + ".")
+        }
+        if !report.notTried.isEmpty {
+            lines.append("Not tried, the connection changed: " + report.notTried.joined(separator: ", ") + ". Use Restore Sessions again.")
+        }
+        if report.inventoryUnreadable {
+            lines.append("\(host)'s list of saved sessions (~/.memterm/holder/agents.json) can't be read, so nothing was started.")
+        }
+        if !report.exitedRightAway.isEmpty {
+            lines.append("Started but exited right away (see its tab): " + report.exitedRightAway.joined(separator: ", ") + ".")
+        }
+        if !report.missingFolders.isEmpty {
+            lines.append("Not started, its folder is gone: " + report.missingFolders.joined(separator: ", ") + ".")
+        }
+        if !report.shells.isEmpty {
+            lines.append("Open at a prompt (press ⌘R in the tab to resume): " + report.shells.joined(separator: ", ") + ".")
+        }
         if report.olderKeeper {
-            lines.append("\(host) is running an older session keeper that doesn't remember agents. It updates once its current sessions end.")
+            lines.append("\(host) is still running an older session keeper, so nothing was started. It updates once its current sessions end; until then, resume from each tab with ⌘R.")
         }
         if lines.isEmpty { lines.append("Every session on \(host) is already open and running.") }
         let alert = NSAlert()
@@ -931,6 +979,7 @@ extension MemtermAppDelegate {
         guard let store = memory?.store else { return }
         let hostId = connection.enrollment.id
         var known = store.allPaneIds().union(store.closedHostSessions(enrollmentId: hostId))
+            .union(closedHostSessionsThisRun)
         for tab in controllers { for pane in tab.allPanes() { known.insert(pane.paneId) } }
         let found = sessions.filter { !known.contains($0.id) }.sorted { $0.created < $1.created }
         guard !found.isEmpty else { return }
@@ -972,21 +1021,47 @@ extension MemtermAppDelegate {
     static var buildIdentity: String { "\(BuildStamp.version) (\(BuildStamp.gitHash)) \(BuildStamp.buildTimeUTC)" }
 
     /// Before Sparkle swaps the app: flush the journal and keep a copy of the
-    /// database in `update-snapshots/` (the newest five are kept).
-    func snapshotBeforeUpdate(to version: String) {
+    /// database in `update-snapshots/` (the newest five good ones are kept).
+    /// Started when the update finishes downloading, off the main thread;
+    /// at install it waits at most a few seconds for that copy, so a slow
+    /// disk never holds the installer up. A copy is written under a
+    /// `.partial` name and only renamed to `.db` once VACUUM INTO succeeded;
+    /// older copies are pruned only after a new one is in place.
+    func snapshotBeforeUpdate(to version: String, waitSeconds: Double = 0) {
         guard let engine = memory else { return }
-        engine.flushSync()
-        let dir = MemoryEngine.baseDir.appendingPathComponent("update-snapshots")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
-                                                 attributes: [.posixPermissions: 0o700])
-        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let safeVersion = String(version.filter { $0.isLetter || $0.isNumber || $0 == "." }.prefix(32))
-        let path = dir.appendingPathComponent("\(stamp)-before-\(safeVersion).db").path
-        engine.store.backup(to: path)
-        engine.store.setMeta("update_snapshot", path)
-        let old = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
-            .filter { $0.hasSuffix(".db") }.sorted().dropLast(5)
-        for name in old { try? FileManager.default.removeItem(at: dir.appendingPathComponent(name)) }
+        if updateSnapshotTask == nil || updateSnapshotVersion != safeVersion {
+            // At download time the journal is flushed first. At install time
+            // (no copy was started) nothing runs on the main thread before the
+            // bounded wait: the copy takes what is already written.
+            if waitSeconds == 0 { engine.flushSync() }
+            let store = engine.store
+            let dir = MemoryEngine.baseDir.appendingPathComponent("update-snapshots")
+            updateSnapshotVersion = safeVersion
+            updateSnapshotTask = Task.detached(priority: .utility) {
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                         attributes: [.posixPermissions: 0o700])
+                let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+                let final = dir.appendingPathComponent("\(stamp)-before-\(safeVersion).db")
+                let partial = dir.appendingPathComponent("\(stamp)-before-\(safeVersion).db.partial")
+                try? FileManager.default.removeItem(at: partial)
+                guard store.backup(to: partial.path),
+                      (try? FileManager.default.moveItem(at: partial, to: final)) != nil else {
+                    try? FileManager.default.removeItem(at: partial)
+                    return nil
+                }
+                let old = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
+                    .filter { $0.hasSuffix(".db") }.sorted().dropLast(5)
+                for name in old { try? FileManager.default.removeItem(at: dir.appendingPathComponent(name)) }
+                store.setMeta("update_snapshot", final.path)
+                return final.path
+            }
+        }
+        guard waitSeconds > 0, let task = updateSnapshotTask else { return }
+        // Install time: give a copy already under way a short moment.
+        let done = DispatchSemaphore(value: 0)
+        Task.detached { _ = await task.value; done.signal() }
+        _ = done.wait(timeout: .now() + waitSeconds)
     }
 
     /// First launch of a new version: offer to bring every active session
@@ -1018,8 +1093,7 @@ extension MemtermAppDelegate {
         }
         let saved = store.hostEnrollments()
         let newEndpoints = HostEndpoint.uniqueSSHDestinations(sshArgvs).filter { endpoint in
-            !saved.contains { $0.user == endpoint.user && $0.hostname == endpoint.hostname
-                && $0.port == endpoint.port && $0.sshAlias == endpoint.alias }
+            !saved.contains { endpoint.isSameHost(user: $0.user, hostname: $0.hostname, port: $0.port, alias: $0.sshAlias) }
         }
         let hostLabels = saved.map(\.label) + newEndpoints.map(\.label)
         guard previous != current, previous != nil || !workspaces.isEmpty,
@@ -1047,17 +1121,99 @@ extension MemtermAppDelegate {
 
     func restoreAllSessions(workspaces: [String], hosts: [HostEnrollmentRow]) {
         for id in workspaces where !materializedWorkspaceIds.contains(id) { materializeHidden(id) }
-        // Give the restored shells a moment to start before the commands go in.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self else { return }
-            // Agents only: an old plain-ssh tab is not redialed (its host's
-            // own Restore Sessions brings that work back properly).
-            for pane in self.controllers.flatMap({ $0.allPanes() }) {
-                guard let command = pane.pendingResumeCommand,
-                      let first = command.split(separator: " ").first, Self.agentAdapters.contains(String(first)) else { continue }
-                if self.typeResumeOffer(into: pane) != nil { pane.send(txt: "\r") }
+        // The approved set, fixed now: local panes of the approved
+        // workspaces whose resume offer is the one restore armed, for an
+        // agent. Nothing chosen later (another offer, a Hosts pane, a pane
+        // opened meanwhile) is ever typed into.
+        let approved = Set(workspaces)
+        let targets: [RestoreAllTarget] = controllers.filter { approved.contains($0.workspaceId) }.flatMap { tab in
+            tab.allPanes().compactMap { pane -> RestoreAllTarget? in
+                guard pane.hostConnection == nil, pane.hostSlotEnrollmentId == nil, pane.humanInputCount == 0,
+                      let command = pane.pendingResumeCommand, command == pane.restoredCarry.armedCommand,
+                      let first = command.split(separator: " ").first, Self.agentAdapters.contains(String(first))
+                else { return nil }
+                return RestoreAllTarget(pane: pane, command: command)
             }
-            for host in hosts { self.restoreHostSessions(host) }
         }
+        for host in hosts { restoreHostSessions(host) }
+        guard !targets.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            var waiting = targets
+            // Each pane runs its command once its own shell is in front and
+            // it has had a moment to draw its prompt; up to 15 seconds.
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            for _ in 0..<30 where !waiting.isEmpty {
+                guard let self else { return }
+                waiting = waiting.filter { target in
+                    switch self.restoreAllReadiness(target) {
+                    case .ready(let folder):
+                        self.handOffToShell(target, folder: folder)
+                        return false
+                    case .gone: return false
+                    case .notYet: return true
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+
+    /// Counts each key press into the pane that receives it, so Restore All
+    /// can tell the person started typing there.
+    func installHumanInputMonitor() {
+        guard humanInputMonitor == nil else { return }
+        humanInputMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            (event.window?.firstResponder as? PaneView)?.humanInputCount += 1
+            return event
+        }
+    }
+
+    struct RestoreAllTarget {
+        let pane: PaneView
+        let command: String
+    }
+
+    enum RestoreAllReadiness: Equatable { case ready(folder: String), notYet, gone }
+
+    /// The command goes to the pane's own shell through its private pipe
+    /// (ShellIntegration): the shell runs it only if its line is empty and it
+    /// is in `folder`. memterm never presses Return into a line it can't
+    /// see; its one marker byte answers the shell's "armed" and is never
+    /// handled by the person's key bindings. A skipped run keeps ⌘R.
+    func handOffToShell(_ target: RestoreAllTarget, folder: String) {
+        guard let dir = memory?.historyDir else { return }
+        let pipe = dir.appendingPathComponent(ShellIntegration.histSafePaneId(target.pane.paneId) + ".restore").path
+        let handoff = RestoreHandoff(command: target.command, inputCount: target.pane.humanInputCount)
+        target.pane.restoreHandoff = handoff
+        if !handoff.send(toPipe: pipe, folder: folder) { target.pane.restoreHandoff = nil }
+    }
+
+    /// Affirmative evidence that the line is empty and the shell is reading
+    /// it: still the same pane and armed offer; nothing has ever been typed,
+    /// pasted or sent from the phone into it; the shell has drawn its prompt
+    /// (an OSC 133 prompt mark, so startup scripts are done); its zsh watches
+    /// its restore pipe, and checks the line and folder itself; the shell,
+    /// not another program, owns the terminal; and the folder the offer was
+    /// made for is verified now, as ⌘R does (a startup hook may have cd'd
+    /// before the next poll). A pane without these is never sent anything:
+    /// its ⌘R offer stays.
+    func restoreAllReadiness(_ target: RestoreAllTarget) -> RestoreAllReadiness {
+        let pane = target.pane
+        guard controllers.contains(where: { $0.allPanes().contains { $0 === pane } }),
+              pane.hostConnection == nil,
+              pane.pendingResumeCommand == target.command, pane.restoredCarry.armedCommand == target.command,
+              pane.humanInputCount == 0 else { return .gone }
+        guard pane.restoreWidgetReady, pane.getTerminal().activeSemanticPromptOrigin != nil else { return .notYet }
+        guard let process = pane.process, process.running,
+              let pgid = ProcessInspector.foregroundPgid(masterFd: process.childfd),
+              pgid == process.shellPid else { return .notYet }
+        // The cwd recheck ⌘R uses; it may disarm the offer, so look again.
+        guard memory?.restoreOfferMayType(pane) == true else { return .notYet }
+        guard pane.pendingResumeCommand == target.command else { return .gone }
+        let folder = pane.restoredCarry.armedSurvivesCd
+            ? ProcessInspector.cwd(of: process.shellPid).map(RestoredCarry.real)
+            : pane.restoredCarry.startedCwd
+        guard let folder else { return .notYet }
+        return .ready(folder: folder)
     }
 }

@@ -291,6 +291,72 @@ public enum ShellIntegration {
           && bindkey -M $_memterm_km '^[[<' _memterm_drop_mouse_report
       done
       unset _memterm_km
+      # Restore All (founder decision 2026-12-08; Codex review 2026-12-13).
+      # This pane's shell owns a private pipe (0600, in the history folder)
+      # that its line editor watches (zle -F). memterm writes three lines: an
+      # id (echoed in every report, so memterm acts only on its own hand-off),
+      # the folder the command belongs to, and the command. They are checked here,
+      # where the line is known: the line being edited is EMPTY, the shell is
+      # in that folder, and the text is a plain agent resume. Otherwise
+      # nothing changes and memterm keeps its ⌘R offer.
+      # zle only leaves a line when a key arrives, so the check ends the
+      # (empty) line with send-break and memterm answers with one marker byte
+      # (Ctrl-]). While a break is pending the key's own binding never runs.
+      # At the start of the next line the command runs only if the key that
+      # arrived was that marker and the line is still empty in that folder;
+      # any other key (the person typing at that instant) is replayed as
+      # typed and nothing runs. A nested zsh leaves the pipe to the pane's
+      # own shell.
+      if [[ "${MEMTERM_RESTORE_SHELL:-$$}" == "$$" ]] && zle -F 2>/dev/null >/dev/null \\
+          && autoload -Uz add-zle-hook-widget 2>/dev/null; then
+        typeset -g _memterm_restore_pipe="$MEMTERM_HIST_DIR/${MEMTERM_PANE_ID//[^A-Za-z0-9-]/_}.restore"
+        typeset -gi _memterm_restore_fd=-1
+        typeset -g _memterm_restore_cmd="" _memterm_restore_dir="" _memterm_restore_id=""
+        command rm -f -- "$_memterm_restore_pipe" 2>/dev/null
+        if command mkfifo -m 600 -- "$_memterm_restore_pipe" 2>/dev/null \\
+            && { exec {_memterm_restore_fd}<>"$_memterm_restore_pipe" } 2>/dev/null; then
+          # (The braces keep 2>/dev/null to this line: on a bare exec it
+          # would silence the shell's stderr for good.)
+          export MEMTERM_RESTORE_SHELL=$$
+          _memterm_restore_run() {
+            local id dir cmd
+            IFS= read -r -t 1 -u $_memterm_restore_fd id || return 0
+            IFS= read -r -t 1 -u $_memterm_restore_fd dir || return 0
+            IFS= read -r -t 1 -u $_memterm_restore_fd cmd || return 0
+            [[ "$id" =~ '^[A-Za-z0-9-]{1,64}$' ]] || return 0
+            if [[ -z "$BUFFER" && -n "$dir" && "${PWD:A}" == "${dir:A}" \\
+                  && "$cmd" =~ '^(claude|codex|gemini|hermes) [A-Za-z0-9 ._:/=-]+$' ]]; then
+              _memterm_restore_cmd="$cmd"
+              _memterm_restore_dir="$dir"
+              _memterm_restore_id="$id"
+              print -n "\\e]7502;restore=armed;id=$id\\a"
+              zle send-break
+            else
+              print -n "\\e]7502;restore=skipped;id=$id\\a"
+            fi
+          }
+          _memterm_restore_line_init() {
+            [[ -n "$_memterm_restore_cmd" ]] || return 0
+            local cmd="$_memterm_restore_cmd" dir="$_memterm_restore_dir" id="$_memterm_restore_id"
+            _memterm_restore_cmd="" _memterm_restore_dir="" _memterm_restore_id=""
+            if [[ "$KEYS" == $'\\x1d' && -z "$BUFFER" && "${PWD:A}" == "${dir:A}" ]]; then
+              print -n "\\e]7502;restore=ran;id=$id\\a"
+              BUFFER="$cmd"
+              zle .accept-line
+            else
+              print -n "\\e]7502;restore=skipped;id=$id\\a"
+              [[ "$KEYS" == $'\\x1d' ]] || zle -U -- "$KEYS"
+            fi
+          }
+          zle -N _memterm_restore_run
+          zle -N _memterm_restore_line_init
+          add-zle-hook-widget line-init _memterm_restore_line_init
+          zle -F -w $_memterm_restore_fd _memterm_restore_run
+          _memterm_restore_cleanup() { command rm -f -- "$_memterm_restore_pipe" 2>/dev/null }
+          add-zsh-hook zshexit _memterm_restore_cleanup
+          printf '\\e]7502;restore-widget=1\\a'
+        fi
+      fi
       add-zsh-hook preexec _memterm_preexec
       add-zsh-hook precmd _memterm_seed
       add-zsh-hook precmd _memterm_precmd

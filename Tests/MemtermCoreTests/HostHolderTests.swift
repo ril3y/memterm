@@ -92,10 +92,52 @@ final class HostHolderTests: XCTestCase {
         let old = HostHolder.parseListing(Data(#"{"ok":true,"v":1,"sessions":[{"id":"p1","pid":7,"created":5,"title":"","attached":0,"cwd":"/h","cmd":["-bash"]}]}"#.utf8))
         XCTAssertNil(old?.sessions.first?.agent)
         XCTAssertEqual(old?.gone, [])
+        XCTAssertEqual(old?.version, 1, "an older keeper is told apart, so revive is not sent to it")
+        XCTAssertLessThan(old?.version ?? 0, HostHolder.safeReviveVersion)
+    }
+
+    /// Codex review 2026-12-13: a host whose saved-agent file can't be read
+    /// says so, and an empty `gone` then is not "nothing to restore".
+    func testListingTellsAnUnreadableInventoryApart() {
+        let unreadable = HostHolder.parseListing(Data(#"{"ok":true,"v":3,"sessions":[],"gone":[],"inventory":false}"#.utf8))
+        XCTAssertEqual(unreadable?.inventoryReadable, false)
+        let readable = HostHolder.parseListing(Data(#"{"ok":true,"v":3,"sessions":[],"gone":[],"inventory":true}"#.utf8))
+        XCTAssertEqual(readable?.inventoryReadable, true)
+        let older = HostHolder.parseListing(Data(#"{"ok":true,"v":2,"sessions":[],"gone":[]}"#.utf8))
+        XCTAssertEqual(older?.inventoryReadable, true, "older keepers never reported it")
+    }
+
+    /// Codex review 2026-12-13: "exited right away" only on positive
+    /// evidence; a missing argv or another program in front is unknown.
+    func testLaunchOutcomeNeedsEvidence() {
+        func listing(_ sessions: String) -> HostHolder.Listing? {
+            HostHolder.parseListing(Data(#"{"ok":true,"v":3,"sessions":[\#(sessions)],"gone":[]}"#.utf8))
+        }
+        let base = #""id":"s1","pid":7,"created":5,"title":"","attached":0,"cwd":"/h""#
+        XCTAssertEqual(HostHolder.launchOutcome(id: "s1", kind: "codex", after: nil), .unknown, "no list came back")
+        XCTAssertEqual(HostHolder.launchOutcome(id: "s1", kind: "codex", after: listing("")), .exited, "the session is gone")
+        XCTAssertEqual(HostHolder.launchOutcome(id: "s1", kind: "codex",
+                                                after: listing("{\(base),\"cmd\":[\"-zsh\"],\"front\":\"shell\"}")), .exited)
+        XCTAssertEqual(HostHolder.launchOutcome(id: "s1", kind: "codex",
+                                                after: listing("{\(base),\"cmd\":[],\"front\":\"other\"}")), .unknown,
+                       "no argv is not evidence of an exit")
+        XCTAssertEqual(HostHolder.launchOutcome(id: "s1", kind: "codex",
+                                                after: listing("{\(base),\"cmd\":[]}")), .unknown, "an older keeper")
+        XCTAssertEqual(HostHolder.launchOutcome(id: "s1", kind: "codex",
+                                                after: listing("{\(base),\"cmd\":[\"vim\"],\"front\":\"other\"}")), .unknown)
+        XCTAssertEqual(HostHolder.launchOutcome(id: "s1", kind: "codex",
+                                                after: listing("{\(base),\"cmd\":[\"/usr/bin/codex\",\"resume\"],\"front\":\"other\"}")), .running)
+        XCTAssertEqual(HostHolder.launchOutcome(id: "s1", kind: "claude",
+                                                after: listing("{\(base),\"cmd\":[\"node\",\"/x/claude\"],\"front\":\"other\"}")), .running)
     }
 
     func testReviveReplies() {
-        XCTAssertEqual(HostHolder.parseRevive(Data(#"{"ok": true, "v": 2, "state": "started"}"#.utf8)), "started")
+        XCTAssertEqual(HostHolder.parseRevive(Data(#"{"ok": true, "v": 3, "state": "started", "pid": 9}"#.utf8)), .started)
+        XCTAssertEqual(HostHolder.parseRevive(Data(#"{"ok": true, "v": 3, "state": "shell"}"#.utf8)), .shell)
+        XCTAssertEqual(HostHolder.parseRevive(Data(#"{"ok": false, "error": "folder missing", "cwd": "/gone"}"#.utf8)),
+                       .folderMissing("/gone"))
+        // A v2 keeper typed into the shell: that reply is never accepted.
+        XCTAssertNil(HostHolder.parseRevive(Data(#"{"ok": true, "v": 2, "state": "typed"}"#.utf8)))
         XCTAssertNil(HostHolder.parseRevive(Data(#"{"ok": false, "error": "unknown op"}"#.utf8)))
         XCTAssertNil(HostHolder.parseRevive(Data(#"{"ok": true, "state": "exploded"}"#.utf8)))
         XCTAssertNil(HostHolder.reviveCommand(id: "a;b"))
@@ -106,11 +148,11 @@ final class HostHolderTests: XCTestCase {
     /// it remembered, and revive starts a keeper.
     func testGoneAgentsAreReportedWithoutAKeeper() throws {
         let dir = try tempDir()
-        let record = #"{"p9": {"kind": "hermes", "resume": "hermes --continue", "cwd": "/tmp", "at": 1}, "bad": {"kind": "x", "resume": "rm -rf ~", "cwd": "/"}}"#
+        let record = #"{"p9": {"kind": "hermes", "resume": "hermes --continue", "cwd": "/tmp", "at": 1}, "bad": {"kind": "x", "resume": "rm -rf ~", "cwd": "/"}, "guess": {"kind": "codex", "resume": "codex resume --last", "cwd": "/tmp"}}"#
         try record.write(toFile: dir + "/agents.json", atomically: true, encoding: .utf8)
         let (status, data) = try run(HostHolder.listCommand(), env: ["MEMTERM_HOLDER_DIR": dir])
         XCTAssertEqual(status, 0)
-        XCTAssertEqual(HostHolder.parseListing(data)?.gone.map(\.id), ["p9"], "a record that isn't a known resume command is ignored")
+        XCTAssertEqual(HostHolder.parseListing(data)?.gone.map(\.id), ["p9"], "a record that isn't an exact known resume command is ignored")
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir + "/sock"))
     }
 }
