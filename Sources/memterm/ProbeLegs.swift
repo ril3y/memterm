@@ -2002,6 +2002,14 @@ extension MemtermAppDelegate {
             onFailure: {
                 let live = panes(ofWorkspace: parkCwd.workspaceId)
                 print("UIPROBE-PARK-CWD setup panes=\(live.count) kernel_cwds=\(live.map { kernelCwd($0) ?? "nil" }) want=\(parkCwd.dirs)")
+                for (i, pane) in live.enumerated() {
+                    let p = pane.process
+                    let pid = p?.shellPid ?? -1
+                    let screen = String(decoding: pane.visibleScreenBytes(live: true).bytes, as: UTF8.self)
+                        .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }.suffix(6).joined(separator: " | ")
+                    print("UIPROBE-PARK-PANE \(i) process=\(p != nil) running=\(p?.running ?? false) pid=\(pid) alive=\(pid > 0 && kill(pid, 0) == 0) cwd=\(pid > 0 ? ProcessInspector.cwd(of: pid) ?? "nil" : "-") screen=\(screen.debugDescription)")
+                }
                 cleanUpParkCwd()
             }))
 

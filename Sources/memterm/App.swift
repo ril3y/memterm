@@ -82,7 +82,7 @@ final class ProbeAppDelegate: NSObject, NSApplicationDelegate, LocalProcessTermi
 
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         let shellName = (shell as NSString).lastPathComponent
-        termView.startProcess(executable: shell, execName: "-\(shellName)")
+        termView.startProcessKeepingMasterPrivate(executable: shell, execName: "-\(shellName)")
 
         // TESTING.md §2.7: every perf gate log self-identifies its binary and
         // records occlusion state so numbers are interpretable.

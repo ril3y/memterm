@@ -552,7 +552,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         if let restoredId { pane.paneId = restoredId }
         pane.hostSlotEnrollmentId = enrollment.id
         let safe = label.filter { $0.isASCII && !$0.isNewline && $0 != "'" && $0 != "%" && $0 != "\\" }
-        pane.startProcess(executable: "/bin/sh", args: ["-c",
+        pane.startProcessKeepingMasterPrivate(executable: "/bin/sh", args: ["-c",
             "printf '\\r\\n[memterm] This session is on \(safe), but its connection could not be set up. Press Enter to close it.\\r\\n'; read _"],
             environment: nil, execName: "sh", currentDirectory: NSHomeDirectory())
         return pane
@@ -592,7 +592,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         pane.hostWakeDirectory = wake
         // Without a verified wake folder the wrapper uses a path nothing can
         // write to, so only the person's Return wakes it.
-        pane.startProcess(executable: "/bin/sh",
+        pane.startProcessKeepingMasterPrivate(executable: "/bin/sh",
                           args: connection.paneWrapperArguments(waitFirst: restoredId != nil,
                                                                 wakeDirectory: wake ?? "/nonexistent/memterm-wake",
                                                                 lockCommand: [Bundle.main.executablePath ?? CommandLine.arguments[0],
@@ -852,7 +852,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             let base = environment ?? Terminal.getEnvironmentVariables(termName: "xterm-256color")
             environment = AgentMailServer.strippingMailEnvironment(base) + mail
         }
-        pane.startProcess(executable: shell, environment: environment,
+        pane.startProcessKeepingMasterPrivate(executable: shell, environment: environment,
                           execName: "-\(shellName)", currentDirectory: cwd)
     }
 
