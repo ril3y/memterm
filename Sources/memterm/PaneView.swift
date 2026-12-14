@@ -641,8 +641,10 @@ class PaneView: LocalProcessTerminalView {
     nonisolated private static func runUpload(source: (path: String, fd: Int32, size: Int), connection: HostConnection,
                                               generation: HostConnection.Generation) -> Result<String, UploadFailure> {
         let name = ImagePaste.remoteFileName(forLocalPath: source.path)
-        // The reader owns its own descriptor and is its only closer.
-        let fd = dup(source.fd)
+        // The reader owns its own descriptor and is its only closer. A plain
+        // dup would clear close-on-exec and let a terminal started meanwhile
+        // inherit the file; F_DUPFD_CLOEXEC duplicates with the flag set.
+        let fd = fcntl(source.fd, F_DUPFD_CLOEXEC, 3)
         guard fd >= 0 else { return .failure(.unreadable) }
         let reader = SourceReader(fd: fd, size: source.size)
         let outcome = BoundedProcess.run(executable: "/usr/bin/ssh",
