@@ -49,4 +49,23 @@ final class PtyDescriptorsTests: XCTestCase {
     func testABadDescriptorIsReported() {
         XCTAssertFalse(PtyDescriptors.closeOnExec(-1))
     }
+
+    /// Codex review of 7f6e18b: a master SwiftTerm already handed to its
+    /// reader (a shell that exited at once) and an upload's pipe writer are
+    /// both open but unmarked when the next shell starts. The sweep that runs
+    /// before every start keeps both out of that shell, and leaves 0-2 alone.
+    func testTheSweepBeforeAStartKeepsMastersAndPipesOutOfTheNextShell() {
+        let master = openMaster()
+        var upload: [Int32] = [0, 0]
+        XCTAssertEqual(pipe(&upload), 0)
+        defer { close(master); close(upload[0]); close(upload[1]) }
+        XCTAssertTrue(childSees(master), "precondition: unmarked master inherited")
+        XCTAssertTrue(childSees(upload[1]), "precondition: unmarked pipe writer inherited")
+        XCTAssertGreaterThanOrEqual(PtyDescriptors.closeOnExecAll(), 3)
+        XCTAssertFalse(childSees(master))
+        XCTAssertFalse(childSees(upload[1]))
+        for std: Int32 in 0...2 where fcntl(std, F_GETFD) >= 0 {
+            XCTAssertEqual(fcntl(std, F_GETFD) & FD_CLOEXEC, 0, "fd \(std) stays inheritable")
+        }
+    }
 }

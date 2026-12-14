@@ -72,6 +72,11 @@ public enum BoundedProcess {
         guard pipe(&inPipe) == 0 else { return outcome }
         guard pipe(&outPipe) == 0 else { closeAll(inPipe); return outcome }
         guard pipe(&errPipe) == 0 else { closeAll(inPipe + outPipe); return outcome }
+        // Kept out of every other child from the start: a terminal started
+        // meanwhile (its child closes nothing before execve) would otherwise
+        // hold the stdin writer and delay the EOF this child waits for. The
+        // dup2s below still hand this child its copies.
+        for fd in inPipe + outPipe + errPipe { PtyDescriptors.closeOnExec(fd) }
 
         var actions: posix_spawn_file_actions_t?
         var attributes: posix_spawnattr_t?
