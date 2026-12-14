@@ -63,6 +63,10 @@ class PaneView: LocalProcessTerminalView {
     var shellPath: String?
     /// Set on a Hosts pane: the host's shared SSH connection (2026-12-07).
     var hostConnection: HostConnection?
+    /// Spec 2026-12-14: the host this pane's agent runs on, for the Agents
+    /// list (a Hosts tab's label, an ssh tab's destination); nil on this Mac.
+    /// Set by the 2 s poll.
+    var agentHost: String?
     /// The agent this Hosts pane runs on its host, as journaled.
     var hostAgentMemory: HostAgentMemory?
     /// A restored Hosts pane's resume command, armed for ⌘R once connected.

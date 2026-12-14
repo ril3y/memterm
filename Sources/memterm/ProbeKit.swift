@@ -710,3 +710,10 @@ func probeCountPixels(_ rep: NSBitmapImageRep,
     }
     return count
 }
+
+extension NSView {
+    /// Every subview of type `T` below this view, depth first.
+    func descendants<T: NSView>(of type: T.Type) -> [T] {
+        subviews.flatMap { sub -> [T] in ((sub as? T).map { [$0] } ?? []) + sub.descendants(of: type) }
+    }
+}

@@ -323,7 +323,8 @@ final class AgentStatusController {
                                   badge: tracker.badge(of: pane.paneId),
                                   label: controller.displayTitle, workspaceName: workspaceName,
                                   workspaceOrder: workspaceOrder,
-                                  tabOrder: controller.host?.tabs.firstIndex { $0 === controller } ?? 0)
+                                  tabOrder: controller.host?.tabs.firstIndex { $0 === controller } ?? 0,
+                                  host: pane.agentHost)
         }
         return AgentList.ordered(entries)
     }
@@ -348,13 +349,18 @@ final class AgentStatusController {
             none.isEnabled = false
             menu.addItem(none)
         }
-        for entry in entries {
-            let item = NSMenuItem(title: AgentList.menuTitle(entry),
-                                  action: #selector(MemtermAppDelegate.revealAgentItem(_:)),
-                                  keyEquivalent: "")
-            item.target = app
-            item.representedObject = entry.paneId
-            menu.addItem(item)
+        // Spec 2026-12-14: one section per host (this Mac first), each
+        // agent still one click away.
+        for group in AgentList.byHost(entries) {
+            menu.addItem(NSMenuItem.sectionHeader(title: AgentList.hostTitle(group.host)))
+            for entry in group.entries {
+                let item = NSMenuItem(title: AgentList.menuTitle(entry),
+                                      action: #selector(MemtermAppDelegate.revealAgentItem(_:)),
+                                      keyEquivalent: "")
+                item.target = app
+                item.representedObject = entry.paneId
+                menu.addItem(item)
+            }
         }
         // FR-66: messaging controls. A running shell is never enrolled in
         // place; a new tab is the way to get one that is.

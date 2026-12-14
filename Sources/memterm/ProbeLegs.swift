@@ -5279,7 +5279,10 @@ extension MemtermAppDelegate {
                 // renders its orange state dot.
                 self.agentStatus.publishList()
                 let listed = tab.host?.agentList.entries.first
-                let menuTitle = self.agentsMenu.items.first?.title ?? ""
+                // Grouped by host (spec 2026-12-14): the first agent item
+                // follows its host's section header.
+                let menuTitle = self.agentsMenu.items.first { $0.action != nil && $0.representedObject is String }?.title ?? ""
+                let menuHeader = self.agentsMenu.items.first?.isSectionHeader == true
                 var rendered = 0
                 var revealed = false
                 var lastReachable = false
@@ -5311,8 +5314,13 @@ extension MemtermAppDelegate {
                         }
                     }
                     let probeList = AgentListView(app: self)
+                    probeList.onStateChange = { [unowned probeList] in probeList.apply($0) }
+                    probeList.apply(AgentListViewState(sectionOpen: true, mode: .all))
                     probeList.update([listed])
-                    let renderWindow = renderHost(probeList, height: 60)
+                    // Opened (header + Hosts/All switch above the rows): tall
+                    // enough for one row; the short column below still has
+                    // room for under three of its six rows, so it must scroll.
+                    let renderWindow = renderHost(probeList, height: 110)
                     defer { renderWindow.close() }
                     if let row = probeList.probeRows().first {
                         if let rowRep = probeLayerBitmap(row) {
@@ -5338,8 +5346,9 @@ extension MemtermAppDelegate {
                                        workspaceOrder: 0, tabOrder: index)
                     }
                     let shortList = AgentListView(app: self)
+                    shortList.apply(AgentListViewState(sectionOpen: true, mode: .all))
                     shortList.update(many)
-                    let shortWindow = renderHost(shortList, height: 70)
+                    let shortWindow = renderHost(shortList, height: 120)
                     defer { shortWindow.close() }
                     if let last = shortList.probeRows().last {
                         last.scrollToVisible(last.bounds)
@@ -5349,6 +5358,70 @@ extension MemtermAppDelegate {
                         click(shortWindow, at: last.convert(NSPoint(x: last.bounds.midX, y: last.bounds.midY), to: nil))
                         lastReachable = asked == ["probe-agent-5"]
                     }
+                }
+                // Spec 2026-12-14 (agents by host): folded by default with the
+                // needs-you count on the header; Hosts mode shows a host row
+                // with its orange count and opens on a click; a long name
+                // stays on one line with its right-hand part whole.
+                var foldedOK = false
+                var hostRowOK = false
+                var hostOpens = false
+                var oneLine = false
+                var headerStable = false
+                if let listed {
+                    let remote = AgentListEntry(paneId: "probe-remote-agent", kind: listed.kind, badge: .blocked,
+                                                label: "remote", workspaceName: listed.workspaceName,
+                                                workspaceOrder: 0, tabOrder: 99, host: "probe-zeus")
+                    let folded = AgentListView(app: self)
+                    folded.onStateChange = { [unowned folded] in folded.apply($0) }
+                    folded.update(AgentList.ordered([listed, remote]))
+                    foldedOK = !folded.isHidden && !folded.probeHeader.open && folded.probeHeader.count == 2
+                        && folded.probeHeader.needsYou == 2 && folded.probeRows().isEmpty && folded.probeHostRows().isEmpty
+                    // Re-configuring the long-lived header (every badge change,
+                    // every window) must not pile up constraints on it.
+                    let before = folded.probeHeader.constraints.count
+                    for badge in [AgentBadge.working, .done, .blocked, .none, .blocked] {
+                        let changed = AgentListEntry(paneId: remote.paneId, kind: remote.kind, badge: badge,
+                                                     label: remote.label, workspaceName: remote.workspaceName,
+                                                     workspaceOrder: 0, tabOrder: 99, host: remote.host)
+                        folded.update(AgentList.ordered([listed, changed]))
+                    }
+                    headerStable = folded.probeHeader.constraints.count == before
+                    folded.probeHeader.onClick()
+                    let hosts = folded.probeHostRows()
+                    let zeus = hosts.first { $0.name == "probe-zeus" }
+                    hostRowOK = folded.state.sectionOpen && hosts.count == 2 && hosts.first?.name == nil
+                        && zeus?.needsYou == 1 && zeus?.count == 1 && folded.probeRows().isEmpty
+                    zeus?.onClick()
+                    hostOpens = folded.probeRows().map(\.entry.paneId) == ["probe-remote-agent"]
+
+                    let long = AgentListEntry(paneId: "probe-long-agent", kind: listed.kind, badge: .working,
+                                              label: String(repeating: "a very long agent tab name ", count: 4),
+                                              workspaceName: listed.workspaceName, workspaceOrder: 0, tabOrder: 0,
+                                              host: "probe-host-with-a-long-name")
+                    let narrow = AgentListView(app: self)
+                    narrow.apply(AgentListViewState(sectionOpen: true, mode: .all))
+                    narrow.update([long])
+                    let screens = NSScreen.screens.reduce(NSRect.null) { $0.union($1.frame) }
+                    let window = NSWindow(contentRect: NSRect(x: screens.maxX + 2000, y: screens.minY, width: 180, height: 90),
+                                          styleMask: [.borderless], backing: .buffered, defer: false)
+                    window.isReleasedWhenClosed = false
+                    window.contentView = narrow
+                    window.orderFrontRegardless()
+                    narrow.layoutSubtreeIfNeeded()
+                    if let row = narrow.probeRows().first {
+                        let labels = row.descendants(of: NSTextField.self)
+                        let fits = labels.allSatisfy { $0.frame.height <= AgentListView.rowHeight }
+                        let detail = labels.last
+                        let whole = detail.map { $0.frame.width + 0.5 >= $0.intrinsicContentSize.width } ?? false
+                        let inside = labels.allSatisfy { row.convert($0.bounds, from: $0).maxX <= row.bounds.maxX + 0.5 }
+                        oneLine = labels.count == 2 && fits && whole && inside && row.frame.height == AgentListView.rowHeight
+                    }
+                    window.close()
+                }
+                print("UIPROBE-AGENT-HOSTS folded=\(foldedOK) host_row=\(hostRowOK) host_opens=\(hostOpens) one_line=\(oneLine) menu_header=\(menuHeader) header_constraints_stable=\(headerStable)")
+                guard foldedOK, hostRowOK, hostOpens, oneLine, menuHeader, headerStable else {
+                    throw ProbeFailure("the Agents list is not folded by host as designed (folded=\(foldedOK) host_row=\(hostRowOK) host_opens=\(hostOpens) one_line=\(oneLine) menu_header=\(menuHeader) header_constraints_stable=\(headerStable))")
                 }
                 print("UIPROBE-AGENT-LIST first=\(listed?.paneId == pane.paneId) state=\(listed.map { AgentList.stateLabel($0.badge) } ?? "none") menu_needs_you=\(menuTitle.hasSuffix("needs you")) row_orange_px=\(rendered) revealed=\(revealed) last_row_reachable=\(lastReachable)")
                 guard listed?.paneId == pane.paneId, listed?.badge == .blocked else {

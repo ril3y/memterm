@@ -248,6 +248,8 @@ check "fresh-default-sidebar-overflow-drop" "$LOG/probe-fresh-default.log" "UIPR
 check "fresh-default-tab-drop-gear" "$LOG/probe-fresh-default.log" "UIPROBE-TAB-DROP-GEAR gear_outside=true bare_new=true"
 # Founder ask 2026-11-29: Agents list (sidebar section + Window > Agents), needs-you first, click to jump.
 check "fresh-default-agent-list" "$LOG/probe-fresh-default.log" "UIPROBE-AGENT-LIST first=true state=needs you menu_needs_you=true row_orange_px=[0-9]+ revealed=true last_row_reachable=true"
+# Spec 2026-12-14: the Agents list folds by host (folded by default, host rows, one line per row).
+check "fresh-default-agent-hosts" "$LOG/probe-fresh-default.log" "UIPROBE-AGENT-HOSTS folded=true host_row=true host_opens=true one_line=true menu_header=true header_constraints_stable=true"
 # FR-66 agent mailbox end to end (zero PTY bytes to the recipient until it reads).
 check "fresh-default-agent-mail" "$LOG/probe-fresh-default.log" "UIPROBE-AGENT-MAIL socket_0600=true recipient_zero_input=true badge=true read=true badge_cleared=true sender_status_read=true fifo_peek_and_take=true retry_wakes_nobody=true multi_message=true legacy_refused=true pause_cancelled_wait=true socket_gone_on_pause=true half_request_closed=true reenabled_healthy_client=true"
 check "fresh-default-tab-drag-chip" "$LOG/probe-fresh-default.log" "UIPROBE-TAB-DRAG-CHIP highlighted=true moved=true cleared=true own_noop=true release_rechecked=true accent_px=[0-9]+ axis=vertical"

@@ -149,6 +149,18 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     // -- Agent status (FR-61/62) --
     /// Agent state per pane, the tab/chip/Dock indicators, and alerts.
     /// Probe and smoke runs get a recording sink: no banners, sounds or Dock.
+    /// Spec 2026-12-14: the sidebar Agents list's fold and mode, shared by
+    /// every window, saved in the state database (folded by default).
+    private(set) lazy var agentListState = AgentListViewState(json: memory?.store.getMeta(Self.agentListStateKey))
+    static let agentListStateKey = "agents_list_view"
+
+    func setAgentListState(_ state: AgentListViewState) {
+        guard state != agentListState else { return }
+        agentListState = state
+        memory?.store.setMeta(Self.agentListStateKey, state.json)
+        for host in hosts { host.applyAgentListState(state) }
+    }
+
     private(set) lazy var agentStatus: AgentStatusController = {
         let sink: AgentAlertSink = (ProbeSupport.isUIProbe || smokeMode)
             ? RecordingAgentAlertSink() : SystemAgentAlertSink(app: self)

@@ -238,6 +238,7 @@ final class MemoryEngine {
             pane.setHostsOffer(nil)
             pane.lastClaudeSessionId = nil
             pane.agentKind = nil
+            pane.agentHost = AgentList.agentHost(hostsLabel: pane.hostConnection?.enrollment.label, argv: nil)
             return
         }
         let exe = argv[0]
@@ -260,6 +261,7 @@ final class MemoryEngine {
         }
         // An agent on a host (Hosts tab or plain ssh): the local process is
         // ssh, so recognize it from its title and on-screen UI instead.
+        pane.agentHost = AgentList.agentHost(hostsLabel: pane.hostConnection?.enrollment.label, argv: argv)
         if pane.agentKind == nil,
            pane.hostConnection != nil || (exe as NSString).lastPathComponent == "ssh" {
             pane.agentKind = RemoteAgentGuess.kind(title: pane.paneTitle, screen: pane.liveScreenText())

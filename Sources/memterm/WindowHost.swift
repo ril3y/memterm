@@ -210,6 +210,7 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
             listCap,
         ])
         agentList.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        agentList.apply(app.agentListState)
         agentList.update(app.agentStatus.currentList)
         blurView.translatesAutoresizingMaskIntoConstraints = false
         sideBarWidth = sideBar.widthAnchor.constraint(
@@ -741,6 +742,10 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
 
     func refreshAgentList(_ entries: [AgentListEntry]) {
         agentList.update(entries)
+    }
+
+    func applyAgentListState(_ state: AgentListViewState) {
+        agentList.apply(state)
     }
 
     func updateWorkspaceBar(workspaces: [WorkspaceRow], activeId: String,
