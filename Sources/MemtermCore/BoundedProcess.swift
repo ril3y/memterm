@@ -68,15 +68,14 @@ public enum BoundedProcess {
                            killGrace: TimeInterval = 3, outputLimit: Int, errorLimit: Int = 64 * 1024) -> Outcome {
         var outcome = Outcome()
         let until = Date().addingTimeInterval(deadline)
-        var inPipe: [Int32] = [-1, -1], outPipe: [Int32] = [-1, -1], errPipe: [Int32] = [-1, -1]
-        guard pipe(&inPipe) == 0 else { return outcome }
-        guard pipe(&outPipe) == 0 else { closeAll(inPipe); return outcome }
-        guard pipe(&errPipe) == 0 else { closeAll(inPipe + outPipe); return outcome }
-        // Kept out of every other child from the start: a terminal started
-        // meanwhile (its child closes nothing before execve) would otherwise
+        // Close-on-exec from birth, under the lock terminal starts take: a
+        // terminal's child closes nothing before execve and would otherwise
         // hold the stdin writer and delay the EOF this child waits for. The
         // dup2s below still hand this child its copies.
-        for fd in inPipe + outPipe + errPipe { PtyDescriptors.closeOnExec(fd) }
+        guard let i = PtyDescriptors.makePipe() else { return outcome }
+        guard let o = PtyDescriptors.makePipe() else { closeAll([i.read, i.write]); return outcome }
+        guard let e = PtyDescriptors.makePipe() else { closeAll([i.read, i.write, o.read, o.write]); return outcome }
+        var inPipe: [Int32] = [i.read, i.write], outPipe: [Int32] = [o.read, o.write], errPipe: [Int32] = [e.read, e.write]
 
         var actions: posix_spawn_file_actions_t?
         var attributes: posix_spawnattr_t?
