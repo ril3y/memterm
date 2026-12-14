@@ -33,7 +33,9 @@ final class TabStripView: NSVisualEffectView {
     private var layoutModel = TabStripSegments(entries: [], groups: [:], activeTabId: nil,
                                                labelWidth: { _ in 0 }, available: 0)
     private var groupLabels: [String: TabGroupLabelView] = [:]
-    private var groupUnderlines: [String: NSView] = [:]
+    /// Spec 2026-12-13: one tinted, bordered box per group, behind its
+    /// label and visible tabs.
+    private var groupBoxes: [String: TabGroupBoxView] = [:]
     /// FR-67 multi-selection (beside the host's selected tab).
     private var selection = TabSelection()
     /// A plain press inside a multi-selection clears it on mouse-up only if
@@ -170,8 +172,8 @@ final class TabStripView: NSVisualEffectView {
         for (id, view) in groupLabels where counts[id] == nil {
             view.removeFromSuperview()
             groupLabels[id] = nil
-            groupUnderlines[id]?.removeFromSuperview()
-            groupUnderlines[id] = nil
+            groupBoxes[id]?.removeFromSuperview()
+            groupBoxes[id] = nil
         }
         for (id, count) in counts {
             guard let group = app.tabGroups[id] else { continue }
@@ -181,11 +183,11 @@ final class TabStripView: NSVisualEffectView {
             view.configure(group: group, memberCount: count,
                            badge: TabStripSegments.collapsedBadge(badges[id] ?? []))
             groupLabels[id] = view
-            let line = groupUnderlines[id] ?? NSView()
-            line.wantsLayer = true
-            line.layer?.backgroundColor = MemtermAppDelegate.nsColor(hex: group.color).cgColor
-            if line.superview !== content { content.addSubview(line) }
-            groupUnderlines[id] = line
+            let box = groupBoxes[id] ?? TabGroupBoxView()
+            box.configure(color: MemtermAppDelegate.nsColor(hex: group.color),
+                          scale: CGFloat(app.chromeMetrics.scale))
+            if box.superview !== content { content.addSubview(box, positioned: .below, relativeTo: nil) }
+            groupBoxes[id] = box
         }
     }
 
@@ -254,15 +256,11 @@ final class TabStripView: NSVisualEffectView {
         let inset = (3 * CGFloat(app.chromeMetrics.scale)).rounded()
         let height = max(0, content.frame.height - 2 * inset - 1)
         var visible = Set<String>()
-        var labelIndex: [String: Int] = [:]
-        var lastMember: [String: Int] = [:]
         // One lookup pass per layout (resize and drag call this often).
         var itemByTab: [String: TabItemView] = [:]
-        var groupOfTab: [String: String] = [:]
         for item in items {
             guard let tab = item.tab else { continue }
             itemByTab[tab.tabId] = item
-            if let g = tab.tabGroupId { groupOfTab[tab.tabId] = g }
         }
         for (index, segment) in layoutModel.segments.enumerated() {
             let frame = NSRect(x: CGFloat(layoutModel.xOrigin(of: index)), y: inset,
@@ -270,10 +268,8 @@ final class TabStripView: NSVisualEffectView {
             switch segment {
             case .label(let id):
                 if !(labelDragged && draggedLabelId == id) { groupLabels[id]?.frame = frame }
-                labelIndex[id] = index
             case .tab(let id):
                 visible.insert(id)
-                if let g = groupOfTab[id] { lastMember[g] = index }
                 if let item = itemByTab[id], item !== floating { item.frame = frame }
             }
         }
@@ -286,16 +282,19 @@ final class TabStripView: NSVisualEffectView {
         selection.refresh(visibleOrder: visibleOrder)
         let marked = Set(selection.ids)
         for item in items { item.setInSelection(marked.contains(item.tab?.tabId ?? "")) }
-        // A thin line in the group color under an expanded group's tabs.
-        for (id, line) in groupUnderlines {
-            guard let start = labelIndex[id], let end = lastMember[id], app.tabGroups[id]?.collapsed == false else {
-                line.isHidden = true
+        // Each group's box wraps its label and visible tabs (only the pill,
+        // plus a still-visible active tab, when collapsed), 2pt above and
+        // below the items, inside the band.
+        let boxY = max(0, inset - 2)
+        let boxTop = min(content.frame.height - 1, inset + height + 2)
+        for (id, box) in groupBoxes {
+            guard let span = layoutModel.groupSpans[id] else {
+                box.isHidden = true
                 continue
             }
-            line.isHidden = false
-            let x0 = CGFloat(layoutModel.xOrigin(of: start))
-            let x1 = CGFloat(layoutModel.xOrigin(of: end) + layoutModel.width(of: end))
-            line.frame = NSRect(x: x0, y: max(0, inset - 2), width: x1 - x0, height: 2)
+            box.isHidden = false
+            box.frame = NSRect(x: CGFloat(span.x0), y: boxY,
+                               width: CGFloat(span.x1 - span.x0), height: max(0, boxTop - boxY))
         }
     }
 
@@ -717,6 +716,24 @@ final class TabStripView: NSVisualEffectView {
     func probeGroupLabelText(of groupId: String) -> String? { groupLabels[groupId]?.text }
     func probeGroupLabelView(_ groupId: String) -> TabGroupLabelView? { groupLabels[groupId] }
     /// A group label's frame in this strip's coordinates.
+    /// Border off and back on, so the probe can prove the border (not the
+    /// pill or a tab) is what paints the box's edge.
+    func probeSetGroupBoxBorder(_ groupId: String, on: Bool) {
+        groupBoxes[groupId]?.layer?.borderWidth = on ? TabGroupBoxView.borderWidth : 0
+    }
+    func probeGroupBoxFrame(of groupId: String) -> NSRect? {
+        guard let box = groupBoxes[groupId], !box.isHidden else { return nil }
+        return box.convert(box.bounds, to: self)
+    }
+    /// The group's box contains its label and every visible member tab
+    /// (all in content coordinates), and it has at least the label.
+    func probeGroupBoxEncloses(_ groupId: String) -> (encloses: Bool, parts: Int) {
+        guard let box = groupBoxes[groupId], !box.isHidden, let label = groupLabels[groupId] else { return (false, 0) }
+        let members = items.filter { $0.tab?.tabGroupId == groupId && !$0.isHidden }.map(\.frame)
+        let parts = [label.frame] + members
+        let room = box.frame.insetBy(dx: -0.5, dy: -0.5)
+        return (parts.allSatisfy { room.contains($0) }, parts.count)
+    }
     func probeGroupLabelFrame(of groupId: String) -> NSRect? {
         guard let view = groupLabels[groupId], !view.isHidden else { return nil }
         return view.convert(view.bounds, to: self)
@@ -801,6 +818,30 @@ final class TabStripView: NSVisualEffectView {
 /// The strip's clip view: vertical origin pinned at 0, horizontal origin
 /// clamped to the overflow range (0 when every tab fits), so no drag,
 /// autoscroll, wheel or inset can ever leave the tabs shifted.
+/// Spec 2026-12-13 (tab group enclosure, look A): the group color at low
+/// opacity with a border in the full color. Its corners nest around the
+/// tabs' (tab radius + the box padding). Never takes clicks: the padding is a
+/// gap, and the label and tabs above it handle their own.
+final class TabGroupBoxView: NSView {
+    static let fillAlpha: CGFloat = 0.16
+    static let borderWidth: CGFloat = 1.5
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func configure(color: NSColor, scale: CGFloat) {
+        layer?.backgroundColor = color.withAlphaComponent(Self.fillAlpha).cgColor
+        layer?.borderColor = color.cgColor
+        layer?.borderWidth = Self.borderWidth
+        layer?.cornerRadius = (6 * scale).rounded() + CGFloat(TabStripSegments.groupPadding)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 final class TabStripClipView: NSClipView {
     /// y always 0; x within the overflow range for a viewport `width` wide
     /// (0 when every tab fits).

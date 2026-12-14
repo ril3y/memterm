@@ -17,14 +17,26 @@ public enum TabStripDrop: Equatable, Sendable {
     case appendToGroup(String)
 }
 
+/// A group's box: its outer left and right edges in content coordinates,
+/// padding included.
+public struct TabGroupSpan: Equatable, Sendable {
+    public let x0: Double
+    public let x1: Double
+}
+
 public struct TabStripSegments: Equatable {
     public static let labelMaxWidth: Double = 160
     public static let labelMinWidth: Double = 28
+    /// Room inside a group's box on its left and right. Only group
+    /// boundaries get it, so a strip with no groups is unchanged.
+    public static let groupPadding: Double = 3
 
     public let segments: [TabStripSegment]
     public let tabWidth: Double
     public let needsScroll: Bool
     public let contentWidth: Double
+    /// One box per group drawn in this strip: its label and visible members.
+    public let groupSpans: [String: TabGroupSpan]
 
     private let entries: [TabGroupEntry]
     private let groups: [String: TabGroup]
@@ -45,14 +57,28 @@ public struct TabStripSegments: Equatable {
         self.entries = entries
         self.groups = groups
         var segments: [TabStripSegment] = []
+        // The group each segment belongs to (nil: ungrouped), recorded here
+        // so layout never searches the entries again.
+        var owner: [String?] = []
         var labeled = Set<String>()
         for entry in entries {
-            if let g = entry.groupId, groups[g] != nil, labeled.insert(g).inserted {
+            let g = entry.groupId.flatMap { groups[$0] != nil ? $0 : nil }
+            if let g, labeled.insert(g).inserted {
                 segments.append(.label(groupId: g))
+                owner.append(g)
             }
             if !Self.isHidden(entry, groups: groups, activeTabId: activeTabId) {
                 segments.append(.tab(tabId: entry.tabId))
+                owner.append(g)
             }
+        }
+        // Only a group's run that starts at its label gets the box. Mid-drag a
+        // member can sit past another group before release; it is drawn as
+        // an ordinary tab until the drop settles membership.
+        for i in owner.indices where owner[i] != nil {
+            let isLabel: Bool
+            if case .label = segments[i] { isLabel = true } else { isLabel = false }
+            if !isLabel, i == 0 || owner[i - 1] != owner[i] { owner[i] = nil }
         }
         self.segments = segments
         let labelWidths: [String: Double] = Dictionary(uniqueKeysWithValues: labeled.map {
@@ -61,10 +87,13 @@ public struct TabStripSegments: Equatable {
         let tabCount = segments.filter { if case .tab = $0 { return true } else { return false } }.count
         let labelTotal = labelWidths.values.reduce(0, +)
         let gaps = Double(max(0, segments.count - 1)) * TabStripLayout.tabGap
+        let padBefore = owner.indices.map { i in owner[i] != nil && (i == 0 || owner[i - 1] != owner[i]) }
+        let padAfter = owner.indices.map { i in owner[i] != nil && (i == owner.count - 1 || owner[i + 1] != owner[i]) }
+        let padding = Double(padBefore.filter { $0 }.count + padAfter.filter { $0 }.count) * Self.groupPadding
         var tabWidth = 0.0
         var belowMin = false
         if tabCount > 0, available > 0 {
-            let equal = (available - labelTotal - gaps) / Double(tabCount)
+            let equal = (available - labelTotal - gaps - padding) / Double(tabCount)
             let width = min(TabStripLayout.maxTabWidth, equal)
             if width < TabStripLayout.minTabWidth {
                 tabWidth = TabStripLayout.minTabWidth
@@ -76,19 +105,28 @@ public struct TabStripSegments: Equatable {
         self.tabWidth = tabWidth
         var origins: [Double] = []
         var widths: [Double] = []
+        var spans: [String: TabGroupSpan] = [:]
         var x = 0.0
-        for segment in segments {
+        for (i, segment) in segments.enumerated() {
             let w: Double
             switch segment {
             case .label(let g): w = labelWidths[g] ?? Self.labelMinWidth
             case .tab: w = tabWidth
             }
+            if padBefore[i] { x += Self.groupPadding }
             origins.append(x)
             widths.append(w)
-            x += w + TabStripLayout.tabGap
+            if let g = owner[i] {
+                let x0 = spans[g]?.x0 ?? x - Self.groupPadding
+                spans[g] = TabGroupSpan(x0: x0, x1: x + w + Self.groupPadding)
+            }
+            x += w
+            if padAfter[i] { x += Self.groupPadding }
+            x += TabStripLayout.tabGap
         }
         self.origins = origins
         self.widths = widths
+        self.groupSpans = spans
         let content = segments.isEmpty || (tabCount > 0 && available <= 0) ? 0 : x - TabStripLayout.tabGap
         self.contentWidth = content
         self.needsScroll = belowMin || (available > 0 && content > available + 1e-9)

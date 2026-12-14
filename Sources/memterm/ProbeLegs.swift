@@ -730,6 +730,47 @@ extension MemtermAppDelegate {
                 host.applyGroupOrder(TabGroupOrder.adding(members.map(\.tabId), to: id, in: host.entries()))
                 tabGroupsChanged(in: host)
                 strip.layoutSubtreeIfNeeded()
+                // Spec 2026-12-13: the group's box encloses its pill and tabs,
+                // and its border renders in the group color (layer render:
+                // cacheDisplay leaves out layer paint). The 16% fill never
+                // passes the orange test; only the border does.
+                // Orange pixels in a 2pt column on the box's edge, inside the
+                // box's own height and the bitmap.
+                func edgePixels(_ box: NSRect, atX x: CGFloat) -> Int {
+                    guard let rep = probeLayerBitmap(strip) else { return 0 }
+                    let scale = CGFloat(rep.pixelsWide) / max(strip.bounds.width, 1)
+                    let x0 = max(0, Int((max(box.minX, x - 1)) * scale))
+                    let x1 = min(rep.pixelsWide - 1, Int((min(box.maxX, x + 1)) * scale))
+                    // Bitmap rows run top-down; keep clear of the rounded corners.
+                    let top = max(0, Int((strip.bounds.height - box.maxY + 4) * scale))
+                    let bottom = min(rep.pixelsHigh - 1, Int((strip.bounds.height - box.minY - 4) * scale))
+                    guard x0 <= x1, top <= bottom else { return 0 }
+                    var count = 0
+                    for px in x0...x1 {
+                        for py in top...bottom {
+                            guard let c = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB),
+                                  c.alphaComponent > 0.5 else { continue }
+                            if c.redComponent > 0.75, c.redComponent - c.blueComponent > 0.35,
+                               c.greenComponent > c.blueComponent, c.redComponent > c.greenComponent { count += 1 }
+                        }
+                    }
+                    return count
+                }
+                // With the border, minus the same strip without it: what the
+                // border alone paints.
+                func borderPixels(atX x: CGFloat) -> (on: Int, off: Int) {
+                    guard let box = strip.probeGroupBoxFrame(of: id) else { return (0, 0) }
+                    let on = edgePixels(box, atX: x)
+                    strip.probeSetGroupBoxBorder(id, on: false)
+                    defer { strip.probeSetGroupBoxBorder(id, on: true) }
+                    return (on, edgePixels(box, atX: x))
+                }
+                let pad = CGFloat(TabStripSegments.groupPadding)
+                var expandedContains = false
+                var expandedBorder = (on: 0, off: 0)
+                let enclosure = strip.probeGroupBoxEncloses(id)
+                expandedContains = enclosure.encloses && enclosure.parts == 3
+                if let box = strip.probeGroupBoxFrame(of: id) { expandedBorder = borderPixels(atX: box.minX + 0.75) }
                 // One real click over the label text, on an inactive window.
                 let windowKey = host.window?.isKeyWindow == true
                 if ProbeSupport.quiet, NSApp.isActive || windowKey {
@@ -768,6 +809,13 @@ extension MemtermAppDelegate {
                     }
                 }
                 let collapsed = tabGroups[id]?.collapsed == true
+                var collapsedWraps = false
+                var collapsedBorder = (on: 0, off: 0)
+                if let box = strip.probeGroupBoxFrame(of: id), let pill = strip.probeGroupLabelFrame(of: id) {
+                    collapsedWraps = box.insetBy(dx: -0.5, dy: -0.5).contains(pill) && box.maxX <= pill.maxX + pad + 1
+                    collapsedBorder = borderPixels(atX: box.maxX - 0.75)
+                }
+                print("UIPROBE-TABGROUP-BOX expanded_contains=\(expandedContains) expanded_border_px=\(expandedBorder.on)/off=\(expandedBorder.off) collapsed_wraps_pill=\(collapsedWraps) collapsed_border_px=\(collapsedBorder.on)/off=\(collapsedBorder.off)")
                 strip.probeClickLabel(id)
                 let expandedAgain = tabGroups[id]?.collapsed == false
                     && members.allSatisfy { m in strip.probeSegments().contains(.tab(tabId: m.tabId)) }
@@ -776,6 +824,11 @@ extension MemtermAppDelegate {
                 tabGroupsChanged(in: host)
                 guard hitIsLabel, collapsed, hiddenGone, text.contains("▸ 2"), pidsBefore == pidsAfter, orange > 0, expandedAgain else {
                     throw ProbeFailure("label click did not collapse/expand the group cleanly")
+                }
+                // The box's edge must be at least 8 border pixels tall, and absent without the border.
+                guard expandedContains, expandedBorder.on >= 8, expandedBorder.off == 0,
+                      collapsedWraps, collapsedBorder.on >= 8, collapsedBorder.off == 0 else {
+                    throw ProbeFailure("group box does not enclose its tabs or its border did not render")
                 }
             }))
         // ⌘-number to a hidden tab expands its group; ⌃Tab skips hidden
