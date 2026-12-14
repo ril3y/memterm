@@ -717,18 +717,16 @@ final class HostConnectionTests: XCTestCase {
     /// CI 2026-12-14 (testOnlyOneLoginRunsAtATime saw 13): a command that
     /// exits before "go" closes the gate's read end, and writing "go" then
     /// killed the supervisor with SIGPIPE, before it reaped the child and
-    /// cleared the record. It must return the child's own status instead,
-    /// and the child must still get the default SIGPIPE.
+    /// cleared the record. It must return the child's own status instead.
     func testACommandThatExitsBeforeGoDoesNotKillTheSupervisor() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-pipe-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let lock = dir.appendingPathComponent("lock").path
         let pause = dir.appendingPathComponent("go-now").path
-        let sigpipe = dir.appendingPathComponent("sigpipe").path
-        // Records the child's SIGPIPE disposition, then exits at once without
-        // reading the gate.
-        let body = "trap -p PIPE > '\(sigpipe)'; exit 7"
+        let ran = dir.appendingPathComponent("ran").path
+        // Exits at once without reading the gate.
+        let body = "touch '\(ran)'; exit 7"
         let process = try lockRun(lock, ["/bin/sh", "-c", body], env: ["MEMTERM_HOSTS_LOCK_TEST_PAUSE": pause])
         var childPid: pid_t = 0
         for _ in 0..<250 {
@@ -740,7 +738,7 @@ final class HostConnectionTests: XCTestCase {
         }
         XCTAssertGreaterThan(childPid, 0, "child recorded")
         // The child is gone (a zombie until reaped) before the supervisor writes "go".
-        for _ in 0..<250 where FileManager.default.fileExists(atPath: sigpipe) == false {
+        for _ in 0..<250 where FileManager.default.fileExists(atPath: ran) == false {
             Thread.sleep(forTimeInterval: 0.02)
         }
         Thread.sleep(forTimeInterval: 0.3)
@@ -749,8 +747,22 @@ final class HostConnectionTests: XCTestCase {
         XCTAssertEqual(process.terminationReason, .exit, "the supervisor was killed by signal \(process.terminationStatus)")
         XCTAssertEqual(process.terminationStatus, 7, "the child's own status")
         XCTAssertFalse(FileManager.default.fileExists(atPath: lock + ".attempt"), "record cleared")
-        let disposition = (try? String(contentsOfFile: sigpipe, encoding: .utf8)) ?? "?"
-        XCTAssertFalse(disposition.contains("PIPE"), "the child keeps the default SIGPIPE, got: \(disposition)")
+    }
+
+    /// The supervisor ignores SIGPIPE; the command it starts must not inherit
+    /// that (Codex review 2026-12-14: checked by behavior, since `trap -p`
+    /// shows nothing for an inherited ignore). A child that sends itself
+    /// SIGPIPE dies of it (141), rather than surviving to exit 42.
+    func testTheCommandKeepsTheDefaultSIGPIPE() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-pipe-dfl-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let lock = dir.appendingPathComponent("lock").path
+        let process = try lockRun(lock, ["/bin/sh", "-c", #"kill -s PIPE "$$"; exit 42"#])
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationReason, .exit, "the supervisor itself exits normally")
+        XCTAssertEqual(process.terminationStatus, 128 + SIGPIPE, "the child died of SIGPIPE (42 means it was ignored)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lock + ".attempt"), "record cleared")
     }
 
     /// A recorded child whose start time can't be read but whose pid still
