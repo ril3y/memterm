@@ -714,6 +714,45 @@ final class HostConnectionTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.5)
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker), "no login started")
     }
+    /// CI 2026-12-14 (testOnlyOneLoginRunsAtATime saw 13): a command that
+    /// exits before "go" closes the gate's read end, and writing "go" then
+    /// killed the supervisor with SIGPIPE, before it reaped the child and
+    /// cleared the record. It must return the child's own status instead,
+    /// and the child must still get the default SIGPIPE.
+    func testACommandThatExitsBeforeGoDoesNotKillTheSupervisor() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-pipe-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let lock = dir.appendingPathComponent("lock").path
+        let pause = dir.appendingPathComponent("go-now").path
+        let sigpipe = dir.appendingPathComponent("sigpipe").path
+        // Records the child's SIGPIPE disposition, then exits at once without
+        // reading the gate.
+        let body = "trap -p PIPE > '\(sigpipe)'; exit 7"
+        let process = try lockRun(lock, ["/bin/sh", "-c", body], env: ["MEMTERM_HOSTS_LOCK_TEST_PAUSE": pause])
+        var childPid: pid_t = 0
+        for _ in 0..<250 {
+            if case .record(_, let child?) = HostsLockRecordProbe.read(lock + ".attempt"), child.pid > 0 {
+                childPid = child.pid
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertGreaterThan(childPid, 0, "child recorded")
+        // The child is gone (a zombie until reaped) before the supervisor writes "go".
+        for _ in 0..<250 where FileManager.default.fileExists(atPath: sigpipe) == false {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+        FileManager.default.createFile(atPath: pause, contents: nil)
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationReason, .exit, "the supervisor was killed by signal \(process.terminationStatus)")
+        XCTAssertEqual(process.terminationStatus, 7, "the child's own status")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lock + ".attempt"), "record cleared")
+        let disposition = (try? String(contentsOfFile: sigpipe, encoding: .utf8)) ?? "?"
+        XCTAssertFalse(disposition.contains("PIPE"), "the child keeps the default SIGPIPE, got: \(disposition)")
+    }
+
     /// A recorded child whose start time can't be read but whose pid still
     /// exists: pending, and zero commands start.
     func testAnUndeterminableEarlierLoginStaysPending() throws {

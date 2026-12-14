@@ -17,7 +17,8 @@ import Foundation
 /// 4. It holds the lock until the child exits, reaps it, clears the record
 ///    and exits with the child's status.
 ///
-/// No signal is sent to any process here. Exits: 73 can't open the lock, 74
+/// SIGINT, SIGQUIT and SIGPIPE are ignored here and restored to their
+/// defaults in the child. No signal is sent to any process here. Exits: 73 can't open the lock, 74
 /// can't record, 64 bad usage, 71 can't start or reap.
 enum HostsLockCommand {
     static func run(_ arguments: [String]) -> Int32 {
@@ -46,6 +47,10 @@ enum HostsLockCommand {
         }
         signal(SIGINT, SIG_IGN)
         signal(SIGQUIT, SIG_IGN)
+        // A command that exits before "go" closes the gate's read end; the
+        // write must fail with EPIPE, not kill the supervisor before it
+        // reaps the child and clears the record (CI 2026-12-14).
+        signal(SIGPIPE, SIG_IGN)
         guard let me = identity(getpid()), writeRecord(recordPath, supervisor: me, child: nil) else {
             diagnose("can't record this login (\(recordPath)); not starting it")
             return 74
@@ -68,6 +73,7 @@ enum HostsLockCommand {
         sigemptyset(&defaults)
         sigaddset(&defaults, SIGINT)
         sigaddset(&defaults, SIGQUIT)
+        sigaddset(&defaults, SIGPIPE)
         posix_spawnattr_setsigdefault(&attributes, &defaults)
         posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGDEF))
         let command = Array(arguments.dropFirst())
