@@ -17,7 +17,7 @@ final class PtyDescriptorsTests: XCTestCase {
         posix_spawn_file_actions_init(&actions)
         posix_spawn_file_actions_adddup2(&actions, out[1], 1)
         var pid: pid_t = 0
-        let args = ["/bin/sh", "-c", script].map { strdup($0) } + [nil]
+        let args: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sh"), strdup("-c"), strdup(script), nil]
         defer { args.forEach { free($0) } }
         XCTAssertEqual(posix_spawn(&pid, "/bin/sh", &actions, nil, args, nil), 0)
         posix_spawn_file_actions_destroy(&actions)
