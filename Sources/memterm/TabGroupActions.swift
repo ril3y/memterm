@@ -161,15 +161,21 @@ extension MemtermAppDelegate {
 
     // MARK: - Group operations
 
+    /// Graphite is never a new group's default: a gray box and pill read as a
+    /// system segmented control, not a group (2026-12-14). Still pickable.
+    static let groupDefaultAvoid: Set<String> = ["#8e8e93"]
+
     /// New Group…: a sheet asks for the name ("Group N" by default; an empty
-    /// name falls back to it). The color is the first preset no group in the
-    /// workspace uses yet; it can be changed from the label's menu.
+    /// name falls back to it). The color is the first preset (other than
+    /// Graphite) no group in the workspace uses yet; it can be changed from
+    /// the label's menu.
     func promptNewGroup(for tabs: [TerminalWindowController]) {
         guard let first = tabs.first, first.host != nil else { return }
         let inWorkspace = tabGroups.values.filter { $0.workspaceId == first.workspaceId }
         let name = TabGroupOrder.defaultName(existing: inWorkspace.map(\.name))
         let color = TabGroupOrder.nextColor(presets: Self.workspaceColorPresets.map(\.hex),
-                                            used: Set(inWorkspace.map(\.color)))
+                                            used: Set(inWorkspace.map(\.color)),
+                                            avoid: Self.groupDefaultAvoid)
         promptGroupSheet(title: "New Tab Group", name: name, color: color, verb: "Create") { [weak self] chosen, hex in
             self?.createGroup(named: chosen, color: hex, from: tabs)
         }
@@ -216,7 +222,8 @@ extension MemtermAppDelegate {
         guard let first = tabs.first, first.host != nil else { return nil }
         let inWorkspace = tabGroups.values.filter { $0.workspaceId == first.workspaceId }
         let color = color ?? TabGroupOrder.nextColor(presets: Self.workspaceColorPresets.map(\.hex),
-                                                     used: Set(inWorkspace.map(\.color)))
+                                                     used: Set(inWorkspace.map(\.color)),
+                                                     avoid: Self.groupDefaultAvoid)
         let id = UUID().uuidString
         tabGroups[id] = TabGroup(id: id, workspaceId: first.workspaceId, name: name, color: color)
         addTabs(tabs, toGroup: id)

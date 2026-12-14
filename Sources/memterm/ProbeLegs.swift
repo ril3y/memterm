@@ -2728,7 +2728,7 @@ extension MemtermAppDelegate {
     private func addCouncilStage2Steps(_ probe: ProbeRunner) {
 
         // #4: tabs use the strip width — the strip's presented widths obey
-        // TabStripLayout (360pt cap), and a long host:path title truncates
+        // TabStripLayout (200pt cap), and a long host:path title truncates
         // in the MIDDLE, keeping the leaf visible.
         probe.addStateful(ProbeStep(
             name: "tab-width-and-truncation",
@@ -2746,11 +2746,11 @@ extension MemtermAppDelegate {
                 guard frame.width <= CGFloat(TabStripLayout.maxTabWidth) + 0.5 else {
                     throw ProbeFailure("tab width \(frame.width) exceeds the \(TabStripLayout.maxTabWidth)pt cap")
                 }
-                // With few tabs in a ~980pt window the tabs must actually USE
-                // the room — wider than the old 220 cap.
+                // With few tabs in a ~980pt window the tabs grow to the cap
+                // (they use the room, up to it).
                 if ids.count <= 2, strip.bounds.width >= 800 {
-                    guard frame.width > 220 else {
-                        throw ProbeFailure("tab width \(frame.width) stuck at the old 220 cap with room to grow")
+                    guard abs(frame.width - CGFloat(TabStripLayout.maxTabWidth)) <= 0.5 else {
+                        throw ProbeFailure("tab width \(frame.width) is not the \(TabStripLayout.maxTabWidth)pt cap with room to grow")
                     }
                 }
                 let longTitle = "user@buildhost:/very/deep/project/tree/memterm/Sources/memterm"

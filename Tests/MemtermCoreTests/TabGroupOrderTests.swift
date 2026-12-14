@@ -189,6 +189,19 @@ final class TabGroupMoveTests: XCTestCase {
         XCTAssertEqual(TabGroupOrder.nextColor(presets: presets, used: ["#a"]), "#b")
         XCTAssertEqual(TabGroupOrder.nextColor(presets: presets, used: ["#a", "#b", "#c"]), "#a", "wraps when all used")
     }
+
+    // 2026-12-14: a gray group box reads as a system segmented control, so
+    // a new group never starts out gray; gray stays pickable by hand.
+    func testNextColorSkipsAvoidedPresets() {
+        let presets = ["#gray", "#a", "#b"]
+        XCTAssertEqual(TabGroupOrder.nextColor(presets: presets, used: [], avoid: ["#gray"]), "#a")
+        XCTAssertEqual(TabGroupOrder.nextColor(presets: presets, used: ["#a"], avoid: ["#gray"]), "#b")
+        XCTAssertEqual(TabGroupOrder.nextColor(presets: presets, used: ["#a", "#b"], avoid: ["#gray"]), "#a",
+                       "wraps to the first allowed preset, not the avoided one")
+        XCTAssertEqual(TabGroupOrder.nextColor(presets: presets, used: ["#gray", "#a", "#b"], avoid: ["#gray"]), "#a")
+        XCTAssertEqual(TabGroupOrder.nextColor(presets: ["#gray"], used: [], avoid: ["#gray"]), "#gray",
+                       "falls back to a preset when every one is avoided")
+    }
 }
 
 /// Task 7 review: a frozen multi-drag dropped on a collapsed label appends

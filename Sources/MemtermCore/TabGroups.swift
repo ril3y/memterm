@@ -230,9 +230,13 @@ public enum TabGroupOrder {
         return "Group \(n)"
     }
 
-    /// The first preset color no group uses yet (the first preset when all are).
-    public static func nextColor(presets: [String], used: Set<String>) -> String {
-        presets.first { !used.contains($0) } ?? presets.first ?? "#888888"
+    /// The first preset color no group uses yet (the first preset when all
+    /// are). Presets in `avoid` are never a default (they stay pickable by
+    /// hand), unless every preset is avoided.
+    public static func nextColor(presets: [String], used: Set<String>, avoid: Set<String> = []) -> String {
+        let allowed = presets.filter { !avoid.contains($0) }
+        let pool = allowed.isEmpty ? presets : allowed
+        return pool.first { !used.contains($0) } ?? pool.first ?? "#888888"
     }
 
     public static func liveGroupIds(_ entries: [TabGroupEntry]) -> Set<String> { groupIds(entries) }
