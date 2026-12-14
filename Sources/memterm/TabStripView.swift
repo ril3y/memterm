@@ -721,6 +721,13 @@ final class TabStripView: NSVisualEffectView {
     func probeSetGroupBoxBorder(_ groupId: String, on: Bool) {
         groupBoxes[groupId]?.layer?.borderWidth = on ? TabGroupBoxView.borderWidth : 0
     }
+    /// The box's view frame and its layer's frame (content coordinates),
+    /// to tell a layer that has not caught up with its view.
+    func probeGroupBoxGeometry(of groupId: String) -> String {
+        guard let box = groupBoxes[groupId] else { return "none" }
+        let l = box.layer?.frame ?? .zero
+        return "view=\(Int(box.frame.minX)),\(Int(box.frame.width)) layer=\(Int(l.minX)),\(Int(l.width)) super=\(box.layer?.superlayer != nil)"
+    }
     func probeGroupBoxFrame(of groupId: String) -> NSRect? {
         guard let box = groupBoxes[groupId], !box.isHidden else { return nil }
         return box.convert(box.bounds, to: self)

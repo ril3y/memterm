@@ -768,6 +768,12 @@ extension MemtermAppDelegate {
                 let pad = CGFloat(TabStripSegments.groupPadding)
                 var expandedContains = false
                 var expandedBorder = (on: 0, off: 0)
+                // A box made this pass gets its layer geometry when pending
+                // drawing is flushed; measure after that, as the screen would.
+                let geometryBefore = strip.probeGroupBoxGeometry(of: id)
+                strip.displayIfNeeded()
+                CATransaction.flush()
+                let geometryAfter = strip.probeGroupBoxGeometry(of: id)
                 let enclosure = strip.probeGroupBoxEncloses(id)
                 expandedContains = enclosure.encloses && enclosure.parts == 3
                 if let box = strip.probeGroupBoxFrame(of: id) { expandedBorder = borderPixels(atX: box.minX + 0.75) }
@@ -815,7 +821,7 @@ extension MemtermAppDelegate {
                     collapsedWraps = box.insetBy(dx: -0.5, dy: -0.5).contains(pill) && box.maxX <= pill.maxX + pad + 1
                     collapsedBorder = borderPixels(atX: box.maxX - 0.75)
                 }
-                print("UIPROBE-TABGROUP-BOX expanded_contains=\(expandedContains) expanded_border_px=\(expandedBorder.on)/off=\(expandedBorder.off) collapsed_wraps_pill=\(collapsedWraps) collapsed_border_px=\(collapsedBorder.on)/off=\(collapsedBorder.off)")
+                print("UIPROBE-TABGROUP-BOX geometry_before=[\(geometryBefore)] geometry_after=[\(geometryAfter)] expanded_contains=\(expandedContains) expanded_border_px=\(expandedBorder.on)/off=\(expandedBorder.off) collapsed_wraps_pill=\(collapsedWraps) collapsed_border_px=\(collapsedBorder.on)/off=\(collapsedBorder.off)")
                 strip.probeClickLabel(id)
                 let expandedAgain = tabGroups[id]?.collapsed == false
                     && members.allSatisfy { m in strip.probeSegments().contains(.tab(tabId: m.tabId)) }
