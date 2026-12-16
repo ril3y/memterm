@@ -830,7 +830,7 @@ final class TabStripView: NSVisualEffectView {
 /// tabs' (tab radius + the box padding). Never takes clicks: the padding is a
 /// gap, and the label and tabs above it handle their own.
 final class TabGroupBoxView: NSView {
-    static let fillAlpha: CGFloat = 0.16
+    static let fillAlpha = CGFloat(GroupedTabBody.boxFillAlpha)
     static let borderWidth: CGFloat = 1.5
 
     override init(frame: NSRect) {
@@ -1008,7 +1008,21 @@ final class TabItemView: NSView {
 
     private func repaintResolved(_ tab: TerminalWindowController) {
         let tint = tab.tabColor.map { MemtermAppDelegate.nsColor(hex: $0) }
-        if let tint {
+        // Founder 2026-12-16: inside a group's box the body is opaque
+        // (GroupedTabBody), so the box tint frames each tab instead of
+        // showing through it.
+        if let groupId = tab.tabGroupId, app.tabGroups[groupId] != nil {
+            let tintRGB = tab.tabColor.flatMap { ConfigRGB(hex: $0) }
+            let body = GroupedTabBody.fill(ground: app.config.themeBackground, tint: tintRGB,
+                                           selected: selected, hovered: hovered)
+            layer?.backgroundColor = body.nsColor.cgColor
+            if let tintRGB, selected {
+                label.textColor = TabTint.useDarkText(red: Double(tintRGB.red) / 255, green: Double(tintRGB.green) / 255,
+                                                      blue: Double(tintRGB.blue) / 255) ? .black : .white
+            } else {
+                label.textColor = selected || tintRGB != nil ? .labelColor : .secondaryLabelColor
+            }
+        } else if let tint {
             let srgb = tint.usingColorSpace(.sRGB) ?? tint
             let darkText = TabTint.useDarkText(red: Double(srgb.redComponent),
                                                green: Double(srgb.greenComponent),

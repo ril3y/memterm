@@ -777,6 +777,37 @@ extension MemtermAppDelegate {
                 let enclosure = strip.probeGroupBoxEncloses(id)
                 expandedContains = enclosure.encloses && enclosure.parts == 3
                 if let box = strip.probeGroupBoxFrame(of: id) { expandedBorder = borderPixels(atX: box.minX + 0.75) }
+                // Founder 2026-12-16: each member tab is its own chip in the
+                // box, not a segment of one bar. The box tint shows in the gap
+                // between the two (unselected) members; it must not show
+                // through their bodies. Orange-ness = red minus blue, averaged
+                // over a row near the top of each body (clear of the title).
+                func orangeness(_ rect: NSRect) -> Double? {
+                    guard let rep = probeLayerBitmap(strip), rect.width > 0 else { return nil }
+                    let scale = CGFloat(rep.pixelsWide) / max(strip.bounds.width, 1)
+                    var sum = 0.0, n = 0
+                    for py in Int(rect.minY * scale)...Int(rect.maxY * scale) {
+                        for px in Int(rect.minX * scale)...Int(rect.maxX * scale) {
+                            guard let c = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) else { continue }
+                            sum += Double(c.redComponent - c.blueComponent); n += 1
+                        }
+                    }
+                    return n == 0 ? nil : sum / Double(n)
+                }
+                var chipGap = "none"
+                var chipsStandApart = false
+                if let wa = strip.probeItemFrameInWindow(of: members[0].tabId),
+                   let wb = strip.probeItemFrameInWindow(of: members[1].tabId) {
+                    let a = strip.convert(wa, from: nil), b = strip.convert(wb, from: nil)
+                    // Bitmap rows run top-down: a strip y becomes height - y.
+                    let rowTop = strip.bounds.height - (a.maxY - 3)
+                    let gap = NSRect(x: a.maxX + 1, y: rowTop, width: max(0, b.minX - a.maxX - 2), height: 1)
+                    let body = NSRect(x: a.midX - 20, y: rowTop, width: 40, height: 1)
+                    if let g = orangeness(gap), let t = orangeness(body) {
+                        chipGap = String(format: "gap=%.3f body=%.3f", g, t)
+                        chipsStandApart = g - t > 0.06
+                    }
+                }
                 // One real click over the label text, on an inactive window.
                 let windowKey = host.window?.isKeyWindow == true
                 if ProbeSupport.quiet, NSApp.isActive || windowKey {
@@ -821,7 +852,7 @@ extension MemtermAppDelegate {
                     collapsedWraps = box.insetBy(dx: -0.5, dy: -0.5).contains(pill) && box.maxX <= pill.maxX + pad + 1
                     collapsedBorder = borderPixels(atX: box.maxX - 0.75)
                 }
-                print("UIPROBE-TABGROUP-BOX geometry_before=[\(geometryBefore)] geometry_after=[\(geometryAfter)] expanded_contains=\(expandedContains) expanded_border_px=\(expandedBorder.on)/off=\(expandedBorder.off) collapsed_wraps_pill=\(collapsedWraps) collapsed_border_px=\(collapsedBorder.on)/off=\(collapsedBorder.off)")
+                print("UIPROBE-TABGROUP-BOX geometry_before=[\(geometryBefore)] geometry_after=[\(geometryAfter)] expanded_contains=\(expandedContains) expanded_border_px=\(expandedBorder.on)/off=\(expandedBorder.off) collapsed_wraps_pill=\(collapsedWraps) collapsed_border_px=\(collapsedBorder.on)/off=\(collapsedBorder.off) chips_stand_apart=\(chipsStandApart) chip_orange=[\(chipGap)]")
                 strip.probeClickLabel(id)
                 let expandedAgain = tabGroups[id]?.collapsed == false
                     && members.allSatisfy { m in strip.probeSegments().contains(.tab(tabId: m.tabId)) }
@@ -835,6 +866,9 @@ extension MemtermAppDelegate {
                 guard expandedContains, expandedBorder.on >= 8, expandedBorder.off == 0,
                       collapsedWraps, collapsedBorder.on >= 8, collapsedBorder.off == 0 else {
                     throw ProbeFailure("group box does not enclose its tabs or its border did not render")
+                }
+                guard chipsStandApart else {
+                    throw ProbeFailure("grouped tabs show the box tint through their bodies (\(chipGap))")
                 }
             }))
         // ⌘-number to a hidden tab expands its group; ⌃Tab skips hidden
