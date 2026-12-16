@@ -40,6 +40,11 @@ public struct WorkspaceActivityCenter {
         return publish
     }
 
+    /// See TabActivityTracker.hasPendingMark.
+    public func hasPendingMark(workspace id: String) -> Bool {
+        trackers[id]?.hasPendingMark ?? false
+    }
+
     /// The user switched to workspace `id`: everything there is seen.
     public mutating func recordSwitched(to id: String) {
         trackers[id]?.recordSelected()

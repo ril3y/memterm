@@ -272,4 +272,100 @@ final class ClaudeSessionScanTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(pair.0.lastActivity, pair.1.lastActivity)
         }
     }
+    // MARK: - Tail cache (founder report 2026-12-16, "memterm is lagging")
+
+    /// The Claude badge refresh re-read up to 256 KiB of every transcript in
+    /// every bound project each tick (~150 ms of main thread per refresh).
+    /// A transcript's tail is read again only when the file changed (size,
+    /// date or identity); the answer is the uncached scan's.
+    func testTranscriptTailsAreReadOnceUntilTheFileChanges() throws {
+        let cache = ClaudeTailCache()
+        let url = try writeSession(slug: "p", id: "s1", lines: [
+            #"{"type":"last-prompt","lastPrompt":"first"}"#, #"{"cwd":"/a","version":"2.1.1"}"#])
+        try writeSession(slug: "p", id: "s2", lines: [#"{"cwd":"/b"}"#])
+        func scan(_ cache: ClaudeTailCache?) -> [Adapters.ClaudeSessionScan] {
+            Adapters.claudeSessionScans(projectSlug: "p", projectsDir: projectsDir,
+                                        sessionsDir: sessionsDir, tailCache: cache)
+        }
+        let first = scan(cache)
+        XCTAssertEqual(first, scan(nil))
+        XCTAssertEqual(cache.reads, 2)
+        for _ in 0..<5 { XCTAssertEqual(scan(cache), first) }
+        XCTAssertEqual(cache.reads, 2, "unchanged transcripts are not read again")
+
+        let append = try FileHandle(forWritingTo: url)
+        try append.seekToEnd()
+        try append.write(contentsOf: Data("\n{\"type\":\"last-prompt\",\"lastPrompt\":\"second\"}".utf8))
+        try append.close()
+        let appended = scan(cache)
+        XCTAssertEqual(cache.reads, 3, "only the changed transcript is read")
+        XCTAssertEqual(appended.first { $0.id == "s1" }?.lastPrompt, "second")
+        XCTAssertEqual(appended, scan(nil))
+
+        // Replaced at the same path (a new file): read again.
+        try writeSession(slug: "p", id: "s2", lines: [#"{"cwd":"/c"}"#])
+        let replaced = scan(cache)
+        XCTAssertEqual(replaced.first { $0.id == "s2" }?.cwd, "/c")
+        XCTAssertEqual(replaced, scan(nil))
+
+        // Deleted transcripts leave the cache.
+        try FileManager.default.removeItem(at: url)
+        _ = scan(cache)
+        XCTAssertEqual(cache.count, 1)
+    }
+    /// Codex review: a read that failed (here: no permission) is not cached
+    /// as an empty transcript; the next lookup reads the same bytes again.
+    func testAFailedTranscriptReadIsNotCached() throws {
+        let cache = ClaudeTailCache()
+        let url = try writeSession(slug: "p", id: "s1", lines: [
+            #"{"type":"last-prompt","lastPrompt":"hello"}"#, #"{"cwd":"/a"}"#])
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+        func scan() -> Adapters.ClaudeSessionScan? {
+            Adapters.claudeSessionScans(projectSlug: "p", projectsDir: projectsDir,
+                                        sessionsDir: sessionsDir, tailCache: cache).first
+        }
+        XCTAssertNil(scan()?.lastPrompt, "unreadable: nothing known")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        XCTAssertEqual(scan()?.lastPrompt, "hello", "readable again: read, not a cached empty")
+        XCTAssertEqual(scan()?.cwd, "/a")
+    }
+    /// Codex review: the 256 KiB tail can start inside a multi-byte
+    /// character of a valid transcript. Records are decoded one by one, so
+    /// the last prompt is still found, and the result is cached.
+    func testATailStartingInsideACharacterStillFindsTheLastPrompt() throws {
+        let last = #"{"type":"last-prompt","lastPrompt":"hello"}"# + "\n"
+        let prefix = #"{"type":"pad","tt":""#
+        var url: URL?
+        for n in 140_000..<140_004 {
+            let first = prefix + String(repeating: "é", count: n) + #""}"#
+            let bytes = Array((first + "\n" + last).utf8)
+            let offset = bytes.count - 262_144
+            guard offset > 0, (0x80...0xBF).contains(bytes[offset]) else { continue }
+            url = try writeSession(slug: "p", id: "s1", lines: [first, last.trimmingCharacters(in: .newlines)])
+            try (first + "\n" + last).write(to: url!, atomically: true, encoding: .utf8)
+            break
+        }
+        let file = try XCTUnwrap(url, "no fixture put the cut inside a character")
+        XCTAssertEqual(Adapters.claudeJsonlTailRead(file)?.lastPrompt, "hello")
+        let cache = ClaudeTailCache()
+        func scan() -> Adapters.ClaudeSessionScan? {
+            Adapters.claudeSessionScans(projectSlug: "p", projectsDir: projectsDir,
+                                        sessionsDir: sessionsDir, tailCache: cache).first
+        }
+        XCTAssertEqual(scan()?.lastPrompt, "hello")
+        XCTAssertEqual(scan()?.lastPrompt, "hello")
+        XCTAssertEqual(cache.reads, 1, "a valid transcript is cached, not re-read every refresh")
+    }
+
+    /// A tail that starts exactly at a record boundary keeps that record.
+    func testATailStartingOnARecordBoundaryKeepsTheFirstRecord() throws {
+        let record = #"{"type":"last-prompt","lastPrompt":"boundary"}"#
+        let url = try writeSession(slug: "p", id: "s1", lines: ["x"])
+        let padding = String(repeating: "y", count: 99)
+        try (padding + "\n" + record).write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertEqual(Adapters.claudeJsonlTailRead(url, maxTailBytes: record.utf8.count)?.lastPrompt, "boundary")
+        XCTAssertNil(Adapters.claudeJsonlTailRead(url, maxTailBytes: record.utf8.count - 1)?.lastPrompt,
+                     "a cut record is never parsed")
+    }
 }

@@ -179,7 +179,7 @@ public struct CodexAdapter: PaneAdapter {
         else { return nil }
         var state: AdapterState = [:]
         if let cwd = context.cwd,
-           let sessionId = Adapters.codexSessionId(forCwd: cwd, sessionsDir: sessionsDir) {
+           let sessionId = CodexRolloutIndex.shared.sessionId(forCwd: cwd, sessionsDir: sessionsDir) {
             state["sessionId"] = sessionId
         }
         return state
@@ -487,26 +487,46 @@ public enum Adapters {
     static let codexRolloutScanLimit = 64
 
     /// The id of the most recently written Codex session whose recorded cwd
-    /// is exactly `cwd`.
+    /// is exactly `cwd`. Uncached; live capture goes through
+    /// `CodexRolloutIndex.shared` (same answer, a fraction of the file work).
     public static func codexSessionId(forCwd cwd: String,
                                       sessionsDir: URL = defaultCodexSessionsDir) -> String? {
-        guard let walker = FileManager.default.enumerator(
-            at: sessionsDir, includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]) else { return nil }
-        let rollouts = walker.compactMap { $0 as? URL }
-            .filter { $0.pathExtension == "jsonl" && $0.lastPathComponent.hasPrefix("rollout-") }
-            .sorted { mtime($0) > mtime($1) }
-        for url in rollouts.prefix(codexRolloutScanLimit) {
-            guard let line = firstLine(of: url),
-                  let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  object["type"] as? String == "session_meta",
-                  let payload = object["payload"] as? [String: Any],
-                  payload["cwd"] as? String == cwd,
-                  let id = payload["id"] as? String, isValidCodexSessionId(id)
-            else { continue }
-            return id
+        for (url, _) in codexRolloutsNewestFirst(in: sessionsDir).prefix(codexRolloutScanLimit) {
+            guard let read = codexFirstLine(of: url), let meta = codexSessionMeta(read.line),
+                  meta.cwd == cwd else { continue }
+            return meta.id
         }
         return nil
+    }
+
+    /// Every rollout file under `sessionsDir`, most recently written first,
+    /// with the file's identity (a file replaced at the same path has a new
+    /// one; an append keeps it). Each file's date is read once (the walk
+    /// already fetched it).
+    public static func codexRolloutsNewestFirst(in sessionsDir: URL) -> [(url: URL, identity: UInt64?)] {
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileIdentifierKey]
+        guard let walker = FileManager.default.enumerator(
+            at: sessionsDir, includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]) else { return [] }
+        return walker.compactMap { $0 as? URL }
+            .filter { $0.pathExtension == "jsonl" && $0.lastPathComponent.hasPrefix("rollout-") }
+            .map { url -> (URL, Date, UInt64?) in
+                let values = try? url.resourceValues(forKeys: Set(keys))
+                return (url, values?.contentModificationDate ?? .distantPast, values?.fileIdentifier)
+            }
+            .sorted { $0.1 > $1.1 }
+            .map { ($0.0, $0.2) }
+    }
+
+    /// A rollout's session_meta line: its cwd and a valid session id.
+    static func codexSessionMeta(_ line: Data) -> CodexRolloutIndex.Meta? {
+        guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              object["type"] as? String == "session_meta",
+              let payload = object["payload"] as? [String: Any],
+              let cwd = payload["cwd"] as? String,
+              let id = payload["id"] as? String, isValidCodexSessionId(id)
+        else { return nil }
+        return CodexRolloutIndex.Meta(cwd: cwd, id: id)
     }
 
     /// Codex session ids are UUIDs; anything else (shell metacharacters, a
@@ -517,22 +537,24 @@ public enum Adapters {
     }
 
     /// The first line of a file, read in chunks (Codex's session_meta line
-    /// carries ~20 KB of base instructions), capped at 1 MB.
-    private static func firstLine(of url: URL) -> Data? {
+    /// carries ~20 KB of base instructions), capped at 1 MB. `complete` is
+    /// false when the file ends before a newline (Codex may still be writing
+    /// it); a line over the cap comes back empty and complete (never a meta).
+    static func codexFirstLine(of url: URL) -> (line: Data, complete: Bool)? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         var buffer = Data()
         while buffer.count < 1 << 20 {
             guard let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty else {
-                return buffer.isEmpty ? nil : buffer
+                return buffer.isEmpty ? nil : (buffer, false)
             }
             if let newline = chunk.firstIndex(of: UInt8(ascii: "\n")) {
                 buffer.append(chunk[chunk.startIndex..<newline])
-                return buffer
+                return (buffer, true)
             }
             buffer.append(chunk)
         }
-        return nil
+        return (Data(), true)
     }
 
     // MARK: ~/.claude scanning — SAME one version-fragile site (§8, FR-35)
@@ -610,18 +632,22 @@ public enum Adapters {
                                           projectsDir: URL = defaultClaudeProjectsDir,
                                           sessionsDir: URL = defaultClaudeSessionsDir,
                                           now: Date = Date(),
-                                          attentionIdleThreshold: TimeInterval = claudeAttentionIdleThreshold)
+                                          attentionIdleThreshold: TimeInterval = claudeAttentionIdleThreshold,
+                                          tailCache: ClaudeTailCache? = .shared)
         -> [ClaudeSessionScan] {
         let dir = projectsDir.appendingPathComponent(projectSlug)
         let live = claudeLiveRegistry(sessionsDir: sessionsDir)
         var scans: [ClaudeSessionScan] = []
-        for file in sessionJsonls(in: dir) {
+        let files = sessionJsonls(in: dir)
+        tailCache?.retain(in: dir, only: files)
+        for file in files {
             let id = file.deletingPathExtension().lastPathComponent
             guard isValidClaudeSessionId(id) else { continue }
             let activity = mtime(file)
             let registry = live[id]
             let isLive = registry != nil
-            let tail = claudeJsonlTailScan(file)
+            let tail = tailCache?.tail(of: file, in: dir) { claudeJsonlTailRead($0) }
+                ?? claudeJsonlTailScan(file)
             scans.append(ClaudeSessionScan(
                 id: id,
                 projectSlug: projectSlug,
@@ -678,24 +704,40 @@ public enum Adapters {
     /// defensively: malformed JSON or unknown shapes are skipped.
     static func claudeJsonlTailScan(_ file: URL, maxTailBytes: Int = 262_144)
         -> (lastPrompt: String?, cwd: String?, version: String?) {
-        guard let handle = try? FileHandle(forReadingFrom: file) else {
-            return (nil, nil, nil)
-        }
+        claudeJsonlTailRead(file, maxTailBytes: maxTailBytes) ?? (nil, nil, nil)
+    }
+
+    /// The tail scan, or nil when the file could not be read (Codex review:
+    /// a failed read is not a transcript with no metadata, and is never
+    /// cached as one).
+    static func claudeJsonlTailRead(_ file: URL, maxTailBytes: Int = 262_144)
+        -> (lastPrompt: String?, cwd: String?, version: String?)? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
-        let size = (try? handle.seekToEnd()) ?? 0
+        guard let size = try? handle.seekToEnd() else { return nil }
         let offset = size > UInt64(maxTailBytes) ? size - UInt64(maxTailBytes) : 0
-        try? handle.seek(toOffset: offset)
-        guard let data = try? handle.readToEnd(),
-              let text = String(data: data, encoding: .utf8) else {
-            return (nil, nil, nil)
+        // One byte before the tail too: whether it is a newline says if the
+        // tail's first record is whole (Codex review: the cut may also land
+        // inside a multi-byte character, so records are split on newline
+        // bytes and decoded one by one, never the tail as a whole).
+        let start = offset > 0 ? offset - 1 : 0
+        guard (try? handle.seek(toOffset: start)) != nil,
+              let data = try? handle.readToEnd() else {
+            return nil
+        }
+        let newline = UInt8(ascii: "\n")
+        var records = data.split(separator: newline, omittingEmptySubsequences: false)
+        if offset > 0, !records.isEmpty {
+            // The first piece is the byte before the tail plus whatever of a
+            // cut record follows it: empty when the tail starts on a boundary.
+            records.removeFirst()
         }
         var lastPrompt: String?
         var cwd: String?
         var version: String?
-        for line in text.split(separator: "\n").reversed() {
+        for lineData in records.reversed() where !lineData.isEmpty {
             if lastPrompt != nil, cwd != nil, version != nil { break }
-            guard let lineData = line.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: lineData),
+            guard let object = try? JSONSerialization.jsonObject(with: Data(lineData)),
                   let record = object as? [String: Any] else { continue }
             if lastPrompt == nil, record["type"] as? String == "last-prompt",
                let prompt = record["lastPrompt"] as? String, !prompt.isEmpty {

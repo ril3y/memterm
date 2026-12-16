@@ -124,11 +124,25 @@ final class AgentListView: NSView {
         onStateChange(next)
     }
 
+    /// How many times the row views were rebuilt (the UI probe checks an
+    /// unchanged list rebuilds nothing).
+    private(set) var probeRebuilds = 0
+    private var built = false
+
     private func rebuild() {
-        rows = AgentList.rows(entries, state: state)
-        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let newRows = AgentList.rows(entries, state: state)
         modeSwitch.isHidden = !state.sectionOpen
         modeSwitch.selectedSegment = state.mode == .all ? 1 : 0
+        scroll.isHidden = !state.sectionOpen
+        isHidden = entries.isEmpty
+        // Founder report 2026-12-16 ("memterm is lagging"): the same rows
+        // (folded, the usual case, that is only the header's counts) never
+        // tear down and remake views.
+        guard !built || newRows != rows else { return }
+        built = true
+        probeRebuilds += 1
+        rows = newRows
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for row in rows {
             let view: NSView
             switch row {
@@ -154,8 +168,6 @@ final class AgentListView: NSView {
             stack.addArrangedSubview(view)
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
-        scroll.isHidden = !state.sectionOpen
-        isHidden = entries.isEmpty
         invalidateIntrinsicContentSize()
     }
 

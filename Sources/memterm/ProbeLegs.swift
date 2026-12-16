@@ -1579,6 +1579,10 @@ extension MemtermAppDelegate {
         let defaultId = StateStore.defaultWorkspaceId
         var preSwitchHostIds = Set<ObjectIdentifier>()
         var preSwitchVisibleWindow: NSWindow?
+        // Founder report 2026-12-16 ("memterm is lagging"): output only
+        // moves activity marks; it never re-reads and reconfigures the bar.
+        var fullBarUpdatesAtOutput = 0
+        func fullBarUpdates() -> Int { hosts.reduce(0) { $0 + ($1.workspaceBar?.probeFullUpdates ?? 0) } }
         probe.addStateful(ProbeStep(
             name: "workspace-switch-hidden-output", timeout: 8,
             action: { [self] in
@@ -1597,6 +1601,7 @@ extension MemtermAppDelegate {
             assert: { [self] in
                 guard let hidden = controllers.first(where: { $0.workspaceId == defaultId })
                 else { throw ProbeFailure("default workspace not hidden") }
+                fullBarUpdatesAtOutput = fullBarUpdates()
                 hidden.allPanes().first?.send(txt: "echo ws-activity\r")
             }))
         probe.addStateful(ProbeStep(
@@ -1617,7 +1622,10 @@ extension MemtermAppDelegate {
                 return workspaceActivityState(of: defaultId) == .unseen && chip == .unseen
             },
             assert: { [self] in
-                print("UIPROBE-WSACT after_decay=unseen chip_state=unseen")
+                print("UIPROBE-WSACT after_decay=unseen chip_state=unseen full_bar_updates=\(fullBarUpdates() - fullBarUpdatesAtOutput)")
+                guard fullBarUpdates() == fullBarUpdatesAtOutput else {
+                    throw ProbeFailure("output and decay reconfigured the whole workspace bar \(fullBarUpdates() - fullBarUpdatesAtOutput) time(s); only the marks should move")
+                }
                 // FR-59 swap invariants: record host + visible-window identity
                 // so the switch-back can prove no window was created or
                 // destroyed and the user keeps looking at the SAME window.
@@ -5022,7 +5030,7 @@ extension MemtermAppDelegate {
                 }
                 let before = Set(controllers.map(\.tabId))
                 guard panel.probeSelectSession(id: doneId) else {
-                    throw ProbeFailure("could not select fixture session \(doneId)")
+                    throw ProbeFailure("could not select fixture session \(doneId) (visible rows: \(panel.probeVisibleRows()))")
                 }
                 guard panel.probeResumeSelected() else {
                     throw ProbeFailure("resume action failed to stage")
@@ -5467,6 +5475,41 @@ extension MemtermAppDelegate {
                 guard rendered >= 8 else { throw ProbeFailure("the Agents row did not render its orange dot (\(rendered) px)") }
                 guard revealed else { throw ProbeFailure("clicking the Agents row did not jump to the agent's tab") }
                 guard lastReachable else { throw ProbeFailure("the last agent in a short Agents column could not be scrolled to and clicked") }
+                // Founder report 2026-12-16 ("memterm is lagging"): an agent's
+                // spinner animating in its title rebuilds neither the sidebar
+                // list nor Window ▸ Agents; a folded list whose rows did not
+                // change remakes no views.
+                let savedTitle = pane.paneTitle
+                pane.feed(text: "\u{1b}]0;⠋ probe spinner\u{07}")
+                self.agentStatus.publishList()
+                let rebuildsBefore = tab.host?.agentList.probeRebuilds ?? -1
+                let menuBefore = self.agentsMenu.items.map(\.title)
+                for frame in ["⠙", "⠹", "⠸", "⠼", "✳"] {
+                    pane.feed(text: "\u{1b}]0;\(frame) probe spinner\u{07}")
+                    self.agentStatus.publishList()
+                }
+                let spinnerRebuilds = (tab.host?.agentList.probeRebuilds ?? -1) - rebuildsBefore
+                let menuSame = self.agentsMenu.items.map(\.title) == menuBefore
+                let labelClean = tab.host?.agentList.entries.first { $0.paneId == pane.paneId }?.label == "probe spinner"
+                pane.feed(text: "\u{1b}]0;\(savedTitle)\u{07}")
+                self.agentStatus.publishList()
+                var foldedRebuilds = -1
+                if let listed {
+                    let folded = AgentListView(app: self)
+                    folded.update([listed])
+                    let before = folded.probeRebuilds
+                    for n in 0..<4 {
+                        folded.update([AgentListEntry(paneId: listed.paneId, kind: listed.kind, badge: listed.badge,
+                                                      label: "renamed \(n)", workspaceName: listed.workspaceName,
+                                                      workspaceOrder: listed.workspaceOrder, tabOrder: listed.tabOrder,
+                                                      host: listed.host)])
+                    }
+                    foldedRebuilds = folded.probeRebuilds - before
+                }
+                print("UIPROBE-AGENT-CHURN spinner_rebuilds=\(spinnerRebuilds) menu_same=\(menuSame) label_clean=\(labelClean) folded_rebuilds=\(foldedRebuilds)")
+                guard spinnerRebuilds == 0, menuSame, labelClean, foldedRebuilds == 0 else {
+                    throw ProbeFailure("title spinner frames rebuilt the Agents list (spinner_rebuilds=\(spinnerRebuilds) menu_same=\(menuSame) label_clean=\(labelClean) folded_rebuilds=\(foldedRebuilds))")
+                }
             },
             onFailure: { diagnostics("blocked-failed"); cleanUp() }))
 
@@ -5968,6 +6011,43 @@ extension MemtermAppDelegate {
                     throw ProbeFailure("a phone resize changed the desktop grid")
                 }
                 resized = true
+            },
+            onFailure: { tearDownRemoteLeg() }))
+
+        // Founder report 2026-12-16 ("memterm is lagging"): output no longer
+        // repaints every chip (which also broadcast the tree), so a title
+        // change reaches the phone on its own, coalesced; plain output with
+        // an unchanged title sends nothing.
+        var treeChangedBeforeTitle = 0
+        probe.add(ProbeStep(
+            name: "remote-title-change-notifies", timeout: 8,
+            action: {
+                treeChangedBeforeTitle = client.treeChangedCount
+                pane?.feed(text: "\u{1b}]0;probe remote title \(Int(ProcessInfo.processInfo.systemUptime))\u{07}")
+            },
+            condition: { client.treeChangedCount > treeChangedBeforeTitle },
+            assert: {
+                print("UIPROBE-REMOTE-TITLE tree_changed=\(client.treeChangedCount - treeChangedBeforeTitle)")
+            },
+            onFailure: { tearDownRemoteLeg() }))
+        var treeChangedBeforeQuiet = 0
+        var quietStart: TimeInterval = 0
+        probe.add(ProbeStep(
+            name: "remote-plain-output-quiet", timeout: 8,
+            action: {
+                treeChangedBeforeQuiet = client.treeChangedCount
+                quietStart = ProcessInfo.processInfo.systemUptime
+                for n in 0..<5 {
+                    pane?.dataReceived(slice: Array("plain probe output \(n)\r\n".utf8)[...])
+                }
+            },
+            condition: { ProcessInfo.processInfo.systemUptime - quietStart > RemoteHost.titleCoalesce + 1.5 },
+            assert: {
+                let sent = client.treeChangedCount - treeChangedBeforeQuiet
+                print("UIPROBE-REMOTE-QUIET tree_changed=\(sent)")
+                guard sent == 0 else {
+                    throw ProbeFailure("plain output with an unchanged title sent \(sent) tree update(s) to the phone")
+                }
             },
             onFailure: { tearDownRemoteLeg() }))
 

@@ -235,6 +235,19 @@ final class WorkspaceBarView: NSVisualEffectView {
     private var pendingUpdate: (workspaces: [WorkspaceRow], activeId: String,
                                 activity: [String: TabActivityState])?
 
+    /// Founder report 2026-12-16 ("memterm is lagging"): pty output only
+    /// moves activity marks, so the chips change their dot and ring in place
+    /// (no store read, no chip reconfigure, no relayout). A refresh held for
+    /// a drag or an open rename gets the new marks too.
+    func updateActivity(_ state: (String) -> TabActivityState) {
+        if let pending = pendingUpdate {
+            var activity: [String: TabActivityState] = [:]
+            for row in pending.workspaces { activity[row.id] = state(row.id) }
+            pendingUpdate = (pending.workspaces, pending.activeId, activity)
+        }
+        for (id, chip) in chipsById { chip.showActivity(state(id)) }
+    }
+
     /// FR-61: repaint each chip's agent mark in place.
     func refreshAgentBadges() {
         for chip in chipsById.values { chip.refreshAgentBadge() }
@@ -245,8 +258,12 @@ final class WorkspaceBarView: NSVisualEffectView {
         for (id, chip) in chipsById { chip.mailCount = counts[id] ?? 0 }
     }
 
+    /// Full refreshes so far (the UI probe checks output never causes one).
+    private(set) var probeFullUpdates = 0
+
     func update(workspaces: [WorkspaceRow], activeId: String,
                 activity: [String: TabActivityState] = [:]) {
+        probeFullUpdates += 1
         // A chip is being dragged: the preview is the truth until release
         // (Codex review 2026-12-07), so refreshes wait.
         if chipDragParticipants != nil {
@@ -1059,6 +1076,11 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
     /// it stays on for both and never flickers with stream gaps; the dot
     /// pulse rides on top only while output is actually flowing. Cleared by
     /// switching to the workspace.
+    /// The output mark alone (the active chip never indicates).
+    func showActivity(_ state: TabActivityState) {
+        applyActivity(isActive ? .idle : state)
+    }
+
     private func applyActivity(_ state: TabActivityState) {
         activityState = state
         dot.layer?.backgroundColor = dotColor.cgColor
@@ -1408,6 +1430,13 @@ final class HostSectionHeader: NSView {
 
 
 /// TEMPORARY (founder drag bug 2026-12-07): remove once found.
-func mtdrag(_ message: String) {
-    FileHandle.standardError.write(Data("mtdrag \(Date().timeIntervalSince1970) \(message)\n".utf8))
+/// Founder report 2026-12-16 (Codex scaling review): these diagnostics ran
+/// in every build, formatting and writing a line per Hosts pane per 2 s poll
+/// on the main thread. Off unless MEMTERM_DEBUG_DRAG=1; the message is only
+/// built when on.
+let mtdragEnabled = ProcessInfo.processInfo.environment["MEMTERM_DEBUG_DRAG"] == "1"
+
+func mtdrag(_ message: @autoclosure () -> String) {
+    guard mtdragEnabled else { return }
+    FileHandle.standardError.write(Data("mtdrag \(Date().timeIntervalSince1970) \(message())\n".utf8))
 }

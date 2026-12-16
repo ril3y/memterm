@@ -491,7 +491,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         if workspaceActivity.recordOutput(workspace: workspaceId, at: now,
                                           isActiveWorkspace: workspaceId == activeWorkspaceId) {
             refreshWorkspaceActivity()
-        } else {
+        } else if workspaceActivity.hasPendingMark(workspace: workspaceId) {
             scheduleWorkspaceActivityRefresh(after: workspaceActivity.coalesceInterval)
         }
     }
@@ -504,7 +504,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     /// re-arms the earliest remaining decay.
     func workspaceActivitySeen(_ workspaceId: String) {
         workspaceActivity.recordSwitched(to: workspaceId)
-        refreshWorkspaceActivity()
+        refreshWorkspaceActivity(full: true)
     }
 
     func workspaceActivityForgotten(_ workspaceId: String) {
@@ -527,10 +527,21 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         workspaceActivity.state(of: workspaceId, at: ProcessInfo.processInfo.systemUptime)
     }
 
-    private func refreshWorkspaceActivity() {
+    /// `full`: rebuild the chip rows (a switch). Output and decay only move
+    /// activity marks: founder report 2026-12-16 ("memterm is lagging") —
+    /// every output burst re-read the workspaces from the store and
+    /// reconfigured and re-laid-out every chip in every window.
+    private func refreshWorkspaceActivity(full: Bool = false) {
         workspaceActivityWork?.cancel()
         workspaceActivityWork = nil
-        refreshWorkspaceChips()
+        if full {
+            refreshWorkspaceChips()
+        } else {
+            let at = ProcessInfo.processInfo.systemUptime
+            for host in hosts {
+                host.workspaceBar?.updateActivity { self.workspaceActivity.state(of: $0, at: at) }
+            }
+        }
         // One more repaint just past the earliest decay boundary flips a
         // pulsing dot to the persistent unseen ring (same pattern as the
         // per-tab indicator in TerminalWindowController).

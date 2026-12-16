@@ -633,6 +633,23 @@ final class RemoteHost {
     /// Pushes `tree-changed` to every attached device. Called from
     /// `refreshWorkspaceChips()`, which already runs on every topology change
     /// the UI cares about — so a phone's tree follows the Mac's for free.
+    /// A tab's title changed (an OSC title, a cwd, a rename). The phone's
+    /// tree carries titles, so it hears about it, at most once per
+    /// `titleCoalesce` (agents animate spinners in their titles). Plain
+    /// output with an unchanged title sends nothing (founder report
+    /// 2026-12-16: output used to repaint every chip and broadcast).
+    func tabTitleChanged() {
+        guard !sessions.isEmpty, titleWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.titleWork = nil
+            self?.broadcastTreeChanged()
+        }
+        titleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.titleCoalesce, execute: work)
+    }
+    static let titleCoalesce: TimeInterval = 1
+    private var titleWork: DispatchWorkItem?
+
     func broadcastTreeChanged() {
         guard !sessions.isEmpty else { return }
         pruneClosedPanes()

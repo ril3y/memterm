@@ -67,6 +67,24 @@ public enum AgentList {
         }
     }
 
+    /// Founder report 2026-12-16 ("memterm is lagging"): the list's label
+    /// for a tab title. Claude Code ("✳ topic" idle, a braille or ◐◑◒◓
+    /// spinner while working) and Codex (a braille spinner word) animate
+    /// their titles, which made the list change, and be rebuilt, every
+    /// second. Standalone spinner and status glyphs are dropped; the state
+    /// dot already shows what they say.
+    public static func listLabel(_ title: String) -> String {
+        func isGlyph(_ word: Substring) -> Bool {
+            guard word.unicodeScalars.count == 1, let scalar = word.unicodeScalars.first else { return false }
+            return (0x2800...0x28FF).contains(scalar.value) || (0x25D0...0x25D3).contains(scalar.value)
+                || scalar.value == 0x2733
+        }
+        let words = title.split(separator: " ", omittingEmptySubsequences: false)
+        guard words.contains(where: isGlyph) else { return title }
+        return words.filter { !isGlyph($0) }.joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+    }
+
     /// Window ▸ Agents item title.
     public static func menuTitle(_ entry: AgentListEntry) -> String {
         "\(entry.kind.rawValue) — \(entry.label) (\(entry.workspaceName)) · \(stateLabel(entry.badge))"

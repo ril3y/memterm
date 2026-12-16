@@ -120,6 +120,9 @@ final class AgentStatusController {
     private var flushWork: DispatchWorkItem?
     private var timer: Timer?
     private var shownBadges: [String: AgentBadge] = [:]
+    /// Founder report 2026-12-16: rule matching only when a pane's title or
+    /// screen actually changed.
+    private var detections = AgentDetectionCache()
     private var shownDock = -1
 
     static let outputCoalesce: TimeInterval = 0.3
@@ -189,14 +192,17 @@ final class AgentStatusController {
 
     func evaluateAll() {
         var live: Set<String> = []
+        var agents: Set<String> = []
         for controller in app.controllers {
             for pane in controller.allPanes() {
                 live.insert(pane.paneId)
                 if pane.agentKind != nil || tracker.kind(of: pane.paneId) != nil {
+                    agents.insert(pane.paneId)
                     evaluate(pane, in: controller)
                 }
             }
         }
+        detections.retain(only: agents)
         for id in tracker.trackedPanes where !live.contains(id) {
             tracker.remove(pane: id)
             reports[id] = nil
@@ -224,8 +230,8 @@ final class AgentStatusController {
         var detection: AgentDetection?
         if let kind {
             detection = reports[pane.paneId]?.status.detection
-                ?? AgentStatusDetector.detect(kind: kind, title: pane.paneTitle,
-                                              screen: pane.liveScreenText())
+                ?? detections.detect(pane: pane.paneId, kind: kind, title: pane.paneTitle,
+                                     screen: pane.liveScreenText())
         }
         let looking = isLooking(controller)
         let now = ProcessInfo.processInfo.systemUptime
@@ -321,7 +327,8 @@ final class AgentStatusController {
             let (workspaceOrder, workspaceName) = order[controller.workspaceId] ?? (Int.max, "")
             return AgentListEntry(paneId: pane.paneId, kind: kind,
                                   badge: tracker.badge(of: pane.paneId),
-                                  label: controller.displayTitle, workspaceName: workspaceName,
+                                  label: AgentList.listLabel(controller.displayTitle),
+                                  workspaceName: workspaceName,
                                   workspaceOrder: workspaceOrder,
                                   tabOrder: controller.host?.tabs.firstIndex { $0 === controller } ?? 0,
                                   host: pane.agentHost)

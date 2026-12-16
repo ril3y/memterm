@@ -47,4 +47,25 @@ final class AgentListPublishedStateTests: XCTestCase {
         XCTAssertEqual(AgentList.emptyMenuTitle(statusOn: true), "No agents running")
         XCTAssertEqual(AgentList.emptyMenuTitle(statusOn: false), "Agent status is off (Settings)")
     }
+    /// Founder report 2026-12-16 ("memterm is lagging"): Claude and Codex
+    /// animate a spinner in their terminal titles, so the raw title changed
+    /// every tick and the Agents list and menu were rebuilt every second.
+    /// The list shows the title without its spinner or status glyph (the
+    /// state dot already says it).
+    func testListLabelDropsTitleSpinnerAndStatusGlyphs() {
+        XCTAssertEqual(AgentList.listLabel("✳ Fix the bug"), "Fix the bug")
+        XCTAssertEqual(AgentList.listLabel("⠐ Fix the bug"), "Fix the bug")
+        XCTAssertEqual(AgentList.listLabel("⠂ Fix the bug"), "Fix the bug")
+        XCTAssertEqual(AgentList.listLabel("◐ Fix the bug"), "Fix the bug")
+        XCTAssertEqual(AgentList.listLabel("memterm ⠋ working"), "memterm working")
+        XCTAssertEqual(AgentList.listLabel("memterm ⠹"), "memterm")
+        // Every spinner frame of a title gives one label.
+        let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "◐", "◑", "◒", "◓", "✳"]
+        XCTAssertEqual(Set(frames.map { AgentList.listLabel("\($0) Refactor") }), ["Refactor"])
+        // Ordinary text, braille inside a word, and other symbols stay.
+        XCTAssertEqual(AgentList.listLabel("~/projects/memterm"), "~/projects/memterm")
+        XCTAssertEqual(AgentList.listLabel("a⠋b c"), "a⠋b c")
+        XCTAssertEqual(AgentList.listLabel("★ starred"), "★ starred")
+        XCTAssertEqual(AgentList.listLabel(""), "")
+    }
 }

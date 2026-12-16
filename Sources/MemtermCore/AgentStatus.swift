@@ -81,15 +81,46 @@ public enum AgentStatusDetector {
     /// Classifies a known agent's pane. `screen` is the visible grid, one
     /// line per row joined by "\n".
     public static func detect(kind: AgentKind, title: String, screen: String) -> AgentDetection {
-        var best: AgentRule?
-        for rule in AgentRules.rules(for: kind) {
-            if let b = best, b.priority >= rule.priority { continue }
+        detection(kind: kind,
+                  titleBest: bestRuleIndex(kind: kind, title: title, screen: screen, titleRules: true),
+                  screenBest: bestRuleIndex(kind: kind, title: title, screen: screen, titleRules: false))
+    }
+
+    /// The winning rule among the title rules (`titleRules`) or among the
+    /// screen rules: the highest priority match, the earliest on a tie.
+    /// Title rules read only the title and screen rules only the screen, so
+    /// the two halves can be evaluated (and cached) separately.
+    public static func bestRuleIndex(kind: AgentKind, title: String, screen: String,
+                                     titleRules: Bool) -> Int? {
+        let rules = AgentRules.rules(for: kind)
+        var best: Int?
+        for (index, rule) in rules.enumerated() where (rule.region == .oscTitle) == titleRules {
+            if let b = best, rules[b].priority >= rule.priority { continue }
             let text = region(rule.region, title: title, screen: screen)
             if gateMatches(rule.gate, text: text, lower: text.lowercased()) {
-                best = rule
+                best = index
             }
         }
-        guard let rule = best else {
+        return best
+    }
+
+    /// Combines the two halves exactly as one pass over all rules would:
+    /// the higher priority wins, the earlier rule on a tie.
+    public static func detection(kind: AgentKind, titleBest: Int?, screenBest: Int?) -> AgentDetection {
+        let rules = AgentRules.rules(for: kind)
+        let winner: Int?
+        switch (titleBest, screenBest) {
+        case let (t?, s?):
+            if rules[t].priority != rules[s].priority {
+                winner = rules[t].priority > rules[s].priority ? t : s
+            } else {
+                winner = min(t, s)
+            }
+        case let (t?, nil): winner = t
+        case let (nil, s?): winner = s
+        case (nil, nil): winner = nil
+        }
+        guard let rule = winner.map({ rules[$0] }) else {
             // herdr: a known agent with no matching rule reads as plain idle.
             return AgentDetection(state: .idle)
         }

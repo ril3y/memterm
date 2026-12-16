@@ -80,4 +80,13 @@ final class WorkspaceActivityTests: XCTestCase {
         XCTAssertEqual(c.state(of: "a", at: 10.1), .idle)
         XCTAssertNil(c.nextDecay(after: 10.1))
     }
+    func testOutputInTheActiveWorkspaceLeavesNothingPending() {
+        var c = center()
+        XCTAssertFalse(c.recordOutput(workspace: "a", at: 10, isActiveWorkspace: true))
+        XCTAssertFalse(c.hasPendingMark(workspace: "a"))
+        XCTAssertTrue(c.recordOutput(workspace: "b", at: 10, isActiveWorkspace: false))
+        XCTAssertFalse(c.recordOutput(workspace: "b", at: 10.1, isActiveWorkspace: false))
+        XCTAssertTrue(c.hasPendingMark(workspace: "b"))
+        XCTAssertFalse(c.hasPendingMark(workspace: "never-seen"))
+    }
 }

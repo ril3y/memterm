@@ -56,6 +56,12 @@ public struct TabActivityTracker {
         return true
     }
 
+    /// A mark is recorded that a later repaint must show (coalesced output on
+    /// an unwatched tab). False after output on the watched tab: the caller
+    /// then schedules nothing (founder report 2026-12-16, Codex scaling
+    /// review: a busy selected tab scheduled a strip repaint every 250 ms).
+    public var hasPendingMark: Bool { lastOutputAt != nil || hasUnseenOutput }
+
     /// The tab was selected: everything is seen, indicator clears.
     public mutating func recordSelected() {
         lastOutputAt = nil

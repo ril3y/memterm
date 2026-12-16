@@ -92,4 +92,18 @@ final class TabActivityTests: XCTestCase {
         XCTAssertTrue(t.recordOutput(at: 10.05, isSelected: false),
                       "fresh activity after selection publishes immediately")
     }
+    /// Founder report 2026-12-16 (Codex scaling review): output on the
+    /// watched tab returns false ("no repaint now") but leaves nothing to
+    /// repaint later, so the caller schedules nothing; coalesced output on
+    /// a hidden tab does leave a mark pending.
+    func testOnlyCoalescedOutputLeavesAMarkPending() {
+        var t = tracker()
+        XCTAssertFalse(t.recordOutput(at: 10.0, isSelected: true))
+        XCTAssertFalse(t.hasPendingMark, "watched output: nothing to repaint later")
+        XCTAssertTrue(t.recordOutput(at: 11.0, isSelected: false))
+        XCTAssertFalse(t.recordOutput(at: 11.1, isSelected: false))
+        XCTAssertTrue(t.hasPendingMark, "coalesced output: a repaint is due")
+        t.recordSelected()
+        XCTAssertFalse(t.hasPendingMark)
+    }
 }

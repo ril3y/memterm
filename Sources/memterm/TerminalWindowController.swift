@@ -756,7 +756,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         let now = ProcessInfo.processInfo.systemUptime
         if activity.recordOutput(at: now, isSelected: isSelectedTab) {
             refreshActivityIndicator()
-        } else {
+        } else if activity.hasPendingMark {
             scheduleActivityRefresh(after: activity.coalesceInterval)
         }
         // Founder UX: output in a HIDDEN workspace marks its chip in the
@@ -1294,6 +1294,8 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     /// ~-abbreviated cwd, else "memterm") and reports it upward — the host
     /// syncs window.title and the strip label.
     private func refreshTitle() {
+        let previous = displayTitle
+        defer { if displayTitle != previous { app.remote.tabTitleChanged() } }
         if let customTitle {
             displayTitle = customTitle
         } else if let pane = currentPane(), !pane.paneTitle.isEmpty {
