@@ -74,6 +74,16 @@ final class HostHolderTests: XCTestCase {
         XCTAssertTrue(command.contains(#"'/srv/it'\''s here'"#), command)
     }
 
+    /// A new tab opened from a Hosts tab names that tab, so the keeper starts
+    /// it in the folder the person is in there; an unsafe id is never sent.
+    func testAttachCanNameTheTabItWasOpenedFrom() {
+        let plain = HostHolder.attachCommand(id: "p2", cwd: nil, replay: 0)!
+        let from = HostHolder.attachCommand(id: "p2", cwd: nil, replay: 0, like: "SRC-1")!
+        XCTAssertTrue(from.hasSuffix(" 'SRC-1'"), from)
+        XCTAssertEqual(HostHolder.attachCommand(id: "p2", cwd: nil, replay: 0, like: "$(x)"), plain)
+        XCTAssertEqual(HostHolder.attachCommand(id: "p2", cwd: nil, replay: 0, like: nil), plain)
+    }
+
     func testParseListRejectsJunk() {
         XCTAssertNil(HostHolder.parseList(Data("Welcome to zeus\n".utf8)))
         XCTAssertNil(HostHolder.parseList(Data(#"{"ok":true,"v":1,"sessions":[{"id":"../x","pid":1,"created":0,"title":"","attached":0,"cwd":"","cmd":[]}]}"#.utf8)))

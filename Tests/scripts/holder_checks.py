@@ -8,10 +8,11 @@ d = tempfile.mkdtemp(prefix="mth")
 env = dict(os.environ, MEMTERM_HOLDER_DIR=d, SHELL="/bin/sh", TERM="xterm-256color", PS1="$ ")
 
 
-def attach(key, cwd="/tmp", replay=65536, prompt=True):
+def attach(key, cwd="/tmp", replay=65536, prompt=True, like=None):
     pid, fd = pty.fork()
     if pid == 0:
-        os.execve(sys.executable, [sys.executable, "-c", SRC, "attach", key, cwd, str(replay)], env)
+        extra = [like] if like else []
+        os.execve(sys.executable, [sys.executable, "-c", SRC, "attach", key, cwd, str(replay)] + extra, env)
     if prompt:
         read_until(fd, b"$ ")
     return pid, fd
@@ -214,6 +215,37 @@ assert ct(500, None, {501}, table, delayed=True) == set()
 assert ct(500, 10, {501}, table, delayed=True) == {500, 501}
 assert ct(500, 10, {501}, [(500, 500, 500, 99), (501, 501, 500, 11)], delayed=True) == set()
 ok("close cleanup signals only what is still in the closed session")
+
+# 15. a new tab opened from another tab starts in that tab's current folder
+# (the folder the person cd'd to, not where the tab began); an unknown source
+# or a vanished folder falls back to the folder asked for.
+here = os.path.realpath(tempfile.mkdtemp(prefix="mthn"))
+ps, fs = attach("src-1")
+os.write(fs, ("cd " + here + "; echo moved-$((2*3))\n").encode())
+read_until(fs, b"moved-6")
+time.sleep(0.2)
+pn, fn = attach("new-1", cwd="~", like="src-1")
+os.write(fn, b"echo at-$(pwd)\n")
+read_until(fn, ("at-" + here).encode())
+ok("a new tab starts where its source tab is")
+fallback = os.path.realpath(tempfile.mkdtemp(prefix="mthf"))
+pu, fu = attach("new-2", cwd=fallback, like="no-such-tab")
+os.write(fu, b"echo at-$(pwd)-end\n")
+read_until(fu, ("at-" + fallback + "-end").encode())
+ok("an unknown source tab falls back to the folder asked for")
+gone = os.path.realpath(tempfile.mkdtemp(prefix="mthg"))
+os.write(fs, ("cd " + gone + "; echo in-gone\n").encode())
+read_until(fs, b"in-gone")
+os.rmdir(gone)
+time.sleep(0.2)
+pg, fg = attach("new-3", cwd=fallback, like="src-1")
+os.write(fg, b"echo at-$(pwd)-end\n")
+read_until(fg, ("at-" + fallback + "-end").encode())
+ok("a source folder that vanished falls back to the folder asked for")
+for p_, f_ in ((ps, fs), (pn, fn), (pu, fu), (pg, fg)):
+    os.kill(p_, signal.SIGKILL); os.waitpid(p_, 0); os.close(f_)
+for k in ("src-1", "new-1", "new-2", "new-3"):
+    run("kill", k)
 
 # 9. bad id refused
 r = subprocess.run([sys.executable, "-c", SRC, "attach", "../x", "/tmp"], env=env, capture_output=True)

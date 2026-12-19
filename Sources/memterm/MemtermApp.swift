@@ -780,6 +780,17 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
         return pane.lastKnownCwd ?? pane.currentLocalDirectory
     }
 
+    /// The same setting for a Hosts tab: the new tab opens on that host, in
+    /// the folder the person is in there (the keeper looks it up). Only a
+    /// live session in the workspace the tab joins counts: at the wrapper's
+    /// disconnected/reconnect prompt `hostSession()` is nil, so a This Mac
+    /// workspace gets a local shell instead of a fresh login (Codex review).
+    private func inheritedHostPane(in workspaceId: String) -> PaneView? {
+        guard config.newTabSameCwd, let controller = keyController(), controller.workspaceId == workspaceId,
+              let pane = controller.currentPane(), pane.hostSession() != nil else { return nil }
+        return pane
+    }
+
     @objc func newWindow(_ sender: Any?) {
         // Quake style on (spec §7): one window only — ⌘N opens a tab in it.
         if config.dropdownEnabled {
@@ -787,7 +798,8 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let controller = TerminalWindowController(app: self, workspaceId: activeWorkspaceId,
-                                                  initialCwd: inheritedCwd())
+                                                  initialCwd: inheritedCwd(),
+                                                  openedFrom: inheritedHostPane(in: activeWorkspaceId))
         controllers.append(controller)
         let host = makeHost(frame: nil)
         host.attach(controller, select: true)
@@ -800,9 +812,10 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     /// tab joins the key host and its workspace (FR-49).
     @objc func newWindowForTab(_ sender: Any?) {
         let host = keyHost()
+        let workspaceId = host?.workspaceId ?? activeWorkspaceId
         let controller = TerminalWindowController(
-            app: self, workspaceId: host?.workspaceId ?? activeWorkspaceId,
-            initialCwd: inheritedCwd())
+            app: self, workspaceId: workspaceId,
+            initialCwd: inheritedCwd(), openedFrom: inheritedHostPane(in: workspaceId))
         controllers.append(controller)
         if let host {
             host.attach(controller, select: true)

@@ -34,10 +34,14 @@ public enum HostHolder {
 
     /// The remote command of a Hosts pane: attach to (or start) session `id`
     /// in `cwd`. `replay` is how much earlier output a reattach shows.
-    public static func attachCommand(id: String, cwd: String?, replay: Int) -> String? {
+    /// `like`: the Hosts tab this one was opened from (new tab, split); a new
+    /// session starts in that tab's current folder on the host.
+    public static func attachCommand(id: String, cwd: String?, replay: Int, like: String? = nil) -> String? {
         guard isSessionId(id) else { return nil }
         let folder = (cwd?.isEmpty == false && !(cwd ?? "").contains(where: \.isNewline)) ? cwd! : "~"
-        return command(["attach", id, folder, String(max(0, replay))], fallback: #"exec "${SHELL:-/bin/sh}" -l"#)
+        var args = ["attach", id, folder, String(max(0, replay))]
+        if let like, isSessionId(like) { args.append(like) }
+        return command(args, fallback: #"exec "${SHELL:-/bin/sh}" -l"#)
     }
 
     public static func listCommand() -> String { command(["list"], fallback: "exit 69") }
@@ -170,11 +174,11 @@ public enum HostHolder {
 # background server holds each Hosts tab's shell on this host, so the shell
 # and whatever runs in it (an agent) keep running when the link drops, the
 # Mac sleeps, or memterm quits. memterm reattaches by the tab's id.
-# Ops: attach <id> <cwd> <replay-bytes> | list | kill <id> | revive <id> | version
+# Ops: attach <id> <cwd> <replay-bytes> [like-id] | list | kill <id> | revive <id> | version
 # It also remembers which agent each session runs and that agent's exact
 # resume command (agents.json beside the socket), so after the host restarts
 # memterm's Restore Sessions can start each one again (revive).
-import errno, fcntl, json, os, pty, re, select, signal, socket, stat, struct, sys, termios, time
+import errno, fcntl, json, os, pty, re, select, signal, socket, stat, struct, subprocess, sys, termios, time
 
 V = 3
 HOME = os.path.expanduser("~")
@@ -1092,7 +1096,7 @@ def server(spawn):
     raise SystemExit("memterm: the session keeper did not start (see %s/log)" % DIR)
 
 
-def request(msg, spawn=False):
+def request(msg, spawn=False, timeout=None):
     s = server(spawn)
     if s is None:
         # No keeper running (say the host restarted): nothing is held, but
@@ -1123,6 +1127,8 @@ def request(msg, spawn=False):
         records, readable = load_agents()
         gone = [dict(rec, id=k) for k, rec in sorted(records.items())]
         return {"ok": True, "v": V, "sessions": [], "gone": gone, "found": False, "inventory": readable}
+    if timeout is not None:
+        s.settimeout(timeout)  # socket.timeout is an OSError
     s.sendall(frame(b"H", json.dumps(msg).encode()))
     frames = Frames()
     while True:
@@ -1145,9 +1151,46 @@ def write_all(fd, data):
             select.select([], [fd], [])
 
 
-def attach(key, cwd, replay):
+def pid_cwd(pid):
+    """A process's current folder: /proc on Linux, lsof elsewhere (macOS)."""
+    if pid <= 0:
+        return ""
+    if os.path.isdir("/proc/self"):
+        return read_link("/proc/%d/cwd" % pid)
+    try:
+        out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True,
+                             timeout=2).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in out.splitlines():
+        if line.startswith("n/"):
+            return line[1:]
+    return ""
+
+
+def folder_of(like):
+    """Where held session `like` is now (a new tab opened from it starts
+    there); "" when it isn't held here or its folder can't be read."""
+    if not KEY.match(like):
+        return ""
+    try:
+        # Bounded: a slow or stuck keeper costs the new tab its folder,
+        # never its shell (Codex review).
+        reply = request({"op": "list"}, timeout=2)
+    except (OSError, SystemExit, ValueError):
+        return ""
+    for s in reply.get("sessions") or []:
+        if s.get("id") == like:
+            folder = str(s.get("cwd") or "") or pid_cwd(int(s.get("pid") or 0))
+            return folder if folder.startswith("/") and os.path.isdir(folder) else ""
+    return ""
+
+
+def attach(key, cwd, replay, like=None):
     if not KEY.match(key):
         raise SystemExit("memterm: bad session id")
+    if like:
+        cwd = folder_of(like) or cwd
     s = server(True)
     rows, cols = get_size(0)
     s.sendall(frame(b"H", json.dumps({"op": "attach", "id": key, "cwd": cwd, "rows": rows, "cols": cols,
@@ -1217,7 +1260,7 @@ def main(argv):
     op = argv[0] if argv else ""
     if op == "attach" and len(argv) >= 3:
         replay = int(argv[3]) if len(argv) > 3 and argv[3].isdigit() else 65536
-        sys.exit(attach(argv[1], argv[2], replay))
+        sys.exit(attach(argv[1], argv[2], replay, argv[4] if len(argv) > 4 else None))
     if op == "list":
         print(json.dumps(request({"op": "list"})))
         return
@@ -1230,7 +1273,7 @@ def main(argv):
     if op == "version":
         print(V)
         return
-    raise SystemExit("usage: attach <id> <cwd> [replay] | list | kill <id> | revive <id> | version")
+    raise SystemExit("usage: attach <id> <cwd> [replay [like-id]] | list | kill <id> | revive <id> | version")
 
 
 if __name__ == "__main__":  # `python3 -c` runs it; tests load it to check pieces

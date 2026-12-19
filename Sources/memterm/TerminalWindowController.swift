@@ -92,7 +92,8 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     init(app: MemtermAppDelegate, workspaceId: String = StateStore.defaultWorkspaceId,
          restoredTab: TabRestore? = nil,
          initialCwd: String? = nil, initialSerial: SerialPaneView.Setup? = nil,
-         initialHost: HostConnection? = nil, hostSessionId: String? = nil, adoptedPane: PaneView? = nil) {
+         initialHost: HostConnection? = nil, hostSessionId: String? = nil, adoptedPane: PaneView? = nil,
+         openedFrom: PaneView? = nil) {
         self.app = app
         self.workspaceId = workspaceId
         super.init()
@@ -123,6 +124,11 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             stylePane(adoptedPane)
             focusedPane = adoptedPane
             root = adoptedPane
+        } else if let openedFrom, let connection = openedFrom.hostConnection {
+            // A new tab opened from a Hosts tab: another tab on that host,
+            // starting in the folder the person is in there.
+            root = makeHostPane(frame: contentFrame, connection: connection, like: openedFrom.paneId)
+            customTitle = connection.enrollment.label
         } else if let enrollment = app.hostEnrollment(forWorkspace: workspaceId) {
             // Hosts sidebar (2026-12-07): a new tab in a host's workspace is
             // a Hosts tab on that host, wherever it was asked for. If its
@@ -564,8 +570,10 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     /// `foundSession`: a session the host's keeper is already holding that
     /// no tab here knows (HostHolder discovery); the pane takes its id and
     /// attaches at once.
+    /// `like`: the Hosts pane this one was opened from (new tab, split); a
+    /// new session on the host starts in that pane's current folder.
     private func makeHostPane(frame: NSRect, connection: HostConnection, restoredId: String? = nil,
-                              foundSession: String? = nil) -> PaneView {
+                              foundSession: String? = nil, like: String? = nil) -> PaneView {
         let pane = constructPane(frame: frame)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         if let foundSession { pane.paneId = foundSession }
@@ -602,7 +610,8 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
                                                                 // session shows more.
                                                                 remoteCommand: HostHolder.attachCommand(
                                                                     id: pane.paneId, cwd: nil,
-                                                                    replay: restoredId != nil ? 32 * 1024 : 512 * 1024)),
+                                                                    replay: restoredId != nil ? 32 * 1024 : 512 * 1024,
+                                                                    like: like)),
                           environment: nil, execName: "sh", currentDirectory: home)
         return pane
     }
@@ -1094,10 +1103,10 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         // error pane whose transport is missing (never a local shell).
         let newPane: PaneView
         if let connection = pane.hostConnection {
-            newPane = makeHostPane(frame: oldFrame, connection: connection)
+            newPane = makeHostPane(frame: oldFrame, connection: connection, like: pane.paneId)
         } else if let host = pane.hostSlotEnrollmentId,
                   let enrollment = app.memory?.store.hostEnrollments().first(where: { $0.id == host }) {
-            newPane = app.hostConnection(for: enrollment).map { makeHostPane(frame: oldFrame, connection: $0) }
+            newPane = app.hostConnection(for: enrollment).map { makeHostPane(frame: oldFrame, connection: $0, like: pane.paneId) }
                 ?? makeHostErrorPane(frame: oldFrame, enrollment: enrollment)
         } else {
             newPane = makePane(frame: oldFrame, cwd: inherited.map { CwdFallback.resolve($0).path })
