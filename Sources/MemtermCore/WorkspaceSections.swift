@@ -9,9 +9,22 @@ public enum WorkspaceSections {
         public let hostId: String?
         public let title: String
         public let rows: [WorkspaceRow]
+        /// Stable id for remembering a collapsed section: the host's
+        /// enrollment id, or `thisMacKey`.
+        public var key: String { hostId ?? WorkspaceSections.thisMacKey }
     }
 
     public static let thisMac = "This Mac"
+    public static let thisMacKey = "this-mac"
+
+    /// The workspaces a collapsed section hides (founder 2026-12-17). The
+    /// active one stays visible under its collapsed header, so the sidebar
+    /// always shows where you are.
+    public static func hiddenByCollapse(_ sections: [Section], collapsed: Set<String>,
+                                        activeId: String) -> Set<String> {
+        Set(sections.filter { collapsed.contains($0.key) }
+            .flatMap(\.rows).map(\.id).filter { $0 != activeId })
+    }
 
     public static func group(rows: [WorkspaceRow], hosts: [(id: String, label: String)]) -> [Section] {
         let known = Set(hosts.map(\.id))

@@ -8337,6 +8337,79 @@ extension MemtermAppDelegate {
                     throw ProbeFailure("a tab dropped on the overflow button would not be refused (\(String(describing: overflowDrop)))")
                 }
             }))
+        // Founder 2026-12-17: sidebar sections fold away by their chevron
+        // (the active workspace stays visible), a section's workspaces sit
+        // indented under the header, and the sidebar dots are small.
+        probe.add(ProbeStep(
+            name: "workspace-sidebar-sections-collapse",
+            assert: { [self] in
+                guard originalConfig.workspaceBar, let store = memory?.store else {
+                    probe.skipLine(step: "workspace-sidebar-sections-collapse", reason: "workspace_bar=false")
+                    return
+                }
+                let hostId = "probe-sections-host"
+                store.upsertHostEnrollment(HostEnrollmentRow(
+                    id: hostId, label: "sections.probe", user: "probe", hostname: "sections.invalid", port: 22,
+                    sshAlias: nil, storeRoot: "~/.memterm", storeId: nil, reconnectPaused: true))
+                var made: [String] = []
+                for n in 1...2 { if let id = createWorkspace(named: "Fold \(n)") { made.append(id) } }
+                var onHost: [String] = []
+                for n in 1...2 { if let id = createWorkspace(named: "On host \(n)", hostEnrollmentId: hostId) { onHost.append(id) } }
+                var c = originalConfig
+                c.workspaceBarPosition = .left
+                applyConfigLive(c)
+                defer {
+                    for id in made + onHost { forgetWorkspace(id) }
+                    store.removeHostEnrollment(hostId)
+                    applyConfigLive(originalConfig)
+                }
+                refreshWorkspaceChips()
+                guard let host = keyHost(), let bar = host.workspaceBar else { throw ProbeFailure("no sidebar") }
+                host.window?.contentView?.layoutSubtreeIfNeeded()
+                bar.layoutSubtreeIfNeeded()
+                guard let mac = bar.probeSectionHeader(WorkspaceSections.thisMacKey),
+                      let hostHeader = bar.probeSectionHeader(hostId),
+                      let chip = bar.probeChipView(made[0]) else {
+                    throw ProbeFailure("the sidebar drew no section headers for a host")
+                }
+                let scale = CGFloat(chromeMetrics.scale)
+                let dot = chip.probeDotFrame
+                print("UIPROBE-SECTIONS dot_x=\(dot.minX) dot_w=\(dot.width) scale=\(scale)")
+                guard dot.minX >= 7 + WorkspaceBarView.sectionIndent - 0.5 else {
+                    throw ProbeFailure("a section's workspace is not indented under its header (dot at x=\(dot.minX))")
+                }
+                guard dot.width <= (6 * scale).rounded() + 0.5 else {
+                    throw ProbeFailure("the sidebar dot is still large (\(dot.width) pt)")
+                }
+                // Fold the host's section: its workspaces go, This Mac's stay.
+                hostHeader.probePressChevron()
+                bar.layoutSubtreeIfNeeded()
+                let folded = bar.probeSectionHeader(hostId)
+                let hostHidden = onHost.allSatisfy { bar.probeChipView($0)?.isHidden == true }
+                let macShown = made.allSatisfy { bar.probeChipView($0)?.isHidden == false }
+                let saved = store.getMeta("sidebar.collapsed_sections") ?? ""
+                print("UIPROBE-SECTIONS host_collapsed=\(folded?.isCollapsed == true) host_hidden=\(hostHidden) mac_shown=\(macShown) saved=\(saved.debugDescription)")
+                guard folded?.isCollapsed == true, hostHidden, macShown, saved.contains(hostId) else {
+                    throw ProbeFailure("folding the host section did not hide just its workspaces and remember it")
+                }
+                // Fold This Mac: everything in it goes except the active one.
+                bar.probeSectionHeader(WorkspaceSections.thisMacKey)?.probePressChevron()
+                bar.layoutSubtreeIfNeeded()
+                let activeShown = bar.probeChipView(activeWorkspaceId)?.isHidden == false
+                let macHidden = made.allSatisfy { bar.probeChipView($0)?.isHidden == true }
+                print("UIPROBE-SECTIONS mac_hidden=\(macHidden) active_shown=\(activeShown)")
+                guard macHidden, activeShown else {
+                    throw ProbeFailure("folding This Mac hid the active workspace or kept the others")
+                }
+                // Unfold both: everything is back.
+                bar.probeSectionHeader(WorkspaceSections.thisMacKey)?.probePressChevron()
+                bar.probeSectionHeader(hostId)?.probePressChevron()
+                bar.layoutSubtreeIfNeeded()
+                let allBack = (made + onHost).allSatisfy { bar.probeChipView($0)?.isHidden == false }
+                _ = mac
+                print("UIPROBE-SECTIONS unfolded_all_back=\(allBack) saved_after=\((store.getMeta("sidebar.collapsed_sections") ?? "").debugDescription)")
+                guard allBack else { throw ProbeFailure("unfolding did not bring the workspaces back") }
+            }))
         probe.add(ProbeStep(
             name: "workspace-sidebar-back-to-top",
             assert: { [self] in

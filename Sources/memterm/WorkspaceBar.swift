@@ -65,6 +65,30 @@ final class WorkspaceBarView: NSVisualEffectView {
     private var plannedHeight: CGFloat = -1
     /// Sidebar column padding.
     private static let sidebarPadding: CGFloat = 8
+    /// Founder 2026-12-17: sidebar sections collapse (remembered across
+    /// launches, in the state store so probe worlds keep their own), and a
+    /// section's workspaces sit indented under its header. One set for every
+    /// window's sidebar.
+    private static let collapsedKey = "sidebar.collapsed_sections"
+    private static var collapsedCache: Set<String>?
+    private(set) var collapsedSections: Set<String> {
+        get {
+            if let cached = Self.collapsedCache { return cached }
+            let saved = app.memory?.store.getMeta(Self.collapsedKey) ?? ""
+            let set = Set(saved.split(separator: "\n").map(String.init))
+            Self.collapsedCache = set
+            return set
+        }
+        set {
+            Self.collapsedCache = newValue
+            app.memory?.store.setMeta(Self.collapsedKey, newValue.sorted().joined(separator: "\n"))
+        }
+    }
+    private var sectionHeaders: [String: HostSectionHeader] = [:]
+    /// The sections as last drawn (empty when the sidebar shows no headers).
+    private var drawnSections: [WorkspaceSections.Section] = []
+    private var drawnActiveId = ""
+    static let sectionIndent: CGFloat = 12
 
     /// `leadingInset`: where the chip row starts. Under the custom chrome the
     /// bar is the TOP chrome row of a plain window, so the host passes the
@@ -278,6 +302,7 @@ final class WorkspaceBarView: NSVisualEffectView {
         let currentIds = stack.arrangedSubviews.compactMap { ($0 as? WorkspaceChipView)?.workspaceId }
         let sections = sectionSignature(workspaces)
         if currentIds == renderedOrder(workspaces), sections == lastSections {
+            noteSections(workspaces, activeId: activeId)
             for workspace in workspaces {
                 guard let chip = chipsById[workspace.id] else { continue }
                 chip.apply(metrics: metrics)
@@ -310,13 +335,21 @@ final class WorkspaceBarView: NSVisualEffectView {
         let grouped = WorkspaceSections.group(rows: workspaces, hosts: hosts.map { ($0.id, $0.label) })
         // The sidebar shows This Mac and each host as sections (headers only
         // once a host exists); the top bar badges host workspaces instead.
-        let ordered: [(header: WorkspaceSections.Section?, row: WorkspaceRow?)] = vertical && !hosts.isEmpty
+        let showsSections = vertical && !hosts.isEmpty
+        let ordered: [(header: WorkspaceSections.Section?, row: WorkspaceRow?)] = showsSections
             ? grouped.flatMap { section in [(section, nil)] + section.rows.map { (nil, $0) } }
             : workspaces.map { (nil, $0) }
+        noteSections(workspaces, activeId: activeId)
+        sectionHeaders = [:]
         for entry in ordered {
             if let section = entry.header {
+                let key = section.key
                 let header = HostSectionHeader(app: app, section: section,
-                                               enrollment: hosts.first { $0.id == section.hostId })
+                                               enrollment: hosts.first { $0.id == section.hostId },
+                                               collapsed: collapsedSections.contains(key)) { [weak self] in
+                    self?.toggleSection(key)
+                }
+                sectionHeaders[key] = header
                 stack.addArrangedSubview(header)
                 continue
             }
@@ -326,6 +359,7 @@ final class WorkspaceBarView: NSVisualEffectView {
             chip.hostBadge = vertical ? nil : hosts.first { $0.id == workspace.hostEnrollmentId }?.label
             chip.sectionKey = grouped.first { $0.rows.contains { $0.id == workspace.id } }?.hostId ?? ""
             chip.spansColumn = position.axis == .vertical
+            chip.indent = showsSections ? Self.sectionIndent : 0
             chip.apply(metrics: metrics)
             chip.configure(name: workspace.name,
                            color: MemtermAppDelegate.nsColor(hex: workspace.color),
@@ -402,8 +436,16 @@ final class WorkspaceBarView: NSVisualEffectView {
         let widthChanged = width != plannedWidth
         plannedHeight = height
         plannedWidth = width
-        let chips = stack.arrangedSubviews.compactMap { $0 as? WorkspaceChipView }
-        guard !chips.isEmpty else { return }
+        let allChips = stack.arrangedSubviews.compactMap { $0 as? WorkspaceChipView }
+        guard !allChips.isEmpty else { return }
+        let folded = WorkspaceSections.hiddenByCollapse(drawnSections, collapsed: collapsedSections,
+                                                        activeId: drawnActiveId)
+        for chip in allChips where folded.contains(chip.workspaceId) && !chip.probeIsEditing { chip.isHidden = true }
+        let chips = allChips.filter { !folded.contains($0.workspaceId) }
+        guard !chips.isEmpty else {
+            overflowButton.isHidden = true
+            return
+        }
         let plan = WorkspaceBarCompaction.verticalPlan(
             available: Double(height - 2 * Self.sidebarPadding),
             // Section headers take room too: counted with the title.
@@ -467,6 +509,26 @@ final class WorkspaceBarView: NSVisualEffectView {
 
     private var lastSections: [String] = []
 
+    /// The sections the sidebar draws (none on the top bar, or before any
+    /// host exists), for collapse.
+    private func noteSections(_ workspaces: [WorkspaceRow], activeId: String) {
+        let hosts = app.memory?.store.hostEnrollments() ?? []
+        drawnActiveId = activeId
+        drawnSections = position.axis == .vertical && !hosts.isEmpty
+            ? WorkspaceSections.group(rows: workspaces, hosts: hosts.map { ($0.id, $0.label) }) : []
+    }
+
+    /// Chevron on a section header: fold or unfold it, and remember.
+    func toggleSection(_ key: String) {
+        if collapsedSections.contains(key) { collapsedSections.remove(key) } else { collapsedSections.insert(key) }
+        // Every window's sidebar redraws (the set is part of the section
+        // signature, so their headers rebuild with the new chevron).
+        app.refreshWorkspaceChips()
+    }
+
+    /// MEMTERM_UI_PROBE support: a section's header, by key.
+    func probeSectionHeader(_ key: String) -> HostSectionHeader? { sectionHeaders[key] }
+
     /// Chip order as drawn: grouped by section in the sidebar (once hosts
     /// exist), switcher order otherwise.
     private func renderedOrder(_ workspaces: [WorkspaceRow]) -> [String] {
@@ -480,7 +542,7 @@ final class WorkspaceBarView: NSVisualEffectView {
     private func sectionSignature(_ workspaces: [WorkspaceRow]) -> [String] {
         let hosts = app.memory?.store.hostEnrollments() ?? []
         let status = HostConnectCoordinator.shared.status
-        return [position.axis == .vertical ? "v" : "h"]
+        return [position.axis == .vertical ? "v" : "h", "collapsed:" + collapsedSections.sorted().joined(separator: ",")]
             + hosts.map { "\($0.id):\($0.label):\(String(describing: status[$0.id])):\(HostConnectCoordinator.shared.reports[$0.id]?.headline ?? "")" }
             + workspaces.map { "\($0.id)@\($0.hostEnrollmentId ?? "")" }
     }
@@ -740,6 +802,12 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
     private var metrics = ChromeMetrics.reference
     private var dotSize: NSLayoutConstraint!
     private var ringSize: NSLayoutConstraint!
+    private var dotLeading: NSLayoutConstraint!
+    /// Sidebar: how far the dot and name sit in from the chip's edge, so a
+    /// section's workspaces read as under its header (founder 2026-12-17).
+    var indent: CGFloat = 0 {
+        didSet { if oldValue != indent { dotLeading?.constant = 7 + indent } }
+    }
     private var closeSize: NSLayoutConstraint!
     private var labelBaseline: NSLayoutConstraint!
     private var chipHeight: NSLayoutConstraint!
@@ -750,7 +818,11 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
     /// takes whatever width is left — no 220 pt cap, which could contradict
     /// the column width at large chrome sizes.
     var spansColumn = false {
-        didSet { labelMaxWidth.isActive = !spansColumn }
+        didSet {
+            labelMaxWidth.isActive = !spansColumn
+            // The sidebar's dots are smaller (founder 2026-12-17: too large).
+            if oldValue != spansColumn { apply(metrics: metrics, force: true) }
+        }
     }
     private var maxWidth: CGFloat?
     /// The label's widest full name (the pre-compaction cap).
@@ -798,8 +870,9 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
         ringSize = ring.widthAnchor.constraint(equalToConstant: 14)
         closeSize = closeButton.widthAnchor.constraint(equalToConstant: 13)
         chipHeight = heightAnchor.constraint(equalToConstant: 19)
+        dotLeading = dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7)
         NSLayoutConstraint.activate([
-            dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            dotLeading,
             agentMark.widthAnchor.constraint(equalToConstant: 7),
             agentMark.heightAnchor.constraint(equalToConstant: 7),
             agentMark.centerXAnchor.constraint(equalTo: dot.trailingAnchor, constant: -1),
@@ -844,8 +917,10 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
         self.metrics = metrics
         let s = CGFloat(metrics.scale)
         chipHeight.constant = CGFloat(metrics.chipHeight)
-        dotSize.constant = (8 * s).rounded()
-        ringSize.constant = (14 * s).rounded()
+        // Sidebar: a smaller dot and a thinner, tighter activity ring.
+        dotSize.constant = ((spansColumn ? 6 : 8) * s).rounded()
+        ringSize.constant = ((spansColumn ? 10 : 14) * s).rounded()
+        ring.layer?.borderWidth = spansColumn ? 1 : 1.5
         closeSize.constant = displayMode == .full ? (13 * s).rounded() : 0
         labelBaseline.constant = CGFloat(metrics.chipBaselineOffset)
         layer?.cornerRadius = (5 * s).rounded()
@@ -906,6 +981,9 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
 
     var workspaceName: String { name }
 
+    /// MEMTERM_UI_PROBE support: the color dot's frame, chip coordinates.
+    var probeDotFrame: NSRect { dot.frame }
+
     /// The chip's color dot, for the overflow menu's items.
     var menuDotImage: NSImage {
         let size = NSSize(width: 10, height: 10)
@@ -922,7 +1000,7 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
     /// Fixed chip parts around the label: leading 7, the dot, 5 to the
     /// label, 2 to the ✕, the ✕, trailing 4 (the constraints in init).
     private func chrome(closeWidth: CGFloat) -> CGFloat {
-        7 + dotSize.constant + 5 + 2 + closeWidth + 4
+        7 + indent + dotSize.constant + 5 + 2 + closeWidth + 4
     }
 
     private static let measuringLabel = NSTextField(labelWithString: "")
@@ -1354,15 +1432,34 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
 final class HostSectionHeader: NSView {
     private weak var app: MemtermAppDelegate?
     private let enrollment: HostEnrollmentRow?
+    /// Founder 2026-12-17: a chevron folds the section's workspaces away.
+    private let chevron = NSButton()
+    private let countLabel = NSTextField(labelWithString: "")
+    private let onToggle: () -> Void
+    private(set) var isCollapsed = false
 
-    init(app: MemtermAppDelegate, section: WorkspaceSections.Section, enrollment: HostEnrollmentRow?) {
+    init(app: MemtermAppDelegate, section: WorkspaceSections.Section, enrollment: HostEnrollmentRow?,
+         collapsed: Bool = false, onToggle: @escaping () -> Void = {}) {
         self.app = app
         self.enrollment = enrollment
+        self.onToggle = onToggle
         super.init(frame: .zero)
         let label = NSTextField(labelWithString: section.title.uppercased())
         label.font = .systemFont(ofSize: 10, weight: .semibold)
         label.textColor = .secondaryLabelColor
-        var views: [NSView] = []
+        chevron.isBordered = false
+        chevron.setButtonType(.momentaryChange)
+        chevron.imagePosition = .imageOnly
+        chevron.contentTintColor = .tertiaryLabelColor
+        chevron.target = self
+        chevron.action = #selector(chevronTapped)
+        chevron.translatesAutoresizingMaskIntoConstraints = false
+        chevron.widthAnchor.constraint(equalToConstant: 10).isActive = true
+        chevron.heightAnchor.constraint(equalToConstant: 10).isActive = true
+        countLabel.font = .systemFont(ofSize: 10)
+        countLabel.textColor = .tertiaryLabelColor
+        countLabel.stringValue = "\(section.rows.count)"
+        var views: [NSView] = [chevron]
         if let enrollment {
             let dot = NSView()
             dot.wantsLayer = true
@@ -1381,6 +1478,7 @@ final class HostSectionHeader: NSView {
             }
         }
         views.append(label)
+        views.append(countLabel)
         if let enrollment, HostConnectCoordinator.shared.reports[enrollment.id]?.headline != nil {
             let warn = NSTextField(labelWithString: "⚠")
             warn.font = .systemFont(ofSize: 10)
@@ -1398,12 +1496,32 @@ final class HostSectionHeader: NSView {
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+        setCollapsed(collapsed)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+    func setCollapsed(_ collapsed: Bool) {
+        isCollapsed = collapsed
+        chevron.image = NSImage(systemSymbolName: collapsed ? "chevron.right" : "chevron.down",
+                                accessibilityDescription: collapsed ? "Expand" : "Collapse")?
+            .withSymbolConfiguration(.init(pointSize: 8, weight: .semibold))
+        // How many workspaces are folded away; nothing to say when open.
+        countLabel.isHidden = !collapsed
+    }
+
+    @objc private func chevronTapped() { onToggle() }
+
+    /// MEMTERM_UI_PROBE support: press the chevron as a click would.
+    func probePressChevron() { chevron.performClick(nil) }
+
+    /// A host's header connects it (as before); This Mac's has nothing else
+    /// to do, so a click anywhere on it folds it.
     override func mouseDown(with event: NSEvent) {
-        guard let enrollment, let app else { return }
+        guard let enrollment, let app else {
+            onToggle()
+            return
+        }
         app.connectHost(enrollment)
     }
 
