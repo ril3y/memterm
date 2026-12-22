@@ -1,10 +1,36 @@
 # Behavior checks for the Hosts session keeper (HostHolder.source), run by
 # HostHolderTests with MEMTERM_HOLDER_SOURCE pointing at the embedded source.
-import json, os, pty, select, subprocess, sys, time, tempfile, signal
+import atexit, json, os, pty, select, subprocess, sys, time, tempfile, signal
 
 HOLDER = os.environ["MEMTERM_HOLDER_SOURCE"]
 SRC = open(HOLDER).read()
-d = tempfile.mkdtemp(prefix="mth")
+KEEPER_DIRS = []
+
+
+def keeper_dir():
+    # Every keeper this script starts lives in one of these; at exit each one's
+    # sessions are ended, so a run (passed or failed) leaves no shells and no
+    # pseudo-terminals behind. A keeper with no sessions then exits by itself.
+    k = tempfile.mkdtemp(prefix="mth")
+    KEEPER_DIRS.append(k)
+    return k
+
+
+def end_all_sessions():
+    for k in KEEPER_DIRS:
+        e = dict(os.environ, MEMTERM_HOLDER_DIR=k)
+        try:
+            lst = json.loads(subprocess.run([sys.executable, "-c", SRC, "list"], env=e,
+                                            capture_output=True, timeout=10).stdout or b"{}")
+        except Exception:
+            continue
+        for s in lst.get("sessions", []):
+            subprocess.run([sys.executable, "-c", SRC, "kill", s["id"]], env=e,
+                           capture_output=True, timeout=10)
+
+
+atexit.register(end_all_sessions)
+d = keeper_dir()
 env = dict(os.environ, MEMTERM_HOLDER_DIR=d, SHELL="/bin/sh", TERM="xterm-256color", PS1="$ ")
 
 
@@ -111,7 +137,7 @@ with open(os.path.join(bindir, "hermes"), "w") as f:
 os.chmod(os.path.join(bindir, "hermes"), 0o755)
 env["PATH"] = bindir + ":" + env.get("PATH", "/usr/bin:/bin")
 work = os.path.realpath(tempfile.mkdtemp(prefix="mthw"))
-d2 = tempfile.mkdtemp(prefix="mth")
+d2 = keeper_dir()
 env["MEMTERM_HOLDER_DIR"] = d2  # a fresh keeper loads these records at start
 records = {"rv-1": {"kind": "hermes", "resume": "hermes --continue", "cwd": work, "at": 1},
            "rv-2": {"kind": "hermes", "resume": "hermes --continue", "cwd": "/nonexistent-mth", "at": 1},
@@ -137,7 +163,7 @@ ok("a guessed resume (--last) is never run")
 
 # 11. with no keeper running, a kill whose save fails is not reported done,
 # and the record stays (the Mac keeps its close note and tries again).
-d3 = tempfile.mkdtemp(prefix="mth")
+d3 = keeper_dir()
 env["MEMTERM_HOLDER_DIR"] = d3
 with open(os.path.join(d3, "agents.json"), "w") as f:
     json.dump({"k-1": records["rv-1"]}, f)
@@ -159,7 +185,7 @@ env["MEMTERM_HOLDER_DIR"] = d
 # 12. after a restart, opening a saved agent's tab holds the session: it stays
 # restorable (listed as gone), Restore starts the agent in that same session
 # exactly once, and a key press instead gives a plain shell.
-d4 = tempfile.mkdtemp(prefix="mth")
+d4 = keeper_dir()
 env["MEMTERM_HOLDER_DIR"] = d4
 with open(os.path.join(d4, "agents.json"), "w") as f:
     json.dump({"h-1": dict(records["rv-1"], name="g2 hermes"), "h-2": records["rv-1"]}, f)
@@ -184,7 +210,7 @@ for p_, f_ in ((pid, fd), (p2, f2)):
     os.kill(p_, signal.SIGKILL); os.waitpid(p_, 0); os.close(f_)
 
 # 13. an inventory that can't be read never acknowledges a close.
-d5 = tempfile.mkdtemp(prefix="mth")
+d5 = keeper_dir()
 env["MEMTERM_HOLDER_DIR"] = d5
 os.mkdir(os.path.join(d5, "agents.json"))
 r = run("kill", "k-9")
