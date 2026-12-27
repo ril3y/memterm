@@ -277,7 +277,16 @@ public struct HostConnection: Equatable, Sendable {
                 // 75: another login holds the lock; 76: an earlier login is
                 // still running without its supervisor. Either way: wait or join.
                 + #"if [ -z "$m" ] && { [ "$r" -eq 75 ] || [ "$r" -eq 76 ]; }; then curgen; if answers; then m="join $g"; else "#
-                + #"[ -n "$w" ] || { printf '\r\n[memterm] Waiting for the login in another tab...\r\n'; w=1; }; sleep 1; continue; fi; fi; "#
+                // While waiting (HostLoginWait): mark this pane blocked, show
+                // the line memterm writes about who holds the login (control
+                // bytes dropped), turn Enter into a "goto" request for
+                // memterm, and stop if the tab closes (end of input returns
+                // within the same second; a timeout never does).
+                + #"[ -n "$w" ] || { w=1; hv=; { : > "$d/blocked"; } 2>/dev/null; printf '\r\n[memterm] Waiting for the %s login in another tab...\r\n' "$label"; }; "#
+                + #"h=; [ -f "$d/holder" ] && [ ! -L "$d/holder" ] && h=$(head -c 300 "$d/holder" | tr -d '\000-\037\177'); "#
+                + #"if [ -n "$h" ] && [ "$h" != "$hv" ]; then hv=$h; printf '[memterm] Waiting for the %s login %s\r\n' "$label" "$h"; fi; "#
+                + #"t=$SECONDS; if read -t 1 _; then { : > "$d/goto"; } 2>/dev/null; elif [ "$SECONDS" -eq "$t" ]; then rm -f "$d/blocked" "$d/holder" "$d/goto"; exit 0; fi; continue; fi; fi; "#
+                + #"[ -n "$w" ] && rm -f "$d/blocked" "$d/holder" "$d/goto"; w=; "#
                 // Join exactly the generation that answered (re-derived from
                 // its id, never whatever the caller had in p).
                 + #"case "$m" in "join "*) g=${m#join }; if isgen "$g"; then p="$b-$g"; \#(follower); s=$?; else s=255; fi;; fail) s=255;; dial) s=$r;; "#

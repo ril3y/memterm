@@ -400,18 +400,23 @@ final class HostConnectionTests: XCTestCase {
         chmod(fake, 0o755)
         let connection = HostConnection(enrollment: row(), controlPath: dir.appendingPathComponent("sock").path)
         var processes: [Process] = []
+        var inputs: [Pipe] = []
         for n in 0..<2 {
             let wake = dir.appendingPathComponent("wake\(n)")
             try FileManager.default.createDirectory(at: wake, withIntermediateDirectories: true)
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
             process.arguments = connection.paneWrapperArguments(waitFirst: false, wakeDirectory: wake.path, sshPath: fake, lockCommand: Self.lockCommand)
-            process.standardInput = FileHandle.nullDevice
+            // An open tab: its input stays open (a closed one stops waiting).
+            let input = Pipe()
+            inputs.append(input)
+            process.standardInput = input
             process.standardOutput = FileHandle.nullDevice
             processes.append(process)
         }
         for process in processes { try process.run() }
         for process in processes { process.waitUntilExit() }
+        inputs.forEach { try? $0.fileHandleForWriting.close() }
         let text = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
         XCTAssertFalse(text.contains("OVERLAP"), text)
         XCTAssertEqual(text.components(separatedBy: "dial").count - 1, 2, "each logged in, one after the other")
@@ -455,33 +460,92 @@ final class HostConnectionTests: XCTestCase {
     /// beside it, then logs in once it has ended. No signal is sent to it.
     func testADeadSupervisorsLoginIsWaitedFor() throws {
         let start = Date()
-        let run = try runWrapper(waitFirst: true, sshExits: [0], input: "\n", holdInput: 0) { wake in
-            let lock = wake.deletingLastPathComponent().appendingPathComponent("sock").path + ".lock"
-            let holder = Process()
-            holder.executableURL = URL(fileURLWithPath: Self.memtermBinary)
-            holder.arguments = ["--hosts-lock", lock, "/bin/sleep", "2"]
-            try holder.run()
+        // Input stays open (a tab that's still there): a closed one stops waiting.
+        let run = try runWrapper(waitFirst: true, sshExits: [0], input: "\n", holdInput: 6) { wake in
+            let holder = try self.holdLock(wake, seconds: 2)
             // Its login (the sleep) must be running, so the lock is held,
             // before the supervisor dies: a fixed wait was too short when
             // the whole suite loads the machine.
-            let deadline = Date().addingTimeInterval(10)
-            while Date() < deadline {
-                let probe = Process()
-                probe.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-                probe.arguments = ["-P", String(holder.processIdentifier), "sleep"]
-                probe.standardOutput = FileHandle.nullDevice
-                try probe.run()
-                probe.waitUntilExit()
-                if probe.terminationStatus == 0 { break }
-                Thread.sleep(forTimeInterval: 0.05)
-            }
             kill(holder.processIdentifier, SIGKILL)  // the supervisor dies; its login lives on
             holder.waitUntilExit()
         }
         XCTAssertEqual(run.log, "leader\n")
-        XCTAssertTrue(run.output.contains("Waiting for the login in another tab"), run.output)
+        XCTAssertTrue(run.output.contains("Waiting for the nas login in another tab..."), run.output)
         XCTAssertGreaterThan(Date().timeIntervalSince(start), 1.5, "waited for the earlier login to end")
         XCTAssertLessThan(Date().timeIntervalSince(start), 15)
+    }
+
+    /// Takes the wrapper's host lock with a stand-in login (a sleep) and
+    /// returns once that login is running, so the lock is surely held: a
+    /// fixed wait was too short when the whole suite loads the machine.
+    private func holdLock(_ wake: URL, seconds: Int) throws -> Process {
+        let lock = wake.deletingLastPathComponent().appendingPathComponent("sock").path + ".lock"
+        let holder = Process()
+        holder.executableURL = URL(fileURLWithPath: Self.memtermBinary)
+        holder.arguments = ["--hosts-lock", lock, "/bin/sleep", String(seconds)]
+        try holder.run()
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            let probe = Process()
+            probe.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+            probe.arguments = ["-P", String(holder.processIdentifier), "sleep"]
+            probe.standardOutput = FileHandle.nullDevice
+            try probe.run()
+            probe.waitUntilExit()
+            if probe.terminationStatus == 0 { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return holder
+    }
+
+    /// A tab waiting for another tab's login marks itself blocked, shows the
+    /// line memterm writes about who holds the login, and turns Enter into a
+    /// request to go there (memterm acts on it). Once the login ends it logs
+    /// in as usual and leaves no marker behind.
+    func testAWaitingTabShowsWhoHoldsTheLoginAndEnterAsksToGoThere() throws {
+        let sawGoto = Locked(false)
+        var wakeDir: URL?
+        let run = try runWrapper(waitFirst: true, sshExits: [0], input: "\n\n", holdInput: 6) { wake in
+            wakeDir = wake
+            let holder = try self.holdLock(wake, seconds: 4)
+            Thread.detachNewThread {
+                let blocked = wake.appendingPathComponent(HostLoginWait.blockedFile).path
+                let deadline = Date().addingTimeInterval(10)
+                while !FileManager.default.fileExists(atPath: blocked), Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+                try? "in the tab \u{201C}zsh\u{201D} (Zeus). Press Enter to go there.\n"
+                    .write(to: wake.appendingPathComponent(HostLoginWait.holderFile), atomically: true, encoding: .utf8)
+                while Date() < deadline {
+                    if FileManager.default.fileExists(atPath: wake.appendingPathComponent(HostLoginWait.gotoFile).path) {
+                        sawGoto.set(true); break
+                    }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                _ = holder
+            }
+        }
+        XCTAssertEqual(run.log, "leader\n", "logged in once the other login ended")
+        XCTAssertTrue(run.output.contains("Waiting for the nas login in another tab..."), run.output)
+        XCTAssertTrue(run.output.contains("Waiting for the nas login in the tab \u{201C}zsh\u{201D} (Zeus). Press Enter to go there."), run.output)
+        XCTAssertTrue(sawGoto.get(), "Enter while waiting asks memterm to go to the tab")
+        for name in [HostLoginWait.blockedFile, HostLoginWait.holderFile, HostLoginWait.gotoFile] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: wakeDir!.appendingPathComponent(name).path), name)
+        }
+    }
+
+    /// Closing a tab that is waiting for another tab's login ends its wait
+    /// (no dial, no marker left), instead of looping until that login ends.
+    func testClosingAWaitingTabStopsTheWait() throws {
+        let start = Date()
+        var wakeDir: URL?
+        var holder: Process?
+        let run = try runWrapper(waitFirst: true, sshExits: [0], input: "\n", holdInput: 0.5) { wake in
+            wakeDir = wake
+            holder = try self.holdLock(wake, seconds: 8)
+        }
+        defer { holder.map { kill($0.processIdentifier, SIGTERM) } }
+        XCTAssertEqual(run.log, "", "never dialed")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 6, "stopped waiting when its input closed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wakeDir!.appendingPathComponent(HostLoginWait.blockedFile).path))
     }
 
     /// A lock path that can't be used is a visible failure, never a wait.
@@ -578,10 +642,15 @@ final class HostConnectionTests: XCTestCase {
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
             process.arguments = connection.paneWrapperArguments(waitFirst: false, wakeDirectory: wake.path,
                                                                 sshPath: fake, lockCommand: Self.lockCommand)
-            process.standardInput = FileHandle.nullDevice
+            // An open tab: its input stays open (a closed one stops waiting).
+            let input = Pipe()
+            inputs.append(input)
+            process.standardInput = input
             process.standardOutput = FileHandle.nullDevice
             return process
         }
+        var inputs: [Pipe] = []
+        defer { inputs.forEach { try? $0.fileHandleForWriting.close() } }
         let first = try wrapper(0)
         try first.run()
         for _ in 0..<50 where !((try? String(contentsOfFile: log, encoding: .utf8))?.contains("start") ?? false) {
@@ -812,4 +881,13 @@ enum HostsLockRecordProbe {
         return .record(supervisor: (Int32(p[0]), p[1]), child: p[2] > 0 ? (Int32(p[2]), p[3]) : nil)
     }
 
+}
+
+/// A value shared with a helper thread in a test.
+private final class Locked<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+    init(_ value: Value) { self.value = value }
+    func get() -> Value { lock.lock(); defer { lock.unlock() }; return value }
+    func set(_ new: Value) { lock.lock(); value = new; lock.unlock() }
 }

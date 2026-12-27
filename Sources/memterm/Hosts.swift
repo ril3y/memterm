@@ -1217,3 +1217,121 @@ extension MemtermAppDelegate {
         return .ready(folder: folder)
     }
 }
+
+// MARK: Waiting for another tab's login (HostLoginWait)
+
+extension MemtermAppDelegate {
+    /// Once a second: every Hosts pane whose wrapper is waiting on its host's
+    /// login lock is told who holds it, and its Enter request is acted on:
+    /// go to the tab that is logging in, or end a login no tab owns.
+    func startLoginWaitWatch() {
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.serviceWaitingHostPanes() }
+        }
+    }
+
+    private func serviceWaitingHostPanes() {
+        let manager = FileManager.default
+        var waiting: [(pane: PaneView, dir: String, connection: HostConnection)] = []
+        for tab in controllers {
+            for pane in tab.allPanes() {
+                guard let connection = pane.hostConnection else { continue }
+                if let dir = pane.hostWakeDirectory,
+                   manager.fileExists(atPath: dir + "/" + HostLoginWait.blockedFile) {
+                    waiting.append((pane, dir, connection))
+                }
+            }
+        }
+        guard !waiting.isEmpty else { return }
+        let shells = paneShells()
+        for entry in waiting {
+            let holder = loginHolder(entry.connection, shells: shells)
+            var tabName: String?
+            var workspaceName: String?
+            if case .tab = holder.kind, let owner = holder.owner {
+                tabName = owner.tab.displayTitle
+                workspaceName = memory?.store.listWorkspaces().first { $0.id == owner.tab.workspaceId }?.name
+            }
+            let text = HostLoginWait.describe(holder.kind, tabName: tabName, workspaceName: workspaceName) + "\n"
+            let holderPath = entry.dir + "/" + HostLoginWait.holderFile
+            if (try? String(contentsOfFile: holderPath, encoding: .utf8)) != text {
+                let staging = holderPath + ".\(getpid())"
+                if (try? text.write(toFile: staging, atomically: false, encoding: .utf8)) != nil {
+                    if rename(staging, holderPath) != 0 { unlink(staging) }
+                }
+            }
+            let gotoPath = entry.dir + "/" + HostLoginWait.gotoFile
+            guard manager.fileExists(atPath: gotoPath) else { continue }
+            unlink(gotoPath)
+            switch holder.kind {
+            case .tab:
+                if let owner = holder.owner { focus(owner.pane, in: owner.tab) }
+            case .orphan:
+                let connection = entry.connection
+                Task.detached(priority: .userInitiated) { Self.endOrphanLogin(connection) }
+            case .otherCopy, .unknown:
+                break
+            }
+        }
+    }
+
+    /// Every open pane by its shell's pid (a Hosts pane's shell is its
+    /// wrapper, the parent of any login supervisor it starts).
+    func paneShells() -> [pid_t: (tab: TerminalWindowController, pane: PaneView)] {
+        var shells: [pid_t: (tab: TerminalWindowController, pane: PaneView)] = [:]
+        for tab in controllers {
+            for pane in tab.allPanes() {
+                if let pid = pane.process?.shellPid, pid > 0 { shells[pid] = (tab, pane) }
+            }
+        }
+        return shells
+    }
+
+    /// Who holds this host's login lock, from the lock's record and the live
+    /// processes: the tab whose wrapper shell is the supervisor's parent, or
+    /// a phantom (no tab), another copy of memterm, or unknown.
+    func loginHolder(_ connection: HostConnection,
+                             shells: [pid_t: (tab: TerminalWindowController, pane: PaneView)])
+        -> (kind: HostLoginWait.Holder, owner: (tab: TerminalWindowController, pane: PaneView)?) {
+        let state = Self.lockState(connection)
+        let kind = HostLoginWait.classify(state) { pid in shells[pid]?.pane.paneId }
+        let owner = state?.supervisorParent.flatMap { shells[$0] }
+        return (kind, owner)
+    }
+
+    nonisolated static func lockState(_ connection: HostConnection) -> HostLoginWait.LockState? {
+        guard case .record(let supervisor, let child) = HostsLockCommand.readRecord(connection.controlPath + ".lock.attempt")
+        else { return nil }
+        let supervisorAlive = HostsLockCommand.liveness(supervisor) != .gone
+        return HostLoginWait.LockState(
+            supervisorAlive: supervisorAlive,
+            supervisorParent: supervisorAlive ? ProcessInspector.parentPid(of: supervisor.pid) : nil,
+            childAlive: child.map { HostsLockCommand.liveness($0) != .gone } ?? false)
+    }
+
+    /// Ends a login no tab owns (the person pressed Enter in a waiting tab):
+    /// re-checked first, and only processes the record names that are still
+    /// the very same ones (pid and start time) and are what memterm started
+    /// for this host: its ssh on this host's socket, and its lock supervisor.
+    /// Asked to stop, then killed after two seconds if still there.
+    nonisolated static func endOrphanLogin(_ connection: HostConnection) {
+        guard case .orphan = HostLoginWait.classify(lockState(connection), paneOwning: { _ in nil }),
+              case .record(let supervisor, let child) = HostsLockCommand.readRecord(connection.controlPath + ".lock.attempt")
+        else { return }
+        var targets: [HostsLockCommand.Identity] = []
+        if let child, HostsLockCommand.liveness(child) == .live,
+           let argv = ProcessInspector.argv(of: child.pid),
+           (argv.first.map { ($0 as NSString).lastPathComponent } == "ssh"),
+           argv.contains(where: { $0.hasPrefix("ControlPath=" + connection.controlPath + "-") }) {
+            targets.append(child)
+        }
+        if HostsLockCommand.liveness(supervisor) == .live,
+           let argv = ProcessInspector.argv(of: supervisor.pid),
+           argv.count >= 3, argv[1] == "--hosts-lock", argv[2] == connection.controlPath + ".lock" {
+            targets.append(supervisor)
+        }
+        for target in targets { kill(target.pid, SIGTERM) }
+        Thread.sleep(forTimeInterval: 2)
+        for target in targets where HostsLockCommand.liveness(target) == .live { kill(target.pid, SIGKILL) }
+    }
+}

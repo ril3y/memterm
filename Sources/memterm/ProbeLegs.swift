@@ -8410,6 +8410,106 @@ extension MemtermAppDelegate {
                 print("UIPROBE-SECTIONS unfolded_all_back=\(allBack) saved_after=\((store.getMeta("sidebar.collapsed_sections") ?? "").debugDescription)")
                 guard allBack else { throw ProbeFailure("unfolding did not bring the workspaces back") }
             }))
+        // Hosts: a tab waiting for another tab's login is told which tab that
+        // is (HostLoginWait), and a login no tab owns (a phantom) can be
+        // ended. A stand-in login: perl named "ssh" on this host's socket,
+        // run under the real lock supervisor.
+        final class LoginWaitProbe {
+            var dir = ""
+            var connection: HostConnection?
+            var pane: PaneView?
+            var supervisor: Process?
+            func standIn() -> [String] {
+                ["/bin/bash", "-c", "exec -a ssh /usr/bin/perl -e 'sleep 60' -- -o 'ControlPath=\(connection!.controlPath)-0a1b2c3d4e5f6a7b'"]
+            }
+            func childReady() -> HostsLockCommand.Identity? {
+                guard let connection, case .record(_, let child?) = HostsLockCommand.readRecord(connection.controlPath + ".lock.attempt"),
+                      ProcessInspector.argv(of: child.pid)?.first == "ssh" else { return nil }
+                return child
+            }
+        }
+        let loginWait = LoginWaitProbe()
+        func loginWaitSetUp() {
+            loginWait.dir = NSTemporaryDirectory() + "mtlw-" + UUID().uuidString.prefix(8)
+            try? FileManager.default.createDirectory(atPath: loginWait.dir, withIntermediateDirectories: true)
+            loginWait.connection = HostConnection(enrollment: HostEnrollmentRow(
+                id: "probe-loginwait", label: "loginwait.probe", user: "probe", hostname: "loginwait.invalid", port: 22,
+                sshAlias: nil, storeRoot: "~/.memterm", storeId: nil, reconnectPaused: true), controlPath: loginWait.dir + "/s")
+        }
+        probe.add(ProbeStep(
+            name: "hosts-login-holder-names-the-tab", timeout: 15,
+            action: { [self] in
+                loginWaitSetUp()
+                guard let pane = keyController()?.currentPane() ?? controllers.first?.allPanes().first else {
+                    probeFail("hosts-login-holder: no pane to run the stand-in login in")
+                }
+                loginWait.pane = pane
+                let me = Bundle.main.executablePath ?? CommandLine.arguments[0]
+                let words = [me, "--hosts-lock", loginWait.connection!.controlPath + ".lock"] + loginWait.standIn()
+                pane.send(txt: words.map { "'" + $0.replacingOccurrences(of: "'", with: #"'\''"#) + "'" }.joined(separator: " ") + "\r")
+            },
+            condition: { loginWait.childReady() != nil },
+            assert: { [self] in
+                guard let connection = loginWait.connection, let pane = loginWait.pane else { throw ProbeFailure("no setup") }
+                let holder = loginHolder(connection, shells: paneShells())
+                print("UIPROBE-LOGINWAIT holder=\(holder.kind) pane=\(pane.paneId)")
+                guard holder.kind == .tab(paneId: pane.paneId), holder.owner?.pane === pane else {
+                    throw ProbeFailure("the login run in a tab was not traced to that tab: \(holder.kind)")
+                }
+                let text = HostLoginWait.describe(holder.kind, tabName: holder.owner?.tab.displayTitle, workspaceName: nil)
+                guard text.hasPrefix("in the tab \u{201C}"), text.hasSuffix("Press Enter to go there.") else {
+                    throw ProbeFailure("unexpected waiting text: \(text)")
+                }
+                pane.send(txt: "\u{03}")  // the stand-in takes Ctrl-C; its supervisor reaps it and exits
+            },
+            onFailure: { loginWait.pane?.send(txt: "\u{03}") }))
+        probe.add(ProbeStep(
+            name: "hosts-phantom-login-ends-on-request", timeout: 20,
+            action: {
+                loginWaitSetUp()
+                let supervisor = Process()
+                supervisor.executableURL = URL(fileURLWithPath: Bundle.main.executablePath ?? CommandLine.arguments[0])
+                supervisor.arguments = ["--hosts-lock", loginWait.connection!.controlPath + ".lock"] + loginWait.standIn()
+                supervisor.standardInput = FileHandle.nullDevice
+                supervisor.standardOutput = FileHandle.nullDevice
+                try? supervisor.run()
+                loginWait.supervisor = supervisor
+            },
+            condition: { loginWait.childReady() != nil },
+            assert: {
+                guard let connection = loginWait.connection, let supervisor = loginWait.supervisor,
+                      let child = loginWait.childReady() else { throw ProbeFailure("no setup") }
+                defer { kill(child.pid, SIGKILL) }
+                // Run by a live process that is no tab here: never ended from here.
+                let other = HostLoginWait.classify(Self.lockState(connection), paneOwning: { _ in nil })
+                Self.endOrphanLogin(connection)
+                let survived = HostsLockCommand.liveness(child) == .live
+                print("UIPROBE-LOGINWAIT other=\(other) survived=\(survived)")
+                guard other == .otherCopy, survived else {
+                    throw ProbeFailure("a login with a live owner was \(other), survived=\(survived)")
+                }
+                // Its supervisor dies; the ssh lingers with no tab: a phantom.
+                kill(supervisor.processIdentifier, SIGKILL)
+                supervisor.waitUntilExit()
+                let phantom = HostLoginWait.classify(Self.lockState(connection), paneOwning: { _ in nil })
+                Self.endOrphanLogin(connection)
+                let ended = HostsLockCommand.liveness(child) == .gone
+                // The lock is free again: a new attempt (waiting on its gate) starts.
+                let next = Process()
+                next.executableURL = supervisor.executableURL
+                next.arguments = ["--hosts-lock", connection.controlPath + ".lock", "/bin/sh", "-c", "read go <&3"]
+                try? next.run()
+                next.waitUntilExit()
+                print("UIPROBE-LOGINWAIT phantom=\(phantom) ended=\(ended) next=\(next.terminationStatus)")
+                guard phantom == .orphan, ended, next.terminationStatus == 0 else {
+                    throw ProbeFailure("phantom=\(phantom) ended=\(ended) next-attempt-exit=\(next.terminationStatus)")
+                }
+                try? FileManager.default.removeItem(atPath: loginWait.dir)
+            },
+            onFailure: {
+                if let child = loginWait.childReady() { kill(child.pid, SIGKILL) }
+                loginWait.supervisor.map { kill($0.processIdentifier, SIGKILL) }
+            }))
         probe.add(ProbeStep(
             name: "workspace-sidebar-back-to-top",
             assert: { [self] in
