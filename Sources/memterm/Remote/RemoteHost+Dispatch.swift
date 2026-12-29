@@ -100,8 +100,7 @@ extension RemoteHost {
     /// A window is named by its first tab's id — the journal's own convention
     /// — so the id is stable for as long as that window has tabs.
     func buildTree() -> RemoteTree {
-        let workspaces = app.memory?.store.listWorkspaces() ?? []
-        return RemoteTree(workspaces: workspaces.map { workspace in
+        RemoteTree(workspaces: remoteWorkspaces().map { workspace in
             let windows = app.hosts
                 .filter { $0.workspaceId == workspace.id }
                 .compactMap { host -> RemoteWindow? in
@@ -122,6 +121,12 @@ extension RemoteHost {
                 parked: workspace.isParked,
                 windows: windows)
         })
+    }
+
+    /// The workspaces a remote client sees: parked ones are left out. They
+    /// have no running panes, and the phone never unparks one.
+    private func remoteWorkspaces() -> [WorkspaceRow] {
+        (app.memory?.store.listWorkspaces() ?? []).filter { !$0.isParked }
     }
 
     private static func remotePane(_ pane: PaneView) -> RemotePane {
@@ -219,8 +224,8 @@ extension RemoteHost {
     /// non-dropdown host, or give a workspace with no window a fresh host,
     /// and never yank the user to another workspace.
     private func newTab(workspaceId: String, session: Session) {
-        guard app.memory?.store.listWorkspaces().contains(where: { $0.id == workspaceId }) == true
-        else {
+        // A parked workspace is unknown here: a new tab would unpark it.
+        guard remoteWorkspaces().contains(where: { $0.id == workspaceId }) else {
             send(.refused(reason: "unknown-workspace"), to: session.deviceId)
             return
         }

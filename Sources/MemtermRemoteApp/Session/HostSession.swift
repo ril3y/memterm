@@ -181,7 +181,21 @@ public final class HostSession: ObservableObject {
         phase = .idle
     }
 
-    public func sceneBecameActive() { start() }
+    /// Restarts only a session that is not running: `.active` also follows
+    /// every brief `.inactive` (Control Center, a call banner, the app
+    /// switcher), and restarting a healthy session there replaced the screen
+    /// and lost what it held. A running one is asked for the tree instead,
+    /// and the liveness probe restarts it if the Mac no longer answers.
+    public func sceneBecameActive() {
+        guard connection != nil else { start(); return }
+        switch phase {
+        case .ready, .attached:
+            probeLiveness()
+        case .idle, .connecting, .handshaking, .offline, .unreachable, .failed:
+            // Nothing on screen worth keeping: start over, as before.
+            start()
+        }
+    }
     public func sceneWentToBackground() { stop() }
 
     // MARK: - Viewer actions
@@ -484,7 +498,15 @@ public final class HostSession: ObservableObject {
                 return
             }
             keys = derived
-            cancelHandshakeTimeout()
+            // Fresh keys are a fresh session on the Mac, with nothing attached
+            // there (an automatic reconnect does not pass through start()).
+            // Forget the old attachment so the first tree attaches again
+            // through lastAttachedPaneId instead of waiting forever for a
+            // screen that will never come.
+            attachedPaneId = nil
+            // The handshake deadline stays armed until the first tree: a Mac
+            // that answers the Hello but never the list must not leave this
+            // session handshaking forever.
             send(.list)
             return
         }
@@ -524,15 +546,23 @@ public final class HostSession: ObservableObject {
             // Any tree answers a liveness probe: it proves the Mac still holds
             // this session, which is the only question the probe asked.
             cancelLivenessProbe()
-            tree = newTree
+            cancelHandshakeTimeout()
+            // Parked workspaces are not shown (a Mac before this filter still
+            // sends them): they have no running panes to open.
+            let shown = RemoteTree(workspaces: newTree.workspaces.filter { !$0.parked })
+            tree = shown
             if let current = attachedPaneId {
-                if !ViewerTree.contains(paneId: current, in: newTree) {
+                if !ViewerTree.contains(paneId: current, in: shown) {
                     attachedPaneId = nil
+                    // Gone for good: a later tree that brings it back (the
+                    // workspace unparked) must not reopen it by itself.
+                    lastAttachedPaneId = nil
                     phase = .ready
                 }
-            } else if let last = lastAttachedPaneId, ViewerTree.contains(paneId: last, in: newTree) {
+            } else if let last = lastAttachedPaneId, ViewerTree.contains(paneId: last, in: shown) {
                 attach(paneId: last)
             } else {
+                lastAttachedPaneId = nil
                 phase = .ready
             }
         // Neither `.screen` nor `.output` carries a pane id, so bytes the Mac

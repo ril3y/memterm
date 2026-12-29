@@ -211,6 +211,82 @@ final class HostSessionTests: XCTestCase {
         XCTAssertEqual(session.phase, .ready)
     }
 
+    /// Control Center, a call banner or the app switcher make the scene
+    /// inactive and then active again without a background: the healthy
+    /// session must survive (a restart replaced the screen and lost output).
+    func testActiveAgainWithoutBackgroundKeepsTheSession() throws {
+        session.start(); authenticate()
+        let keys = try completeHandshake()
+        try send(.tree(tree(panes: ["p1"])), with: keys)
+        session.attach(paneId: "p1")
+        try send(.screen(cols: 80, rows: 24, bytes: Data()), with: keys)
+        let connections = factory.made.count
+        session.sceneBecameActive()
+        XCTAssertEqual(factory.made.count, connections, "no new connection")
+        XCTAssertEqual(session.phase, .attached(paneId: "p1"), "still attached")
+    }
+
+    func testActiveAfterAFailureReconnects() throws {
+        session.start(); authenticate()
+        let keys = try completeHandshake()
+        try send(.tree(tree(panes: ["p1"])), with: keys)
+        session.stop()
+        let connections = factory.made.count
+        session.sceneBecameActive()
+        XCTAssertEqual(factory.made.count, connections + 1, "a stopped session starts again")
+    }
+
+    /// Codex sign-off 2026-12-29 (1): the relay reconnects on its own (no
+    /// start()), the Mac holds a fresh session with nothing attached, and the
+    /// phone must attach again rather than wait for a screen.
+    func testAnAutomaticReconnectAttachesAgain() throws {
+        _ = try attachedSession()
+        reconnectAndAuthenticate()
+        let fresh = try completeHandshake()
+        try send(.tree(tree(panes: ["p1"])), with: fresh)
+        let attaches = try sentMessages(with: fresh).filter {
+            if case .attach(let id, _, _) = $0 { return id == "p1" } else { return false }
+        }
+        XCTAssertEqual(attaches.count, 1, "attach sent again on the fresh session")
+        try send(.screen(cols: 80, rows: 24, bytes: Data()), with: fresh)
+        XCTAssertEqual(session.phase, .attached(paneId: "p1"))
+    }
+
+    /// Codex sign-off 2026-12-29 (2): a Mac that answers the Hello but never
+    /// sends the tree must not leave the session handshaking forever.
+    func testNoFirstTreeStillTimesOut() throws {
+        session.start(); authenticate()
+        _ = try completeHandshake()
+        XCTAssertTrue(scheduler.fire(delay: HostSession.handshakeTimeout), "the deadline is still armed")
+        guard case .offline = session.phase else {
+            return XCTFail("expected .offline, got \(session.phase)")
+        }
+    }
+
+    func testParkedWorkspacesAreNotShown() throws {
+        session.start(); authenticate()
+        let keys = try completeHandshake()
+        var full = tree(panes: ["p1"])
+        full.workspaces.append(RemoteWorkspace(id: "w2", name: "Parked one", color: "#888888",
+                                               locked: false, parked: true, windows: []))
+        try send(.tree(full), with: keys)
+        XCTAssertEqual(session.tree?.workspaces.map(\.id), ["w1"])
+    }
+
+    /// A pane that left the tree (its workspace was parked) must not be
+    /// reopened by itself when a later tree brings it back.
+    func testAVanishedPaneIsNotReopenedByALaterTree() throws {
+        session.start(); authenticate()
+        let keys = try completeHandshake()
+        try send(.tree(tree(panes: ["p1"])), with: keys)
+        session.attach(paneId: "p1")
+        try send(.screen(cols: 80, rows: 24, bytes: Data()), with: keys)
+        try send(.tree(tree(panes: [])), with: keys)
+        XCTAssertEqual(session.phase, .ready)
+        try send(.tree(tree(panes: ["p1"])), with: keys)
+        XCTAssertEqual(session.phase, .ready, "stays on the list")
+    }
+
     func testHostOfflineIsSurfaced() throws {
         session.start(); authenticate()
         let keys = try completeHandshake()

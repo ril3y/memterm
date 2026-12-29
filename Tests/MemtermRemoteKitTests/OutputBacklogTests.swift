@@ -193,4 +193,64 @@ final class OutputBacklogTests: XCTestCase {
         backlog.pump(send: sender.send)
         XCTAssertEqual(sender.sent, [Data("hello".utf8), Data(" world".utf8)])
     }
+
+    // MARK: - resync instead of a silent gap (Codex review 2026-12-29)
+    //
+    // Dropping the oldest queued chunks left a hole in the middle of the
+    // stream (even half an escape sequence), which the phone could never
+    // repair. With a resync handler, an overrun discards the rest of the
+    // queue and asks once, after in-flight sends finish, for a fresh screen.
+
+    private final class FakeResync {
+        private(set) var calls = 0
+        private var completions: [() -> Void] = []
+        func resync(_ completion: @escaping () -> Void) { calls += 1; completions.append(completion) }
+        func release(_ index: Int) { completions[index]() }
+    }
+
+    func testOverrunAsksForOneResyncAfterInFlightFinishes() {
+        let backlog = OutputBacklog(limit: 256 * 1024, inFlightThreshold: 64 * 1024)
+        let sender = FakeSender(), resync = FakeResync()
+        for i in 0..<6 {
+            backlog.append(Data(repeating: UInt8(i), count: 64 * 1024))
+            backlog.pump(send: sender.send, resync: resync.resync)
+        }
+        XCTAssertEqual(sender.sent.count, 1, "the first send is still in flight")
+        XCTAssertEqual(resync.calls, 0, "no screen while bytes before it are still in flight")
+        XCTAssertEqual(backlog.count, 0, "an overrun discards the queued deltas")
+        sender.release(0)
+        XCTAssertEqual(resync.calls, 1, "one fresh screen once the earlier send finished")
+        XCTAssertEqual(sender.sent.count, 1, "and no stale deltas after it")
+    }
+
+    func testNewOutputWaitsForTheResyncScreenThenFlows() {
+        let backlog = OutputBacklog(limit: 1000, inFlightThreshold: 400)
+        let sender = FakeSender(), resync = FakeResync()
+        backlog.append(Data(repeating: 1, count: 600))
+        backlog.pump(send: sender.send, resync: resync.resync)  // in flight, never released yet
+        for _ in 0..<3 {
+            backlog.append(Data(repeating: 2, count: 600))
+            backlog.pump(send: sender.send, resync: resync.resync)
+        }
+        sender.release(0)
+        XCTAssertEqual(resync.calls, 1)
+        // Output while the screen is going out is already in that screen or
+        // comes after it: it is queued, not sent ahead of the screen.
+        backlog.append(Data("after".utf8))
+        backlog.pump(send: sender.send, resync: resync.resync)
+        XCTAssertEqual(sender.sent.count, 1)
+        resync.release(0)
+        XCTAssertEqual(sender.sent.last, Data("after".utf8))
+        XCTAssertEqual(resync.calls, 1, "one screen, not a storm")
+    }
+
+    func testOverrunWithNothingInFlightResyncsAtOnce() {
+        let backlog = OutputBacklog(limit: 10, inFlightThreshold: 1)
+        let sender = FakeSender(), resync = FakeResync()
+        backlog.append(Data(repeating: 1, count: 5))
+        backlog.append(Data(repeating: 2, count: 8))  // evicts the first
+        backlog.pump(send: sender.send, resync: resync.resync)
+        XCTAssertEqual(resync.calls, 1)
+        XCTAssertTrue(sender.sent.isEmpty)
+    }
 }

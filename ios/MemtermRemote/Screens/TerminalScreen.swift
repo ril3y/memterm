@@ -84,12 +84,16 @@ struct TerminalScreen: View {
                                 .textFieldStyle(.roundedBorder)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
-                                .submitLabel(.send)
                                 .focused($fieldFocused)
                                 .onSubmit(sendDraft)
+                            // The one Send control (the keyboard key stays a
+                            // plain Return, which also sends): two arrows read
+                            // as two different actions.
                             Button(action: sendDraft) {
                                 Image(systemName: "arrow.up.circle.fill").font(.title2)
+                                    .frame(minWidth: 44, minHeight: 44)
                             }
+                            .disabled(draft.isEmpty)
                             .accessibilityLabel("Send")
                         }
                         .onAppear { fieldFocused = true }
@@ -165,7 +169,8 @@ struct TerminalScreen: View {
     /// would keep the newline instead of submitting. The gap is a heuristic
     /// (the network can still merge the two); the ⏎ key stays available.
     private func sendDraft() {
-        guard session.phase == .attached(paneId: paneId) else { return }
+        // An empty line would send a bare Enter; the ⏎ key is there for that.
+        guard session.phase == .attached(paneId: paneId), !draft.isEmpty else { return }
         inputQueue.enqueue(TerminalComposer.chunks(for: draft), gap: TerminalComposer.enterDelay)
         draft = ""
         fieldFocused = true

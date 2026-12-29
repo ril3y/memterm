@@ -147,10 +147,27 @@ final class RemotePaneStream {
                 continue
             }
             viewer.backlog.append(chunk)
-            viewer.backlog.pump { [send = viewer.send] bytes, completion in
+            // A viewer that falls too far behind gets one fresh screen once it
+            // catches up, instead of a stream with a hole in it: the skipped
+            // output is in that screen and in the history it can page.
+            viewer.backlog.pump(send: { [send = viewer.send] bytes, completion in
                 send(.output(bytes), completion)
-            }
+            }, resync: { [weak self, weak viewer] completion in
+                guard let self, let viewer else { completion(); return }
+                self.sendFreshScreen(to: viewer, completion: completion)
+            })
         }
+    }
+
+    /// The current screen, as on attach (completion fires when it is sent).
+    private func sendFreshScreen(to viewer: Viewer, completion: @escaping () -> Void) {
+        let screen = pane.visibleScreenBytes(live: true, styled: viewer.styled)
+        viewer.historyGrid = gridSize
+        let plain = viewer.styled ? nil : pane.remoteScrollback()
+        viewer.send(.screen(cols: screen.cols, rows: screen.rows,
+                            bytes: screen.bytes, history: plain?.text,
+                            palette: viewer.palette,
+                            historyStart: plain.map { $0.start } ?? screen.historyStart), completion)
     }
 
     // MARK: - Remote → pane

@@ -34,6 +34,11 @@ public final class OutputBacklog {
     private var dropped: Int = 0
     private var inFlight: Int = 0
     private let inFlightThreshold: Int
+    /// Chunks were evicted since the viewer was last in sync: what is queued
+    /// no longer follows on from what was sent.
+    private var overran = false
+    /// A resync screen is being sent; deltas wait behind it.
+    private var resyncing = false
 
     /// - Parameters:
     ///   - limit: maximum total queued bytes before oldest chunks are
@@ -73,6 +78,43 @@ public final class OutputBacklog {
             let oldest = chunks.removeFirst()
             total -= oldest.count
             dropped += oldest.count
+            overran = true
+        }
+    }
+
+    /// Delivery that never leaves a gap (Codex review 2026-12-29): like
+    /// `pump(send:)` until the queue overruns. Then the queued deltas are
+    /// discarded (they no longer follow on from what was sent, and a gap can
+    /// cut an escape sequence in half), and once every earlier send has
+    /// finished `resync` is called once to send a fresh full screen, which
+    /// already holds the discarded output. Deltas queued while that screen is
+    /// going out follow it when its completion fires.
+    public func pump(send: @escaping (Data, @escaping () -> Void) -> Void,
+                     resync: @escaping (@escaping () -> Void) -> Void) {
+        guard !resyncing else { return }
+        if overran {
+            dropped += total
+            chunks.removeAll()
+            total = 0
+            guard inFlight == 0 else { return }  // a send's completion pumps again
+            overran = false
+            resyncing = true
+            resync { [weak self] in
+                guard let self else { return }
+                self.resyncing = false
+                self.pump(send: send, resync: resync)
+            }
+            return
+        }
+        guard inFlight < inFlightThreshold else { return }
+        let blob = drain()
+        guard !blob.isEmpty else { return }
+        let byteCount = blob.count
+        inFlight += byteCount
+        send(blob) { [weak self] in
+            guard let self else { return }
+            self.inFlight -= byteCount
+            self.pump(send: send, resync: resync)
         }
     }
 
