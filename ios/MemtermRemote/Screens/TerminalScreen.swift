@@ -37,7 +37,8 @@ struct TerminalScreen: View {
 
     var body: some View {
         TerminalViewHost(session: session, paneId: paneId, followRequest: followRequest,
-                         onWaitingOutput: { newOutput = $0 })
+                         onWaitingOutput: { newOutput = $0 },
+                         canScrollApp: { inputQueue.isIdle })
             .overlay(alignment: .bottomTrailing) {
                 if newOutput {
                     Button { followRequest += 1 } label: {
@@ -240,6 +241,10 @@ final class TerminalInputQueue: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
     private var pending: [(bytes: Data, wait: TimeInterval)] = []
+    /// Nothing typed is still waiting to go (a line's delayed Enter included).
+    /// A swipe that scrolls the program is dropped otherwise: an arrow key
+    /// landing between a line and its Enter would change what is submitted.
+    var isIdle: Bool { pending.isEmpty && !waiting }
     private var waiting = false
     private var epoch = 0
 

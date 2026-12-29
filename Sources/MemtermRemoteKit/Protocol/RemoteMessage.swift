@@ -255,7 +255,8 @@ public enum RemoteMessage: Equatable {
             guard let app = wire.app else { return nil }
             return .scrollMode(app: app)
         case "scroll":
-            guard let lines = wire.lines, lines != 0, abs(lines) <= maxScrollLines else { return nil }
+            // A range check, not abs(): abs(Int.min) traps.
+            guard let lines = wire.lines, lines != 0, (-maxScrollLines...maxScrollLines).contains(lines) else { return nil }
             return .scroll(lines: lines)
         default:
             return nil

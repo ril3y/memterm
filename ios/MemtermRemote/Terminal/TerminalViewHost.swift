@@ -30,6 +30,8 @@ struct TerminalViewHost: UIViewRepresentable {
     var followRequest = 0
     /// Told when newer output is waiting below a person who is reading.
     var onWaitingOutput: (Bool) -> Void = { _ in }
+    /// False while typed input is still being sent (see TerminalInputQueue).
+    var canScrollApp: () -> Bool = { true }
 
     /// Reports size changes (the keyboard opening or closing) so a reader that
     /// is following can keep the newest line in view. TextKit 1 with
@@ -145,6 +147,11 @@ struct TerminalViewHost: UIViewRepresentable {
         /// to its end, so one drag never both scrolls the phone and the app.
         private var dragOwnedByApp = false
         private var panRemainder: CGFloat = 0
+        /// The attachment and scroll mode this drag began under; anything
+        /// else by its next movement ends it (a reattach, or the Mac
+        /// switching the program's wheel off and on again).
+        var dragToken: () -> AnyHashable = { 0 }
+        private var dragBeganUnder: AnyHashable?
 
         /// Whether a drag that starts now goes to the program: the Mac says
         /// so, and it is mostly vertical.
@@ -168,11 +175,12 @@ struct TerminalViewHost: UIViewRepresentable {
                 dragOwnedByApp = Self.dragGoesToApp(appScrollActive: appScrollActive(),
                                                     velocity: pan.velocity(in: view))
                 // The phone's own scrolling sits this drag out.
+                dragBeganUnder = dragOwnedByApp ? dragToken() : nil
                 if dragOwnedByApp { view.panGestureRecognizer.isEnabled = false }
             case .changed:
                 guard dragOwnedByApp else { return }
                 // The Mac may have said the program stopped wanting the wheel.
-                guard appScrollActive() else { endAppDrag(); return }
+                guard appScrollActive(), dragToken() == dragBeganUnder else { endAppDrag(); return }
                 let (steps, remainder) = Self.steps(travel: panRemainder + pan.translation(in: view).y,
                                                     lineHeight: (view.font ?? baseFont).lineHeight)
                 pan.setTranslation(.zero, in: view)
@@ -187,6 +195,7 @@ struct TerminalViewHost: UIViewRepresentable {
         private func endAppDrag() {
             if dragOwnedByApp { view?.panGestureRecognizer.isEnabled = true }
             dragOwnedByApp = false
+            dragBeganUnder = nil
             panRemainder = 0
         }
 
@@ -777,7 +786,15 @@ struct TerminalViewHost: UIViewRepresentable {
         // A swipe over a program that wants the wheel scrolls that program
         // (Claude Code and Codex keep their history inside them).
         reader.appScrollActive = { [weak session] in session?.appScroll ?? false }
-        reader.onAppScroll = { [weak session] in session?.scroll(lines: $0) }
+        let canScroll = canScrollApp
+        reader.onAppScroll = { [weak session] in
+            // Never between a typed line and its Enter.
+            guard canScroll() else { return }
+            session?.scroll(lines: $0)
+        }
+        reader.dragToken = { [weak session] in
+            AnyHashable([session?.attachmentGeneration ?? -1, session?.appScrollGeneration ?? -1])
+        }
         session.onOutput = { [weak reader] in reader?.append($0) }
         DispatchQueue.main.async { [weak reader] in
             guard reader?.view != nil else { return }

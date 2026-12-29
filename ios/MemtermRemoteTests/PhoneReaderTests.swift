@@ -561,6 +561,24 @@ final class PhoneReaderTests: XCTestCase {
         XCTAssertEqual(sent.last, "d", "the queue works again on the next attachment")
     }
 
+    /// Codex review 2026-12-29: a swipe that scrolls the program must never
+    /// land between a typed line and its delayed Enter (an arrow key there
+    /// changes what is submitted), so the queue says when it is idle.
+    func testTheQueueIsBusyUntilALinesEnterHasGone() {
+        let queue = TerminalInputQueue()
+        var timers: [() -> Void] = []
+        queue.deliver = { _ in }
+        queue.schedule = { _, work in timers.append(work) }
+        XCTAssertTrue(queue.isIdle)
+        queue.enqueue(TerminalComposer.chunks(for: "ls"), gap: 0.15)
+        XCTAssertFalse(queue.isIdle, "the Enter is still waiting")
+        timers.removeFirst()()
+        XCTAssertTrue(queue.isIdle)
+        queue.enqueue(TerminalComposer.chunks(for: "x"), gap: 0.15)
+        queue.cancel()
+        XCTAssertTrue(queue.isIdle, "leaving the pane drops what was waiting")
+    }
+
     func testClearingScrollbackWithoutAnyOverflowClearsThePlainHistory() {
         let (reader, view) = makeReader(scrollback: 50)
         reader.replace(cols: 40, rows: 5, bytes: Data("short live line".utf8), history: "mac history 1\nmac history 2")

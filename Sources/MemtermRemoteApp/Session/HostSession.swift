@@ -65,7 +65,12 @@ public final class HostSession: ObservableObject {
     /// The Mac says a swipe over the attached pane goes to the program in it
     /// (false until a Mac that knows `scrollMode` says so, and on every new
     /// attachment).
-    @Published public private(set) var appScroll = false
+    @Published public private(set) var appScroll = false {
+        didSet { if appScroll != oldValue { appScrollGeneration += 1 } }
+    }
+    /// Bumped on every change of `appScroll`, so a drag can tell that the
+    /// mode it began under went away and came back.
+    public private(set) var appScrollGeneration = 0
     public private(set) var attachmentHistory: String?
 
     /// How long a Hello may go unanswered before the Mac is reported as away.

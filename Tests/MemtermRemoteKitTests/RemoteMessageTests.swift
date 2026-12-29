@@ -325,6 +325,12 @@ final class RemoteImagePasteTests: XCTestCase {
         XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"scroll","lines":0}"#.utf8)))
         XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"scroll","lines":101}"#.utf8)))
         XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"scroll"}"#.utf8)))
+        for bad in [Int.min, Int.max, -101, 101, 0] {
+            XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"scroll","lines":\#(bad)}"#.utf8)), "\(bad)")
+        }
+        for good in [-100, -1, 1, 100] {
+            XCTAssertEqual(RemoteMessage.decode(Data(#"{"t":"scroll","lines":\#(good)}"#.utf8)), .scroll(lines: good))
+        }
         // An older viewer's attach (no field) asks for nothing new.
         XCTAssertEqual(RemoteMessage.decode(Data(#"{"t":"attach","paneId":"p"}"#.utf8)), .attach(paneId: "p"))
     }

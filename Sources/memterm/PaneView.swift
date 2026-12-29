@@ -878,9 +878,10 @@ class PaneView: LocalProcessTerminalView {
     /// wheel (a stale swipe after it exited is dropped, not typed).
     func remoteScroll(lines: Int) {
         let terminal = getTerminal()
-        guard lines != 0, wantsAppScroll else { return }
-        let up = lines > 0
-        let count = min(abs(lines), RemoteMessage.maxScrollLines)
+        let bounded = max(-RemoteMessage.maxScrollLines, min(RemoteMessage.maxScrollLines, lines))
+        guard bounded != 0, wantsAppScroll else { return }
+        let up = bounded > 0
+        let count = abs(bounded)
         if mouseReportingConfigured && terminal.mouseMode != .off {
             let flags = terminal.encodeButton(button: up ? 4 : 5, release: false, shift: false, meta: false, control: false)
             let x = max(terminal.cols / 2, 0), y = max(terminal.rows / 2, 0)
