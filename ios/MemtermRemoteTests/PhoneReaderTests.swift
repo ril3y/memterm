@@ -668,4 +668,55 @@ final class PhoneReaderTests: XCTestCase {
             XCTAssertEqual(view.text, "mac history\nlive")
         }
     }
+
+    // MARK: - A swipe scrolls a full-screen app (founder 2026-12-29)
+    //
+    // Claude Code and Codex draw full screen, so the terminal holds about one
+    // screen; their history is inside them. A swipe must reach them as the
+    // Mac's scroll wheel does.
+
+    private final class Replies: TerminalDelegate {
+        var data = Data()
+        func send(source: Terminal, data: ArraySlice<UInt8>) { self.data.append(contentsOf: data) }
+    }
+
+    private func terminal(after setup: String) -> (Terminal, Replies) {
+        let replies = Replies()
+        let terminal = Terminal(delegate: replies, options: TerminalOptions(cols: 80, rows: 24))
+        terminal.feed(text: setup)
+        return (terminal, replies)
+    }
+
+    private func encode(_ replies: Replies) -> (Terminal, Int) -> Data {
+        { terminal, flags in
+            replies.data = Data()
+            terminal.sendEvent(buttonFlags: flags, x: 40, y: 12)
+            return replies.data
+        }
+    }
+
+    func testSwipeSendsWheelEventsToAnAppTrackingTheMouse() {
+        let (terminal, replies) = terminal(after: "\u{1b}[?1049h\u{1b}[?1000h\u{1b}[?1006h")
+        let up = TerminalViewHost.Reader.appScrollBytes(terminal: terminal, up: true, lines: 2, encode: encode(replies))
+        XCTAssertEqual(String(decoding: up, as: UTF8.self), "\u{1b}[<64;41;13M\u{1b}[<64;41;13M")
+        let down = TerminalViewHost.Reader.appScrollBytes(terminal: terminal, up: false, lines: 1, encode: encode(replies))
+        XCTAssertEqual(String(decoding: down, as: UTF8.self), "\u{1b}[<65;41;13M")
+    }
+
+    func testSwipeSendsArrowKeysOnTheAlternateScreenWithoutMouseTracking() {
+        let (terminal, replies) = terminal(after: "\u{1b}[?1049h")
+        let up = TerminalViewHost.Reader.appScrollBytes(terminal: terminal, up: true, lines: 3, encode: encode(replies))
+        XCTAssertEqual(String(decoding: up, as: UTF8.self), "\u{1b}[A\u{1b}[A\u{1b}[A")
+        terminal.feed(text: "\u{1b}[?1h")  // application cursor keys
+        let down = TerminalViewHost.Reader.appScrollBytes(terminal: terminal, up: false, lines: 1, encode: encode(replies))
+        XCTAssertEqual(String(decoding: down, as: UTF8.self), "\u{1b}OB")
+    }
+
+    func testSwipeOnAPlainShellSendsNothing() {
+        let (terminal, replies) = terminal(after: "hello\r\n")
+        let bytes = TerminalViewHost.Reader.appScrollBytes(terminal: terminal, up: true, lines: 3, encode: encode(replies))
+        XCTAssertTrue(bytes.isEmpty, "a shell's history is paged on the phone, not sent keys")
+        terminal.feed(text: "\u{1b}[?1049h\u{1b}[?1007l")  // alternate scroll mode off
+        XCTAssertTrue(TerminalViewHost.Reader.appScrollBytes(terminal: terminal, up: true, lines: 1, encode: encode(replies)).isEmpty)
+    }
 }

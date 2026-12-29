@@ -30,6 +30,8 @@ struct TerminalViewHost: UIViewRepresentable {
     var followRequest = 0
     /// Told when newer output is waiting below a person who is reading.
     var onWaitingOutput: (Bool) -> Void = { _ in }
+    /// Input the reader generates (a swipe scrolling a full-screen app).
+    var onAppInput: (Data) -> Void = { _ in }
 
     /// Reports size changes (the keyboard opening or closing) so a reader that
     /// is following can keep the newest line in view. TextKit 1 with
@@ -61,7 +63,7 @@ struct TerminalViewHost: UIViewRepresentable {
         }
     }
 
-    final class Reader: NSObject, TerminalDelegate, UITextViewDelegate {
+    final class Reader: NSObject, TerminalDelegate, UITextViewDelegate, UIGestureRecognizerDelegate {
         var terminal: Terminal?
         var history = ""
         weak var view: UITextView?
@@ -128,7 +130,75 @@ struct TerminalViewHost: UIViewRepresentable {
             self.view = view
             view.delegate = self
             (view as? ReaderTextView)?.onResize = { [weak self] in self?.keepPlace() }
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(appPan(_:)))
+            pan.delegate = self
+            view.addGestureRecognizer(pan)
         }
+
+        // MARK: Scrolling a full-screen app
+
+        /// Input for the pane, sent like typing (a swipe over a full-screen
+        /// app becomes its scroll wheel).
+        var onAppInput: ((Data) -> Void)?
+        /// Terminal replies are collected here while a wheel event is encoded.
+        private var capturedReply: Data?
+        private var panRemainder: CGFloat = 0
+
+        /// Claude Code and Codex draw full screen (the alternate screen, or
+        /// their own mouse-driven view), so the terminal holds about one
+        /// screen and their history lives inside them. As on the Mac, the
+        /// wheel goes to the app then: wheel events if it tracks the mouse,
+        /// otherwise arrow keys on the alternate screen (DECSET 1007).
+        var sendsScrollToApp: Bool {
+            guard let terminal else { return false }
+            return terminal.mouseMode != .off || (terminal.isCurrentBufferAlternate && terminal.alternateScrollMode)
+        }
+
+        /// The bytes `lines` wheel steps produce (up: toward older output).
+        static func appScrollBytes(terminal: Terminal, up: Bool, lines: Int,
+                                   encode: (Terminal, Int) -> Data) -> Data {
+            guard lines > 0 else { return Data() }
+            var bytes = Data()
+            if terminal.mouseMode != .off {
+                let flags = terminal.encodeButton(button: up ? 4 : 5, release: false, shift: false, meta: false, control: false)
+                for _ in 0..<lines { bytes.append(encode(terminal, flags)) }
+            } else if terminal.isCurrentBufferAlternate && terminal.alternateScrollMode {
+                let key = terminal.applicationCursor ? (up ? "\u{1b}OA" : "\u{1b}OB") : (up ? "\u{1b}[A" : "\u{1b}[B")
+                for _ in 0..<lines { bytes.append(Data(key.utf8)) }
+            }
+            return bytes
+        }
+
+        /// One wheel event as the terminal encodes it (its reply, captured).
+        private func encodeWheel(_ terminal: Terminal, _ flags: Int) -> Data {
+            capturedReply = Data()
+            terminal.sendEvent(buttonFlags: flags, x: max(terminal.cols / 2, 0), y: max(terminal.rows / 2, 0))
+            defer { capturedReply = nil }
+            return capturedReply ?? Data()
+        }
+
+        @objc private func appPan(_ pan: UIPanGestureRecognizer) {
+            guard let view, let terminal, sendsScrollToApp else { panRemainder = 0; return }
+            switch pan.state {
+            case .began:
+                panRemainder = 0
+            case .changed:
+                let lineHeight = max(baseFont.lineHeight, 8)
+                panRemainder += pan.translation(in: view).y
+                pan.setTranslation(.zero, in: view)
+                let lines = Int(panRemainder / lineHeight)
+                guard lines != 0 else { return }
+                panRemainder -= CGFloat(lines) * lineHeight
+                // A finger moving down shows what came before: wheel up.
+                let bytes = Self.appScrollBytes(terminal: terminal, up: lines > 0, lines: abs(lines), encode: encodeWheel)
+                if !bytes.isEmpty { onAppInput?(bytes) }
+            default:
+                panRemainder = 0
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
 
         private var palette = [UIColor](repeating: .label, count: 256)
         private var readingPalette = false
@@ -137,8 +207,11 @@ struct TerminalViewHost: UIViewRepresentable {
         private var attributes: [Attribute: [NSAttributedString.Key: Any]] = [:]
 
         func send(source: Terminal, data: ArraySlice<UInt8>) {
+            // A wheel event being encoded for the app (the only reply that
+            // reaches the Mac, and only from the person's own swipe).
+            if capturedReply != nil { capturedReply?.append(contentsOf: data); return }
             // Read the emulator's own generated 256-color table once, before
-            // feeding remote bytes. No terminal reply is forwarded to the Mac.
+            // feeding remote bytes. No other terminal reply is forwarded.
             guard readingPalette else { return }
             let reply = String(decoding: data, as: UTF8.self)
             let fields = reply.split(separator: ";")
@@ -711,6 +784,7 @@ struct TerminalViewHost: UIViewRepresentable {
         }
         session.onHistoryPage = { [weak reader] in reader?.prependHistory(before: $0, start: $1, text: $2) }
         reader.onRequestHistory = { [weak session] in session?.requestHistory(before: $0) }
+        reader.onAppInput = onAppInput
         session.onOutput = { [weak reader] in reader?.append($0) }
         DispatchQueue.main.async { [weak reader] in
             guard reader?.view != nil else { return }
