@@ -864,11 +864,14 @@ extension MemtermAppDelegate {
         // was just parked still needs its name for the gear tooltip, even
         // though that workspace no longer has a chip.
         let barRows = WorkspaceVisibility.barRows(list, activeId: activeWorkspaceId)
+        // Codex review 2026-12-27: one enrollments read per refresh, shared by
+        // every window's bar (each used to query it 3-4 times).
+        let enrollments = store.hostEnrollments()
         for host in hosts {
             let workspace = host.workspaceId.flatMap { byId[$0] }
             host.updateGearTooltip(workspaceName: workspace?.name ?? "Workspace")
             host.updateWorkspaceBar(workspaces: barRows, activeId: activeWorkspaceId,
-                                    activity: activity)
+                                    activity: activity, hosts: enrollments)
         }
         // FR-66: rebuilt chips get their unread-mail counts back.
         if agentMail.isRunning {

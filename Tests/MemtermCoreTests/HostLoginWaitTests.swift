@@ -19,8 +19,14 @@ final class HostLoginWaitTests: XCTestCase {
         // The supervisor lives but its tab's shell is gone (reparented to launchd).
         XCTAssertEqual(HostLoginWait.classify(.init(supervisorAlive: true, supervisorParent: 1, childAlive: true),
                                               paneOwning: owner), .orphan)
+    }
+
+    /// Codex review 2026-12-27 §5: no parent (the sysctl lookup failed, or
+    /// the supervisor exited between the checks) is not evidence that no
+    /// tab owns the login, so Enter never offers to end it.
+    func testAnUnknownParentIsUnknownNeverAPhantom() {
         XCTAssertEqual(HostLoginWait.classify(.init(supervisorAlive: true, supervisorParent: nil, childAlive: true),
-                                              paneOwning: owner), .orphan)
+                                              paneOwning: owner), .unknown)
     }
 
     func testALoginRunByAnotherProcessIsAnotherCopyNeverAPhantom() {
@@ -52,5 +58,85 @@ final class HostLoginWaitTests: XCTestCase {
         let long = HostLoginWait.describe(.tab(paneId: "P"), tabName: String(repeating: "x", count: 500), workspaceName: "W")
         XCTAssertLessThanOrEqual(long.count, 200)
         XCTAssertTrue(long.contains("\u{2026}"), long)
+    }
+
+    // MARK: - Ending a phantom acts on the record it was classified from
+    // (Codex review 2026-12-27 §5)
+
+    private final class Signals { var sent: [String] = [] }
+
+    private let phantomA = HostLoginWait.LockRecord(supervisor: .init(pid: 100, start: 1000),
+                                                    child: .init(pid: 101, start: 1001))
+    private let replacementB = HostLoginWait.LockRecord(supervisor: .init(pid: 200, start: 2000),
+                                                        child: .init(pid: 201, start: 2001))
+
+    /// A system where every process the record names is ours and running,
+    /// the supervisor is gone (A's phantom), and `records` are what the lock
+    /// file says on each successive read (the last one repeats).
+    private func system(records: [HostLoginWait.LockRecord?], live: Set<Int32> = [101, 201],
+                        stillLiveAfterPause: Set<Int32> = [],
+                        signals: Signals) -> HostLoginWait.OrphanEndSystem {
+        var reads = records
+        var paused = false
+        return HostLoginWait.OrphanEndSystem(
+            readRecord: { reads.count > 1 ? reads.removeFirst() : reads.first ?? nil },
+            lockState: { record in
+                .init(supervisorAlive: live.contains(record.supervisor.pid), supervisorParent: nil,
+                      childAlive: record.child.map { live.contains($0.pid) } ?? false)
+            },
+            isLive: { identity in paused ? stillLiveAfterPause.contains(identity.pid) : live.contains(identity.pid) },
+            isLoginChild: { _ in true },
+            isLoginSupervisor: { _ in true },
+            signal: { pid, sig in signals.sent.append("\(sig == SIGKILL ? "KILL" : sig == SIGTERM ? "TERM" : "\(sig)") \(pid)") },
+            pause: { _ in paused = true })
+    }
+
+    func testEndingAPhantomSignalsOnlyTheProcessesItObserved() {
+        let signals = Signals()
+        HostLoginWait.endOrphan(observed: phantomA, system(records: [phantomA], signals: signals))
+        XCTAssertEqual(signals.sent, ["TERM 101"])
+    }
+
+    func testAPhantomStillThereAfterTheGraceIsKilledByTheSameIdentity() {
+        let signals = Signals()
+        HostLoginWait.endOrphan(observed: phantomA,
+                                system(records: [phantomA], stillLiveAfterPause: [101], signals: signals))
+        XCTAssertEqual(signals.sent, ["TERM 101", "KILL 101"])
+    }
+
+    /// A exits and a replacement login B starts before the request is acted
+    /// on: B's processes are ours, live and for this host, yet never signalled.
+    func testAReplacementLoginIsNeverSignalled() {
+        let signals = Signals()
+        HostLoginWait.endOrphan(observed: phantomA, system(records: [replacementB], signals: signals))
+        XCTAssertEqual(signals.sent, [])
+    }
+
+    /// The record still says A when re-checked, then B by the time of the
+    /// signal: nothing is sent.
+    func testARecordReplacedJustBeforeTheSignalAbortsIt() {
+        let signals = Signals()
+        HostLoginWait.endOrphan(observed: phantomA,
+                                system(records: [phantomA, replacementB], signals: signals))
+        XCTAssertEqual(signals.sent, [])
+    }
+
+    /// The pid the record names is now another process (a different start
+    /// time: isLive false), or the record vanished: nothing is sent.
+    func testAReusedPidOrAMissingRecordIsNeverSignalled() {
+        let signals = Signals()
+        HostLoginWait.endOrphan(observed: phantomA, system(records: [phantomA], live: [], signals: signals))
+        HostLoginWait.endOrphan(observed: phantomA, system(records: [nil], signals: signals))
+        XCTAssertEqual(signals.sent, [])
+    }
+
+    /// The observed record no longer classifies as a phantom (its supervisor
+    /// is alive under some other process): never ended from here.
+    func testARecordThatIsNoLongerAPhantomIsLeftAlone() {
+        let signals = Signals()
+        var sys = system(records: [phantomA], live: [100, 101], signals: signals)
+        sys.lockState = { _ in .init(supervisorAlive: true, supervisorParent: 777, childAlive: true) }
+        HostLoginWait.endOrphan(observed: phantomA, sys)
+        XCTAssertEqual(signals.sent, [])
     }
 }

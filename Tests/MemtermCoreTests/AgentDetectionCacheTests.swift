@@ -76,4 +76,73 @@ final class AgentDetectionCacheTests: XCTestCase {
         _ = cache.detect(pane: "p1", kind: .claude, title: "t", screen: "s")
         XCTAssertEqual(screenEvaluations, 3)
     }
+
+    // MARK: Codex review 2026-12-27 §4: skip building the screen text
+
+    /// The app builds a pane's screen text (up to rows × cols cells) only
+    /// when its row fingerprint or grid size moved since the last pass.
+    private var screenReads = 0
+    private func screen(_ text: String) -> () -> String {
+        { [unowned self] in self.screenReads += 1; return text }
+    }
+    private func key(_ fingerprint: Int, rows: Int = 50, cols: Int = 200) -> AgentDetectionCache.ScreenKey {
+        AgentDetectionCache.ScreenKey(fingerprint: fingerprint, rows: rows, cols: cols)
+    }
+
+    func testAnUnchangedScreenKeyDoesNotReadTheScreen() {
+        var cache = makeCache()
+        let still = "❯ \n? for shortcuts"
+        var states: Set<AgentState> = []
+        for frame in ["⠋", "⠙", "✳", "⠹"] {
+            states.insert(cache.detect(pane: "p1", kind: .claude, title: "\(frame) Topic",
+                                       screenKey: key(7), screen: screen(still)).state)
+        }
+        XCTAssertEqual(screenReads, 1, "the screen was built once for an unchanged key")
+        XCTAssertEqual(screenEvaluations, 1)
+        XCTAssertTrue(states.contains(.working), "the title still moves the state")
+        XCTAssertEqual(cache.detect(pane: "p1", kind: .claude, title: "✳ Topic", screenKey: key(7), screen: screen(still)),
+                       AgentStatusDetector.detect(kind: .claude, title: "✳ Topic", screen: still))
+    }
+
+    /// Output, a resize or an agent change reads the screen again; text that
+    /// came out identical still reuses the screen rules' answer.
+    func testAMovedKeyOrAgentReadsTheScreenAgain() {
+        var cache = makeCache()
+        let text = "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel"
+        _ = cache.detect(pane: "p1", kind: .claude, title: "t", screenKey: key(1), screen: screen(text))
+        _ = cache.detect(pane: "p1", kind: .claude, title: "t", screenKey: key(2), screen: screen(text))
+        XCTAssertEqual(screenReads, 2)
+        XCTAssertEqual(screenEvaluations, 1, "identical text reuses the rule answer")
+        _ = cache.detect(pane: "p1", kind: .claude, title: "t", screenKey: key(2, rows: 40), screen: screen(text))
+        XCTAssertEqual(screenReads, 3, "a resize reads again")
+        let blocked = cache.detect(pane: "p1", kind: .codex, title: "t", screenKey: key(2, rows: 40), screen: screen(text))
+        XCTAssertEqual(screenReads, 4, "another agent reads again")
+        XCTAssertEqual(blocked, AgentStatusDetector.detect(kind: .codex, title: "t", screen: text))
+        let changed = cache.detect(pane: "p1", kind: .codex, title: "t", screenKey: key(3, rows: 40),
+                                   screen: screen("• Working (5s • esc to interrupt)\n› "))
+        XCTAssertEqual(changed, AgentStatusDetector.detect(kind: .codex, title: "t",
+                                                           screen: "• Working (5s • esc to interrupt)\n› "))
+    }
+
+    /// A change the signal could miss is still seen within a bounded number
+    /// of passes.
+    func testAStillKeyIsReadAgainAfterTheSafetyInterval() {
+        var cache = makeCache()
+        let every = AgentDetectionCache.screenRereadEvery
+        for _ in 0..<(every * 2 + 1) {
+            _ = cache.detect(pane: "p1", kind: .claude, title: "t", screenKey: key(1), screen: screen("a"))
+        }
+        XCTAssertEqual(screenReads, 3)
+    }
+
+    func testKeyedPanesAreSeparate() {
+        var cache = makeCache()
+        _ = cache.detect(pane: "p1", kind: .claude, title: "t", screenKey: key(1), screen: screen("s"))
+        _ = cache.detect(pane: "p2", kind: .claude, title: "t", screenKey: key(1), screen: screen("s"))
+        _ = cache.detect(pane: "p1", kind: .claude, title: "t", screenKey: key(1), screen: screen("s"))
+        XCTAssertEqual(screenReads, 2)
+        cache.retain(only: ["p2"])
+        _ = cache.detect(pane: "p1", kind: .claude, title: "t", screenKey: key(1), screen: screen("s"))
+        XCTAssertEqual(screenReads, 3)
+    }
 }

@@ -378,6 +378,13 @@ public final class StateStore {
     /// file writes. Invalidated by every workspace mutation.
     private let cacheLock = NSLock()
     private var workspaceCache: [WorkspaceRow]?
+    /// Statements run() executed (writer queue only) — the poll-journal tests
+    /// count them to prove an idle tick runs none.
+    private var statementsRun = 0
+    /// What the poll journal last committed per pane (writer queue only):
+    /// journalPollTick skips captures equal to these.
+    private var journaledCwd: [String: (String, String)] = [:]
+    private var journaledSnapshot: [String: PanePollSample.Snapshot] = [:]
 
     /// Stable id of the auto-created workspace (FR-49): single-context users
     /// never see the concept until they want it.
@@ -777,6 +784,7 @@ public final class StateStore {
     public func forgetWorkspace(_ id: String, scrollbackDir: URL?, historyDir: URL? = nil,
                                 archiveDir: URL? = nil) {
         writer.async { [self] in
+            forgetPollJournal()  // rewrites panes / pane_snapshot rows
             var paneIds: [String] = []
             if scrollbackDir != nil || historyDir != nil {
                 query("""
@@ -882,6 +890,7 @@ public final class StateStore {
                                 scrollbackDir: URL?, historyDir: URL?,
                                 archiveDir: URL, openedAt: [String: Int]) {
         guard db != nil else { return }
+        forgetPollJournal()  // deletes panes / pane_snapshot rows
         let now = Int(Date().timeIntervalSince1970)
         var bootUUID: String?
         query("SELECT value FROM meta WHERE key = 'boot_session_uuid'", []) { stmt in
@@ -1179,6 +1188,7 @@ public final class StateStore {
                             archiveDir: URL? = nil) {
         guard !paneIds.isEmpty else { return }
         writer.async { [self] in
+            forgetPollJournal()  // rewrites panes / pane_snapshot rows
             let marks = Array(repeating: "?", count: paneIds.count).joined(separator: ",")
             let binds = paneIds.map { Bind.text($0) }
             if let archiveDir {
@@ -1212,6 +1222,7 @@ public final class StateStore {
                            archiveDir: URL? = nil) {
         guard !tabIds.isEmpty else { return }
         writer.async { [self] in
+            forgetPollJournal()  // rewrites panes / pane_snapshot rows
             let marks = Array(repeating: "?", count: tabIds.count).joined(separator: ",")
             let binds = tabIds.map { Bind.text($0) }
             if let archiveDir {
@@ -1417,6 +1428,7 @@ public final class StateStore {
             win.tabs.compactMap { tab in tab.groupId.map { "\(win.workspaceId)\u{1f}\($0)" } }
         })
         writer.async { [self] in
+            forgetPollJournal()  // rewrites panes / pane_snapshot rows
             inTransaction {
                 var ok = true
                 if let scope {
@@ -1498,9 +1510,80 @@ public final class StateStore {
         }
     }
 
+    /// One 2 s poll tick's captures (Codex review 2026-12-27 §4: every tick
+    /// used to UPDATE every pane's cwd and replace/delete its snapshot, changed
+    /// or not). Captures equal to what this store last committed for the pane
+    /// are skipped; the rest commit in ONE transaction, so anything that
+    /// changed is still journaled within the same tick (crash restore loses
+    /// nothing it did before). A failed transaction remembers nothing and the
+    /// next tick retries. No reader uses these rows' updated_at, so skipping
+    /// an unchanged row loses no heartbeat; updated_at now means "last change".
+    public func journalPollTick(_ samples: [PanePollSample]) {
+        let now = Int(Date().timeIntervalSince1970)
+        writer.async { [self] in
+            var cwdWrites: [(paneId: String, cwd: String, source: String)] = []
+            var snapshotWrites: [(paneId: String, snapshot: PanePollSample.Snapshot)] = []
+            for s in samples {
+                if let cwd = s.cwd, journaledCwd[s.paneId].map({ $0 != (cwd, s.cwdSource) }) ?? true {
+                    cwdWrites.append((s.paneId, cwd, s.cwdSource))
+                }
+                if let snapshot = s.snapshot, journaledSnapshot[s.paneId] != snapshot {
+                    snapshotWrites.append((s.paneId, snapshot))
+                }
+            }
+            guard !cwdWrites.isEmpty || !snapshotWrites.isEmpty else { return }
+            var landedCwds: [(String, String, String)] = []
+            let committed = inTransaction {
+                var ok = true
+                for w in cwdWrites {
+                    ok = run("UPDATE panes SET cwd = ?, cwd_source = ?, updated_at = ? WHERE id = ?",
+                             [.text(w.cwd), .text(w.source), .int(now), .text(w.paneId)]) == SQLITE_OK && ok
+                    // No row yet (the topology capture has not inserted this
+                    // pane): not remembered, so the cwd lands once it exists.
+                    if sqlite3_changes(db) > 0 { landedCwds.append((w.paneId, w.cwd, w.source)) }
+                }
+                for w in snapshotWrites {
+                    switch w.snapshot {
+                    case .clear:
+                        ok = run("DELETE FROM pane_snapshot WHERE pane_id = ?", [.text(w.paneId)]) == SQLITE_OK && ok
+                    case let .upsert(exe, argv, pid, procStart, adapter, state):
+                        ok = run("INSERT OR REPLACE INTO pane_snapshot (pane_id, exe, argv, pid, proc_start, adapter, adapter_state, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                                 [.text(w.paneId), .text(exe), .text(jsonString(argv) ?? "[]"), .int(Int(pid)),
+                                  .int(Int(procStart)), .text(adapter), .text(jsonString(state) ?? "{}"),
+                                  .int(now)]) == SQLITE_OK && ok
+                    }
+                }
+                return ok
+            }
+            guard committed else { return }
+            for (paneId, cwd, source) in landedCwds { journaledCwd[paneId] = (cwd, source) }
+            for w in snapshotWrites { journaledSnapshot[w.paneId] = w.snapshot }
+        }
+    }
+
+    /// Writer queue only. Every other write to `panes` / `pane_snapshot`
+    /// (topology capture, archive, forget, the single-row API) calls this, so
+    /// a poll tick never trusts a row something else may have rewritten.
+    private func forgetPollJournal(_ paneId: String? = nil) {
+        if let paneId {
+            journaledCwd[paneId] = nil
+            journaledSnapshot[paneId] = nil
+        } else {
+            journaledCwd.removeAll()
+            journaledSnapshot.removeAll()
+        }
+    }
+
+    /// Test seam: rows changed (sqlite3_total_changes) and statements run,
+    /// after every queued write.
+    func writeCounters() -> (changes: Int, statements: Int) {
+        writer.sync { (db.map { Int(sqlite3_total_changes($0)) } ?? 0, statementsRun) }
+    }
+
     public func updatePaneCwd(_ paneId: String, cwd: String, source: String) {
         let now = Int(Date().timeIntervalSince1970)
         writer.async { [self] in
+            forgetPollJournal(paneId)
             run("UPDATE panes SET cwd = ?, cwd_source = ?, updated_at = ? WHERE id = ?",
                 [.text(cwd), .text(source), .int(now), .text(paneId)])
         }
@@ -1518,6 +1601,7 @@ public final class StateStore {
         let argvJSON = jsonString(argv) ?? "[]"
         let stateJSON = jsonString(adapterState) ?? "{}"
         writer.async { [self] in
+            forgetPollJournal(paneId)
             run("INSERT OR REPLACE INTO pane_snapshot (pane_id, exe, argv, pid, proc_start, adapter, adapter_state, updated_at) VALUES (?,?,?,?,?,?,?,?)",
                 [.text(paneId), .text(exe), .text(argvJSON), .int(Int(pid)),
                  .int(Int(procStart)), .text(adapter), .text(stateJSON), .int(now)])
@@ -1526,6 +1610,7 @@ public final class StateStore {
 
     public func clearSnapshot(_ paneId: String) {
         writer.async { [self] in
+            forgetPollJournal(paneId)
             run("DELETE FROM pane_snapshot WHERE pane_id = ?", [.text(paneId)])
         }
     }
@@ -2006,6 +2091,7 @@ public final class StateStore {
     @discardableResult
     private func run(_ sql: String, _ binds: [Bind] = []) -> Int32 {
         guard let db else { return SQLITE_ERROR }
+        statementsRun += 1
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             return sqlite3_errcode(db)

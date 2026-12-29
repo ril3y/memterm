@@ -240,7 +240,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
             pane.processDelegate = nil
             app.claudeClaims.release(paneId: pane.paneId)
             (pane as? SerialPaneView)?.shutdown()
-            if pane.process.running { pane.terminate() }
+            pane.endShell()  // hang up + reap (Codex review 2026-12-27)
         }
         app.controllerClosed(self)
         if userInitiated {
@@ -1142,7 +1142,7 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
         pane.processDelegate = nil
         app.claudeClaims.release(paneId: pane.paneId)
         (pane as? SerialPaneView)?.shutdown()  // serial fd, no process to kill
-        if pane.process.running { pane.terminate() }
+        pane.endShell()  // hang up + reap (Codex review 2026-12-27)
 
         guard let split = pane.superview as? NSSplitView else {
             // Root (only) pane: close the tab (FR-56 discrimination is the

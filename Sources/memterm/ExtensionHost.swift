@@ -69,6 +69,10 @@ final class ExtensionHostRuntime: NSObject {
     }
     private var subscribers: [Subscriber] = []
     private var claudeWatcher: ClaudeDirWatcher?
+    /// The refresh in progress, if any (host.claude.batchScans): its one
+    /// registry read and per-project scans are shared by every sessions()
+    /// call inside it.
+    private var claudeScanBatch: ClaudeScanBatch?
 
     init(app: MemtermAppDelegate) {
         self.app = app
@@ -86,8 +90,9 @@ final class ExtensionHostRuntime: NSObject {
                 revealFiles: { [weak self] id in self?.revealArchiveFiles(id) }),
             claude: ClaudeHost(
                 projects: { Self.mapProjects(Adapters.claudeProjectScans()) },
-                sessions: { project in
-                    Self.mapSessions(Adapters.claudeSessionScans(projectSlug: project.slug))
+                sessions: { [weak self] project in
+                    Self.mapSessions(self?.claudeScanBatch?.sessions(projectSlug: project.slug)
+                        ?? Adapters.claudeSessionScans(projectSlug: project.slug))
                 },
                 tabSessions: { [weak self] in self?.claudeTabSessions() ?? [] },
                 revealSession: { [weak self] id, slug in
@@ -96,6 +101,10 @@ final class ExtensionHostRuntime: NSObject {
                 rootDisplayPath: {
                     (Adapters.defaultClaudeProjectsDir.path as NSString)
                         .abbreviatingWithTildeInPath
+                },
+                batchScans: { [weak self] body in
+                    guard let self else { return body() }
+                    self.withClaudeScanBatch(body)
                 }),
             workspace: WorkspaceHost(
                 openTab: { [weak self] cwd, workspaceId in
@@ -128,6 +137,15 @@ final class ExtensionHostRuntime: NSObject {
                 self?.subscribe(event, handler: handler)
                     ?? Subscription(onCancel: {})
             }))
+    }
+
+    /// Runs body as one Claude refresh (Codex review 2026-12-27 §3); nested
+    /// calls join the outer one, and the batch ends with it.
+    private func withClaudeScanBatch(_ body: () -> Void) {
+        guard claudeScanBatch == nil else { return body() }
+        claudeScanBatch = ClaudeScanBatch()
+        defer { claudeScanBatch = nil }
+        body()
     }
 
     /// Activates the compiled-in extension list. Called once at launch.

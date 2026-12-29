@@ -224,6 +224,82 @@ final class ClaudeSessionScanTests: XCTestCase {
         XCTAssertEqual(result.lastPrompt, "tail prompt")
     }
 
+    // MARK: - Registry hardening (Codex review 2026-12-27 §3)
+
+    /// A registry pid that does not fit pid_t trapped in pid_t(pid) (a crash
+    /// of the whole app from one bad file). 4294967297 would also have
+    /// truncated to pid 1, always alive. Every out-of-range, negative or
+    /// zero pid is skipped; the valid row still reads.
+    func testRegistryPidsOutsidePidRangeAreSkippedNotACrash() throws {
+        for (name, pid) in [("big", "2147483648"), ("wrap", "4294967297"),
+                            ("neg", "-5"), ("zero", "0")] {
+            try #"{"pid":\#(pid),"sessionId":"bad-\#(name)","cwd":"/x"}"#
+                .write(to: sessionsDir.appendingPathComponent("\(name).json"),
+                       atomically: true, encoding: .utf8)
+        }
+        try writeRegistry(pid: ProcessInfo.processInfo.processIdentifier,
+                          sessionId: "good-one")
+        let live = Adapters.claudeLiveRegistry(sessionsDir: sessionsDir)
+        XCTAssertEqual(Set(live.keys), ["good-one"])
+    }
+
+    /// A registry file at or above 1 MiB is skipped (never read whole into
+    /// memory first), and a non-regular entry named *.json is never opened.
+    func testOversizedOrNonRegularRegistryEntriesAreSkipped() throws {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let record = #"{"pid":\#(pid),"sessionId":"too-big","cwd":"/x"}"#
+        let padded = record + String(repeating: " ", count: 1_048_576)
+        try padded.write(to: sessionsDir.appendingPathComponent("huge.json"),
+                         atomically: true, encoding: .utf8)
+        try FileManager.default.createDirectory(
+            at: sessionsDir.appendingPathComponent("dir.json"), withIntermediateDirectories: true)
+        try writeRegistry(pid: pid, sessionId: "small-one")
+        let live = Adapters.claudeLiveRegistry(sessionsDir: sessionsDir)
+        XCTAssertEqual(Set(live.keys), ["small-one"])
+    }
+
+    // MARK: - One registry read per refresh (Codex review 2026-12-27 §3)
+
+    /// The badge refresh and the browser panel asked for each project's
+    /// sessions separately, and every ask listed and parsed the whole
+    /// registry again (32 files × 48 projects ≈ 1,536 reads per change). In
+    /// one batch the registry is read once and each project is scanned
+    /// once; the answers are the unbatched scans'.
+    func testABatchReadsTheRegistryOnceForEveryProject() throws {
+        let old = Date(timeIntervalSinceNow: -600)
+        try writeSession(slug: "p1", id: "s1", lines: [#"{"cwd":"/a"}"#], mtime: old)
+        try writeSession(slug: "p2", id: "s2", lines: [#"{"cwd":"/b"}"#], mtime: old)
+        try writeSession(slug: "p3", id: "s3", lines: [#"{"cwd":"/c"}"#], mtime: old)
+        try writeRegistry(pid: ProcessInfo.processInfo.processIdentifier, sessionId: "s2")
+        try writeRegistry(pid: deadPid, sessionId: "s3")
+
+        var reads = 0
+        let batch = ClaudeScanBatch(projectsDir: projectsDir, sessionsDir: sessionsDir) { dir in
+            reads += 1
+            return Adapters.claudeLiveRegistry(sessionsDir: dir)
+        }
+        for slug in ["p1", "p2", "p3", "p1", "p2"] {
+            XCTAssertEqual(batch.sessions(projectSlug: slug),
+                           Adapters.claudeSessionScans(projectSlug: slug,
+                                                       projectsDir: projectsDir,
+                                                       sessionsDir: sessionsDir),
+                           slug)
+        }
+        XCTAssertEqual(reads, 1, "one registry read shared by every project in the batch")
+        XCTAssertEqual(batch.sessions(projectSlug: "p2").first?.isLive, true)
+        XCTAssertEqual(batch.sessions(projectSlug: "p3").first?.isLive, false)
+
+        // The next refresh is a new batch: it sees the registry as it is now.
+        try FileManager.default.removeItem(
+            at: sessionsDir.appendingPathComponent("\(ProcessInfo.processInfo.processIdentifier).json"))
+        let next = ClaudeScanBatch(projectsDir: projectsDir, sessionsDir: sessionsDir) { dir in
+            reads += 1
+            return Adapters.claudeLiveRegistry(sessionsDir: dir)
+        }
+        XCTAssertEqual(next.sessions(projectSlug: "p2").first?.isLive, false)
+        XCTAssertEqual(reads, 2)
+    }
+
     // MARK: - MEMTERM_CLAUDE_DIR test seam (stage 3: probes point the ONE
     // parsing site at a fixture tree; the kit surface passes through)
 

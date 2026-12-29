@@ -128,7 +128,7 @@ public struct ClaudeAdapter: PaneAdapter {
         else { return nil }
         var state: AdapterState = [:]
         if let cwd = context.cwd,
-           let sessionId = Adapters.claudeSessionId(forCwd: cwd, projectsDir: projectsDir) {
+           let sessionId = ClaudeSessionLookup.shared.sessionId(forCwd: cwd, projectsDir: projectsDir) {
             state["sessionId"] = sessionId
         }
         return state
@@ -635,8 +635,18 @@ public enum Adapters {
                                           attentionIdleThreshold: TimeInterval = claudeAttentionIdleThreshold,
                                           tailCache: ClaudeTailCache? = .shared)
         -> [ClaudeSessionScan] {
+        claudeSessionScans(projectSlug: projectSlug, projectsDir: projectsDir,
+                           live: claudeLiveRegistry(sessionsDir: sessionsDir), now: now,
+                           attentionIdleThreshold: attentionIdleThreshold, tailCache: tailCache)
+    }
+
+    /// The scan against a registry already read (ClaudeScanBatch shares one
+    /// read across every project of a refresh).
+    static func claudeSessionScans(projectSlug: String, projectsDir: URL,
+                                   live: ClaudeLiveRegistry, now: Date,
+                                   attentionIdleThreshold: TimeInterval,
+                                   tailCache: ClaudeTailCache?) -> [ClaudeSessionScan] {
         let dir = projectsDir.appendingPathComponent(projectSlug)
-        let live = claudeLiveRegistry(sessionsDir: sessionsDir)
         var scans: [ClaudeSessionScan] = []
         let files = sessionJsonls(in: dir)
         tailCache?.retain(in: dir, only: files)
@@ -662,24 +672,38 @@ public enum Adapters {
         return scans.sorted { $0.lastActivity > $1.lastActivity }
     }
 
+    typealias ClaudeLiveRegistry = [String: (cwd: String?, version: String?)]
+
     /// The live-session registry: ~/.claude/sessions/<pid>.json records
     /// ({pid, sessionId, cwd, version, …}) whose pid still names a running
     /// process (kill(pid, 0): success or EPERM = alive). Undocumented format —
     /// any record missing the fields we need is skipped.
-    static func claudeLiveRegistry(sessionsDir: URL)
-        -> [String: (cwd: String?, version: String?)] {
+    static func claudeLiveRegistry(sessionsDir: URL) -> ClaudeLiveRegistry {
+        let limit = 1_048_576
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: sessionsDir, includingPropertiesForKeys: nil) else { return [:] }
-        var registry: [String: (cwd: String?, version: String?)] = [:]
+        var registry: ClaudeLiveRegistry = [:]
         for file in entries where file.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: file), data.count < 1_048_576,
+            // Codex review 2026-12-27 §3: the size limit is checked before
+            // reading (Data(contentsOf:) loaded the whole file first), the
+            // read itself is bounded in case the file grew since, and only
+            // regular files are opened. A pid that does not fit pid_t is a
+            // bad row, not a trap (pid_t(pid) crashed the app on 2147483648).
+            let target = file.resolvingSymlinksInPath()
+            guard let values = try? target.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true, (values.fileSize ?? limit) < limit,
+                  let handle = try? FileHandle(forReadingFrom: target) else { continue }
+            let data = try? handle.read(upToCount: limit)
+            try? handle.close()
+            guard let data, data.count < limit,
                   let object = try? JSONSerialization.jsonObject(with: data),
                   let record = object as? [String: Any],
                   let sessionId = record["sessionId"] as? String,
                   isValidClaudeSessionId(sessionId),
-                  let pid = record["pid"] as? Int, pid > 0
+                  let rawPid = record["pid"] as? Int, rawPid > 0,
+                  let pid = pid_t(exactly: rawPid)
             else { continue }
-            let alive = kill(pid_t(pid), 0) == 0 || errno == EPERM
+            let alive = kill(pid, 0) == 0 || errno == EPERM
             guard alive else { continue }
             registry[sessionId] = (cwd: record["cwd"] as? String,
                                    version: record["version"] as? String)
@@ -938,4 +962,44 @@ public enum Adapters {
         }
         return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
+}
+
+/// Codex review 2026-12-27 §4: ClaudeAdapter listed the Claude project
+/// directory for every claude pane on every 2 s tick. Lookups of one cwd
+/// share a listing for `window`, shorter than the tick: several panes in one
+/// folder cost one listing per tick, and every tick still reads afresh. The
+/// answer is exactly `Adapters.claudeSessionId`'s (still the one parsing site).
+public final class ClaudeSessionLookup: @unchecked Sendable {
+    public static let shared = ClaudeSessionLookup()
+    public static let window: TimeInterval = 1.0
+
+    private let clock: () -> TimeInterval
+    private let lock = NSLock()
+    private var entries: [String: (at: TimeInterval, sessionId: String?)] = [:]
+    private var listingCount = 0
+
+    public init(clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.clock = clock
+    }
+
+    public func sessionId(forCwd cwd: String, projectsDir: URL) -> String? {
+        let key = projectsDir.path + "\u{1f}" + cwd
+        let now = clock()
+        lock.lock()
+        if let hit = entries[key], now - hit.at < Self.window {
+            lock.unlock()
+            return hit.sessionId
+        }
+        lock.unlock()
+        let sessionId = Adapters.claudeSessionId(forCwd: cwd, projectsDir: projectsDir)
+        lock.lock()
+        defer { lock.unlock() }
+        listingCount += 1
+        entries = entries.filter { now - $0.value.at < Self.window }
+        entries[key] = (now, sessionId)
+        return sessionId
+    }
+
+    /// Directory listings done (tests).
+    public var listings: Int { lock.lock(); defer { lock.unlock() }; return listingCount }
 }

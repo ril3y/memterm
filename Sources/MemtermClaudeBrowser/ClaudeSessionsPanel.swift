@@ -139,10 +139,38 @@ public final class ClaudeSessionsPanelController: NSViewController {
 
     // MARK: - Data
 
+    /// Set while a change arrived with the panel closed: it is rebuilt when
+    /// shown again instead of on every change while nobody can see it.
+    private var needsReload = false
+    /// How many times the content was rebuilt from the host (probe seam).
+    private var rebuildCount = 0
+
+    /// Codex review 2026-12-27 §3: the panel stays alive after it is closed,
+    /// and rebuilt every project on every ~/.claude change while hidden.
+    /// Now a closed (or never shown) panel only notes that it is stale.
+    /// While the whole app is hidden it rebuilds as before (unhiding is not
+    /// sure to call viewWillAppear).
     public func reload() {
         guard isViewLoaded else { return }
-        allGroups = ClaudeBrowserModel.groups(projects: host.claude.projects(),
-                                              fetchSessions: host.claude.sessions)
+        guard let window = view.window, window.isVisible || NSApp.isHidden else {
+            needsReload = true
+            return
+        }
+        rebuild()
+    }
+
+    public override func viewWillAppear() {
+        super.viewWillAppear()
+        if needsReload { rebuild() }
+    }
+
+    private func rebuild() {
+        needsReload = false
+        rebuildCount += 1
+        host.claude.batchScans {
+            allGroups = ClaudeBrowserModel.groups(projects: host.claude.projects(),
+                                                  fetchSessions: host.claude.sessions)
+        }
         applyFilter()
     }
 
@@ -243,6 +271,12 @@ public final class ClaudeSessionsPanelController: NSViewController {
 
     public func probeButtonsEnabled() -> (resume: Bool, reveal: Bool) {
         (resumeButton.isEnabled, revealButton.isEnabled)
+    }
+
+    /// Rebuilds from the host so far, and whether a change is waiting for
+    /// the panel to be shown again.
+    public func probeRebuildState() -> (count: Int, stale: Bool) {
+        (rebuildCount, needsReload)
     }
 }
 

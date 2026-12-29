@@ -16,6 +16,11 @@ public struct AgentDetectionCache {
         let kind: AgentKind
         let screen: String
         let screenBest: Int?
+        /// The change signal the screen text was built under (nil: built by
+        /// the unkeyed entry point, never reused without reading).
+        var key: ScreenKey? = nil
+        /// Passes that reused the text without reading the screen.
+        var reuses = 0
     }
 
     private let screenMatcher: ScreenMatcher
@@ -34,6 +39,49 @@ public struct AgentDetectionCache {
         } else {
             screenBest = screenMatcher(kind, screen)
             entries[pane] = Entry(kind: kind, screen: screen, screenBest: screenBest)
+        }
+        let titleBest = AgentStatusDetector.bestRuleIndex(kind: kind, title: title, screen: "", titleRules: true)
+        return AgentStatusDetector.detection(kind: kind, titleBest: titleBest, screenBest: screenBest)
+    }
+
+    public struct ScreenKey: Equatable {
+        /// Changes whenever the screen's content may have (the app hashes its
+        /// rows' line identities and mutation generations).
+        public var fingerprint: Int
+        public var rows: Int
+        public var cols: Int
+        public init(fingerprint: Int, rows: Int, cols: Int) {
+            self.fingerprint = fingerprint
+            self.rows = rows
+            self.cols = cols
+        }
+    }
+    /// Belt and braces for a change the app's signal could miss: a still
+    /// key is read again every Nth pass (~30 s at the 1 s tick).
+    public static let screenRereadEvery = 30
+
+    /// Codex review 2026-12-27 §4: building the screen text visits every
+    /// cell (up to 300k per pass at 30 agents), so the app passes a cheap
+    /// change signal: a fingerprint of its rows and the grid size. While
+    /// that key and the agent are unchanged, `screen` is not called and the
+    /// last answer's screen half is reused; a moved key reads the screen and
+    /// still skips the rules when the text came out identical.
+    public mutating func detect(pane: String, kind: AgentKind, title: String,
+                                screenKey: ScreenKey, screen: () -> String) -> AgentDetection {
+        let screenBest: Int?
+        if var entry = entries[pane], entry.kind == kind, entry.key == screenKey,
+           entry.reuses + 1 < Self.screenRereadEvery {
+            entry.reuses += 1
+            entries[pane] = entry
+            screenBest = entry.screenBest
+        } else {
+            let text = screen()
+            if let entry = entries[pane], entry.kind == kind, entry.screen == text {
+                screenBest = entry.screenBest
+            } else {
+                screenBest = screenMatcher(kind, text)
+            }
+            entries[pane] = Entry(kind: kind, screen: text, screenBest: screenBest, key: screenKey)
         }
         let titleBest = AgentStatusDetector.bestRuleIndex(kind: kind, title: title, screen: "", titleRules: true)
         return AgentStatusDetector.detection(kind: kind, titleBest: titleBest, screenBest: screenBest)

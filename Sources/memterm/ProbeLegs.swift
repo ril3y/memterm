@@ -2338,6 +2338,7 @@ extension MemtermAppDelegate {
         addCouncilStage2Steps(probe)
         addWorkspaceSheetSteps(probe)
         addClosePaneSteps(probe, mode: mode)
+        addPtyReleaseSteps(probe)
         addScrollUXSteps(probe)
         addSerialSteps(probe)
         addWorkspaceCloseSteps(probe, probeWorkspaceId: { probeWorkspaceId })
@@ -3326,6 +3327,177 @@ extension MemtermAppDelegate {
                 guard windowAlive, panes.count == closeProbePaneCountBefore,
                       minDim >= 50, shellAlive else {
                     throw ProbeFailure("close-pane blanked the tab")
+                }
+            }))
+    }
+
+    // MARK: - Closed panes release their shells and ptys
+
+    /// Codex review 2026-12-27 (findings §1): every closed pane left its zsh
+    /// running and its pty master open (or, once the shell exited, a zombie).
+    /// Twenty split/close cycles of a plain shell pane, then one whose shell
+    /// is running a foreground job, through the real close(pane:) path; then
+    /// the app's own pty masters, live children and zombies must come back
+    /// to where they were, and the job's process group must be gone.
+    private func addPtyReleaseSteps(_ probe: ProbeRunner) {
+        let plainCycles = 20
+        var baseline: ProcessCensus?
+        var controller: TerminalWindowController?
+        var open: PaneView?
+        var openedAt: TimeInterval = 0
+        var closed = 0
+        var jobGroup: pid_t?
+        var jobSentAt: TimeInterval = 0
+        var settleStart: TimeInterval = 0
+        func jobGroupGone() -> Bool {
+            guard let jobGroup else { return false }
+            return kill(-jobGroup, 0) == -1 && errno == ESRCH  // signal 0 sends nothing
+        }
+        func released(_ now: ProcessCensus, _ base: ProcessCensus) -> Bool {
+            now.ptyMasters <= base.ptyMasters && now.liveChildren <= base.liveChildren
+                && now.zombieChildren <= base.zombieChildren
+        }
+        probe.addStateful(ProbeStep(
+            name: "pty-release-cycles", timeout: 120,
+            action: { [self] in
+                controller = keyController()
+                baseline = ProcessCensus.take()
+                print("UIPROBE-PTYRELEASE baseline \(baseline!) zombie_pids=\(ProcessCensus.zombieChildPids())")
+            },
+            condition: {
+                guard let controller else { return true }  // assert reports it
+                let now = ProcessInfo.processInfo.systemUptime
+                guard let pane = open else {
+                    if closed > plainCycles { return true }
+                    let before = controller.allPanes()
+                    controller.splitCurrentPane(vertical: closed % 2 == 0)
+                    open = controller.allPanes().first { p in !before.contains { $0 === p } }
+                    openedAt = now
+                    return open == nil  // a failed split ends the loop; assert reports it
+                }
+                // A real shell at its prompt, not one still starting up.
+                guard let process = pane.process, process.running, now - openedAt > 0.3,
+                      !pane.liveScreenText().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return false
+                }
+                if closed == plainCycles {
+                    // The last pane runs a foreground job when it is closed.
+                    if jobGroup == nil {
+                        // Resent if a starting shell dropped the typeahead.
+                        if now - jobSentAt > 3 { pane.send(txt: "sleep 300\r"); jobSentAt = now }
+                        guard let fg = ProcessInspector.foregroundPgid(masterFd: process.childfd),
+                              fg != process.shellPid else { return false }
+                        jobGroup = fg
+                    }
+                }
+                controller.close(pane: pane)
+                open = nil
+                closed += 1
+                return false
+            },
+            assert: {
+                guard controller != nil else { throw ProbeFailure("no key controller for the pty-release leg") }
+                guard closed == plainCycles + 1, jobGroup != nil else {
+                    throw ProbeFailure("pty-release cycles stopped at \(closed)/\(plainCycles + 1) (job group \(jobGroup.map(String.init) ?? "nil"))")
+                }
+                settleStart = ProcessInfo.processInfo.systemUptime
+            },
+            onFailure: {
+                let process = open?.process
+                let fg = process.flatMap { ProcessInspector.foregroundPgid(masterFd: $0.childfd) }
+                let tail = open?.liveScreenText().split(separator: "\n").suffix(4).joined(separator: " | ") ?? ""
+                print("UIPROBE-PTYRELEASE stalled closed=\(closed) open=\(open != nil) running=\(process?.running ?? false) shell=\(process?.shellPid ?? 0) fg=\(fg.map(String.init) ?? "nil") job_group=\(jobGroup.map(String.init) ?? "nil") screen=\(tail)")
+            }))
+        probe.addStateful(ProbeStep(
+            name: "pty-release-back-to-baseline", timeout: 20,
+            // Shells get a hangup, a kill after the reaper's grace if they
+            // ignore it, then are reaped: give that time, then judge.
+            condition: {
+                guard let baseline else { return true }
+                if released(ProcessCensus.take(), baseline) && jobGroupGone()
+                    && ChildReaper.shared.ownedPids.isEmpty { return true }
+                return ProcessInfo.processInfo.systemUptime - settleStart > 12
+            },
+            assert: {
+                guard let baseline else { throw ProbeFailure("pty-release baseline missing") }
+                let after = ProcessCensus.take()
+                let jobGone = jobGroupGone()
+                let owned = ChildReaper.shared.ownedPids
+                print("UIPROBE-PTYRELEASE closed=\(closed) baseline \(baseline) after \(after) job_group_gone=\(jobGone) reaper_owned=\(owned) zombie_pids=\(ProcessCensus.zombieChildPids())")
+                guard released(after, baseline), jobGone, owned.isEmpty else {
+                    throw ProbeFailure("closed panes kept their shells or ptys: baseline \(baseline), after \(closed) closes \(after), job group gone \(jobGone), still owned \(owned)")
+                }
+            }))
+
+        // Codex review 2026-12-27 (blocking): who reaps a shell must not depend
+        // on SwiftTerm's `running`. (A) The terminal hits end-of-file while the
+        // shell still runs (running is false, the exit handler not yet run),
+        // then the pane closes: that exact pid must not be left a zombie.
+        // (B) The shell exits by itself and the pane closes from SwiftTerm's
+        // exit handler: the pid is already reaped, so nothing may hand it off
+        // or signal it.
+        var eofPid: pid_t = 0
+        var exitPid: pid_t = 0
+        var handoffsBefore = 0
+        var stage = 0
+        var stageAt: TimeInterval = 0
+        var sentAt: TimeInterval = 0
+        func gone(_ pid: pid_t) -> Bool { pid > 1 && kill(pid, 0) == -1 && errno == ESRCH }
+        probe.addStateful(ProbeStep(
+            name: "pty-release-exit-orderings", timeout: 40,
+            condition: { [self] in
+                guard let controller = keyController() else { return true }
+                let now = ProcessInfo.processInfo.systemUptime
+                switch stage {
+                case 0, 3:  // open a fresh pane
+                    let before = controller.allPanes()
+                    controller.splitCurrentPane(vertical: true)
+                    open = controller.allPanes().first { p in !before.contains { $0 === p } }
+                    stageAt = now; sentAt = 0; stage += 1
+                    return open == nil
+                case 1:  // (A) wait for a prompt, then drop every tty fd but keep running
+                    guard let pane = open, let process = pane.process else { return true }
+                    if process.running {
+                        guard now - stageAt > 0.3,
+                              !pane.liveScreenText().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+                        if now - sentAt > 3 {
+                            pane.send(txt: "exec /bin/sh -c 'exec </dev/null >/dev/null 2>&1; sleep 4'\r")
+                            sentAt = now
+                        }
+                        return false
+                    }
+                    eofPid = process.shellPid
+                    controller.close(pane: pane)
+                    open = nil; stageAt = now; stage = 2
+                    return false
+                case 2:  // (A) judged later; move on to (B)
+                    stage = 3
+                    return false
+                case 4:  // (B) wait for a prompt, then let the shell exit by itself
+                    guard let pane = open, let process = pane.process else { return true }
+                    if exitPid == 0 {
+                        guard process.running, now - stageAt > 0.3,
+                              !pane.liveScreenText().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+                        exitPid = process.shellPid
+                        handoffsBefore = PaneView.probeShellHandoffs
+                        pane.send(txt: "exit\r")
+                        stageAt = now
+                        return false
+                    }
+                    if controller.allPanes().contains(where: { $0 === pane }) { return false }
+                    open = nil; stageAt = now; stage = 5
+                    return false
+                default:  // both pids gone (the eof one after its sleep and the reaper)
+                    return (gone(eofPid) && gone(exitPid)) || now - stageAt > 12
+                }
+            },
+            assert: {
+                let handoffs = PaneView.probeShellHandoffs - handoffsBefore
+                let zombies = ProcessCensus.zombieChildPids()
+                print("UIPROBE-PTYORDER eof_pid=\(eofPid) eof_gone=\(gone(eofPid)) exit_pid=\(exitPid) exit_gone=\(gone(exitPid)) exit_handoffs=\(handoffs) zombie_pids=\(zombies)")
+                guard stage == 5 || stage > 5 else { throw ProbeFailure("exit-ordering leg stopped at stage \(stage)") }
+                guard gone(eofPid), gone(exitPid), handoffs == 0 else {
+                    throw ProbeFailure("a closed pane's shell was left behind or signalled after it was reaped (eof gone \(gone(eofPid)), exit gone \(gone(exitPid)), handoffs after a natural exit \(handoffs), zombies \(zombies))")
                 }
             }))
     }
@@ -5111,6 +5283,47 @@ extension MemtermAppDelegate {
                     throw ProbeFailure("badge states wrong: attn=\(attn) work=\(work) done=\(done) cleared=\(cleared) (want unseen/active/idle/idle)")
                 }
             }))
+
+        // Codex review 2026-12-27 §3: the closed panel stays alive, and used
+        // to rebuild every project on every ~/.claude change while nobody
+        // could see it. Closed, a change only marks it stale; reopened, it
+        // shows the change.
+        probe.addStateful(ProbeStep(
+            name: "claude-browser-reopen-fresh", timeout: 10,
+            assert: {
+                let (runtime, ext) = try browserBits()
+                guard let window = runtime.panelWindow(id: ClaudeBrowserExtension.panelId),
+                      let panel = ext.probePanel else {
+                    throw ProbeFailure("panel not built (reopen leg)")
+                }
+                let lateId = "dddd4444-late-probe"
+                let late = fixtureRoot.appendingPathComponent("projects/-tmp-probeB/\(lateId).jsonl")
+                defer {
+                    try? FileManager.default.removeItem(at: late)
+                    if !window.isVisible { runtime.showPanel(id: ClaudeBrowserExtension.panelId) }
+                    ext.refreshNow()
+                }
+                window.close()
+                guard !window.isVisible else { throw ProbeFailure("the panel did not close") }
+                let before = panel.probeRebuildState().count
+                try ("{\"type\":\"system\",\"cwd\":\"/tmp/probeB\",\"version\":\"9.9.9\"}\n"
+                     + "{\"type\":\"last-prompt\",\"lastPrompt\":\"probe: late\"}")
+                    .write(to: late, atomically: true, encoding: .utf8)
+                ext.refreshNow()
+                let hidden = panel.probeRebuildState()
+                let hiddenHasLate = panel.probeVisibleRows().contains("session:\(lateId)")
+                runtime.showPanel(id: ClaudeBrowserExtension.panelId)
+                window.layoutIfNeeded()
+                let shown = panel.probeRebuildState()
+                let shownHasLate = panel.probeVisibleRows().contains("session:\(lateId)")
+                print("UIPROBE-CLAUDEREOPEN hidden_rebuilds=\(hidden.count - before) hidden_stale=\(hidden.stale) reopen_rebuilds=\(shown.count - hidden.count) reopened_fresh=\(shownHasLate)")
+                guard hidden.count == before, hidden.stale, !hiddenHasLate else {
+                    throw ProbeFailure("the closed panel rebuilt on a change: rebuilds=\(hidden.count - before) stale=\(hidden.stale) late_listed=\(hiddenHasLate)")
+                }
+                guard window.isVisible, shown.count == hidden.count + 1, !shown.stale, shownHasLate else {
+                    throw ProbeFailure("the reopened panel is not fresh: visible=\(window.isVisible) rebuilds=\(shown.count - hidden.count) stale=\(shown.stale) late_listed=\(shownHasLate) rows=\(panel.probeVisibleRows())")
+                }
+            }))
     }
 
     // MARK: - Remote end-to-end (Task 12): a real local relay + a headless
@@ -5306,6 +5519,19 @@ extension MemtermAppDelegate {
                 guard chip()?.agentBadge == .blocked else {
                     throw ProbeFailure("the workspace chip does not show blocked (\(chip()?.agentBadge.rawValue ?? -1))")
                 }
+                // Codex review 2026-12-27 §4: a still agent screen is not
+                // rebuilt on every pass (the steps after this one prove a
+                // real screen change is still seen). One pass first absorbs
+                // any redraw still pending from the feed.
+                self.agentStatus.evaluateAll()
+                let readsBefore = self.agentStatus.probeScreenReads[pane.paneId] ?? 0
+                self.agentStatus.evaluateAll()
+                self.agentStatus.evaluateAll()
+                let stillReads = (self.agentStatus.probeScreenReads[pane.paneId] ?? 0) - readsBefore
+                print("UIPROBE-AGENT still_screen_reads=\(stillReads) total_reads=\(readsBefore)")
+                guard stillReads == 0, badge() == .blocked else {
+                    throw ProbeFailure("two passes over a still agent screen rebuilt its text \(stillReads) times (badge \(badge()))")
+                }
                 guard let view = strip()?.probeActivityView(of: tab.tabId),
                       let rep = probeLayerBitmap(view) else {
                     throw ProbeFailure("could not render the agent tab's indicator")
@@ -5328,6 +5554,7 @@ extension MemtermAppDelegate {
                 var rendered = 0
                 var revealed = false
                 var lastReachable = false
+                var clickRaceSafe = false
                 if let listed {
                     // Offscreen host windows (outside every display) so rows get
                     // real layers and real window hit testing; ordered front
@@ -5400,6 +5627,36 @@ extension MemtermAppDelegate {
                         click(shortWindow, at: last.convert(NSPoint(x: last.bounds.midX, y: last.bounds.midY), to: nil))
                         lastReachable = asked == ["probe-agent-5"]
                     }
+                    // Codex review 2026-12-27: the list reorders between press and release
+                    // (a status change): the release must not reveal the agent that slid
+                    // under the pointer. The next ordinary click works.
+                    if let first = shortList.probeRows().first {
+                        first.scrollToVisible(first.bounds)
+                        shortWindow.displayIfNeeded()
+                        let point = first.convert(NSPoint(x: first.bounds.midX, y: first.bounds.midY), to: nil)
+                        var asked: [String] = []
+                        shortList.onReveal = { asked.append($0) }
+                        func send(_ type: NSEvent.EventType) {
+                            if let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                              timestamp: ProcessInfo.processInfo.systemUptime,
+                                                              windowNumber: shortWindow.windowNumber, context: nil,
+                                                              eventNumber: 0, clickCount: 1,
+                                                              pressure: type == .leftMouseDown ? 1 : 0) {
+                                shortWindow.sendEvent(event)
+                            }
+                        }
+                        send(.leftMouseDown)
+                        shortList.update(many.reversed().enumerated().map { index, entry in
+                            AgentListEntry(paneId: entry.paneId, kind: entry.kind, badge: entry.badge, label: entry.label,
+                                           workspaceName: entry.workspaceName, workspaceOrder: 0, tabOrder: index)
+                        })
+                        shortWindow.contentView?.layoutSubtreeIfNeeded()
+                        send(.leftMouseUp)
+                        let swappedUnder = shortList.probeRows().first?.entry.paneId
+                        clickRaceSafe = asked.isEmpty && swappedUnder == "probe-agent-5"
+                        click(shortWindow, at: point)
+                        clickRaceSafe = clickRaceSafe && asked == ["probe-agent-5"]
+                    }
                 }
                 // Spec 2026-12-14 (agents by host): folded by default with the
                 // needs-you count on the header; Hosts mode shows a host row
@@ -5410,6 +5667,7 @@ extension MemtermAppDelegate {
                 var hostOpens = false
                 var oneLine = false
                 var headerStable = false
+                var labelsKept = false
                 if let listed {
                     let remote = AgentListEntry(paneId: "probe-remote-agent", kind: listed.kind, badge: .blocked,
                                                 label: "remote", workspaceName: listed.workspaceName,
@@ -5436,6 +5694,34 @@ extension MemtermAppDelegate {
                         && zeus?.needsYou == 1 && zeus?.count == 1 && folded.probeRows().isEmpty
                     zeus?.onClick()
                     hostOpens = folded.probeRows().map(\.entry.paneId) == ["probe-remote-agent"]
+                    // Founder report 2026-12-27 (memterm at 2.4 GB): on macOS 26 every
+                    // label made leaves ~3 AppKit dependency records on the list for
+                    // good, so remaking rows on each badge change (10 windows, 11 days)
+                    // held 6 million of them. A badge change keeps the same labels.
+                    let labelsBefore = folded.probeLabelIds
+                    for badge in [AgentBadge.working, .done, .none, .blocked] {
+                        let changed = AgentListEntry(paneId: remote.paneId, kind: remote.kind, badge: badge,
+                                                     label: remote.label, workspaceName: remote.workspaceName,
+                                                     workspaceOrder: 0, tabOrder: 99, host: remote.host)
+                        folded.update(AgentList.ordered([listed, changed]))
+                    }
+                    let reshown = folded.probeHostRows().first { $0.name == "probe-zeus" }
+                    labelsKept = !labelsBefore.isEmpty && folded.probeLabelIds == labelsBefore
+                        && reshown?.needsYou == 1 && folded.probeRows().first?.entry.badge == .blocked
+                    // Codex review 2026-12-27: an agent leaving and coming back (2 → 1 → 2)
+                    // reuses the rows that dropped out instead of making new ones. The
+                    // labels are held strongly, so a freed label's address can't be reused.
+                    let held = folded.probeLabelObjects
+                    let heldIds = Set(held.map(ObjectIdentifier.init))
+                    var cycledKept = true
+                    for _ in 0..<5 {
+                        folded.update(AgentList.ordered([listed]))
+                        if !folded.probeLabelIds.isSubset(of: heldIds) { cycledKept = false }
+                        folded.update(AgentList.ordered([listed, remote]))
+                        if !folded.probeLabelIds.isSubset(of: heldIds) { cycledKept = false }
+                    }
+                    labelsKept = labelsKept && cycledKept && folded.probeRows().map(\.entry.paneId) == ["probe-remote-agent"]
+                    withExtendedLifetime(held) {}
 
                     let long = AgentListEntry(paneId: "probe-long-agent", kind: listed.kind, badge: .working,
                                               label: String(repeating: "a very long agent tab name ", count: 4),
@@ -5461,9 +5747,9 @@ extension MemtermAppDelegate {
                     }
                     window.close()
                 }
-                print("UIPROBE-AGENT-HOSTS folded=\(foldedOK) host_row=\(hostRowOK) host_opens=\(hostOpens) one_line=\(oneLine) menu_header=\(menuHeader) header_constraints_stable=\(headerStable)")
-                guard foldedOK, hostRowOK, hostOpens, oneLine, menuHeader, headerStable else {
-                    throw ProbeFailure("the Agents list is not folded by host as designed (folded=\(foldedOK) host_row=\(hostRowOK) host_opens=\(hostOpens) one_line=\(oneLine) menu_header=\(menuHeader) header_constraints_stable=\(headerStable))")
+                print("UIPROBE-AGENT-HOSTS folded=\(foldedOK) host_row=\(hostRowOK) host_opens=\(hostOpens) one_line=\(oneLine) menu_header=\(menuHeader) header_constraints_stable=\(headerStable) labels_kept=\(labelsKept)")
+                guard foldedOK, hostRowOK, hostOpens, oneLine, menuHeader, headerStable, labelsKept else {
+                    throw ProbeFailure("the Agents list is not folded by host as designed (folded=\(foldedOK) host_row=\(hostRowOK) host_opens=\(hostOpens) one_line=\(oneLine) menu_header=\(menuHeader) header_constraints_stable=\(headerStable) labels_kept=\(labelsKept))")
                 }
                 print("UIPROBE-AGENT-LIST first=\(listed?.paneId == pane.paneId) state=\(listed.map { AgentList.stateLabel($0.badge) } ?? "none") menu_needs_you=\(menuTitle.hasSuffix("needs you")) row_orange_px=\(rendered) revealed=\(revealed) last_row_reachable=\(lastReachable)")
                 guard listed?.paneId == pane.paneId, listed?.badge == .blocked else {
@@ -5475,6 +5761,8 @@ extension MemtermAppDelegate {
                 guard rendered >= 8 else { throw ProbeFailure("the Agents row did not render its orange dot (\(rendered) px)") }
                 guard revealed else { throw ProbeFailure("clicking the Agents row did not jump to the agent's tab") }
                 guard lastReachable else { throw ProbeFailure("the last agent in a short Agents column could not be scrolled to and clicked") }
+                print("UIPROBE-AGENT-CLICK-RACE safe=\(clickRaceSafe)")
+                guard clickRaceSafe else { throw ProbeFailure("a click whose row was reassigned between press and release revealed the wrong agent") }
                 // Founder report 2026-12-16 ("memterm is lagging"): an agent's
                 // spinner animating in its title rebuilds neither the sidebar
                 // list nor Window ▸ Agents; a folded list whose rows did not
@@ -8409,6 +8697,33 @@ extension MemtermAppDelegate {
                 _ = mac
                 print("UIPROBE-SECTIONS unfolded_all_back=\(allBack) saved_after=\((store.getMeta("sidebar.collapsed_sections") ?? "").debugDescription)")
                 guard allBack else { throw ProbeFailure("unfolding did not bring the workspaces back") }
+                // Codex review 2026-12-27: a host's status/headline/fold change
+                // must reconfigure the SAME header and label objects (every
+                // NSTextField made under the long-lived bar leaves AppKit
+                // dependency records behind), and a refresh reads the host
+                // enrollments once, not per bar per step. Objects are held
+                // strongly so a freed-and-reused address can't pass.
+                guard let heldHost = bar.probeSectionHeader(hostId), let heldMac = bar.probeSectionHeader(WorkspaceSections.thisMacKey) else {
+                    throw ProbeFailure("headers vanished before the churn check")
+                }
+                let heldLabels = heldHost.probeLabels + heldMac.probeLabels
+                let readsBefore = WorkspaceBarView.probeEnrollmentReads
+                for status in [HostConnectCoordinator.Status.connecting, .idle, .connecting, .idle] {
+                    HostConnectCoordinator.shared.set(hostId, status)  // onChange refreshes every bar
+                }
+                refreshWorkspaceChips()
+                let sameHeaders = bar.probeSectionHeader(hostId) === heldHost && bar.probeSectionHeader(WorkspaceSections.thisMacKey) === heldMac
+                let sameLabels = zip(heldLabels, bar.probeSectionHeader(hostId)!.probeLabels + bar.probeSectionHeader(WorkspaceSections.thisMacKey)!.probeLabels)
+                    .allSatisfy { $0 === $1 }
+                let barReads = WorkspaceBarView.probeEnrollmentReads - readsBefore
+                print("UIPROBE-SECTIONS header_reuse same_headers=\(sameHeaders) same_labels=\(sameLabels) bar_enrollment_reads=\(barReads)")
+                guard sameHeaders, sameLabels else {
+                    throw ProbeFailure("a host status change remade the section headers or their labels")
+                }
+                guard barReads == 0 else {
+                    throw ProbeFailure("the bars queried host enrollments \(barReads) times during refreshes instead of using the shared snapshot")
+                }
+                _ = heldLabels.count
             }))
         // Hosts: a tab waiting for another tab's login is told which tab that
         // is (HostLoginWait), and a login no tab owns (a phantom) can be

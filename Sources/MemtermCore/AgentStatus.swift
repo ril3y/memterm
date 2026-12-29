@@ -453,3 +453,23 @@ public struct AgentAttentionTracker {
 
     public var trackedPanes: [String] { Array(panes.keys) }
 }
+
+// MARK: - Workspace chip roll-up
+
+/// Codex review 2026-12-27: the per-workspace agent mark is rolled up once
+/// per change (one pass over the tabs) and only workspaces whose value moved
+/// are repainted, instead of every chip in every window filtering every tab.
+public enum WorkspaceBadges {
+    /// Blocked or done anywhere in the workspace; working is left to the
+    /// chip's output pulse, and `.none` is simply absent.
+    public static func rollUp(_ tabs: [(workspaceId: String, badge: AgentBadge)]) -> [String: AgentBadge] {
+        var strongest: [String: AgentBadge] = [:]
+        for tab in tabs { strongest[tab.workspaceId] = max(strongest[tab.workspaceId] ?? .none, tab.badge) }
+        return strongest.filter { $0.value == .blocked || $0.value == .done }
+    }
+
+    /// Workspaces whose rolled-up badge differs between two maps.
+    public static func changed(from old: [String: AgentBadge], to new: [String: AgentBadge]) -> Set<String> {
+        Set(old.keys).union(new.keys).filter { (old[$0] ?? .none) != (new[$0] ?? .none) }
+    }
+}

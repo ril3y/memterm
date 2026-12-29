@@ -15,6 +15,47 @@ class PaneView: LocalProcessTerminalView {
         (window as? HostWindow)?.presentsAsPanel == true || super.acceptsFirstMouse(for: event)
     }
 
+    /// Ends this pane's shell when the pane or its tab closes (every close
+    /// and park path). Codex review 2026-12-27: SwiftTerm's terminate() alone
+    /// sends SIGTERM, which an interactive zsh ignores, and stops watching for
+    /// the exit, so the shell kept running with the pty master open behind a
+    /// pending read, and a shell that did exit was never reaped.
+    /// terminate() still closes SwiftTerm's I/O and cancels its exit watcher
+    /// (so the reaper is the pid's only owner); ChildReaper then hangs up the
+    /// shell, kills it only if that same child ignores the hangup, and reaps
+    /// it. A shell that already exited and was reaped is left alone.
+    /// Codex review 2026-12-27 (blocking): SwiftTerm's `running` does not say
+    /// who reaps the shell. End-of-file clears it while the exit handler (the
+    /// only waitpid) is still pending, and the exit handler calls us before it
+    /// clears it. Both run on the main queue, as every close does, so memterm
+    /// tracks it itself: `shellReaped` once SwiftTerm has waited on the pid,
+    /// `shellHandedOff` once a close gave it to the reaper. Exactly one owner.
+    private var shellReaped = false
+    private var shellHandedOff = false
+
+    override func processTerminated(_ source: LocalProcess, exitCode: Int32?) {
+        // SwiftTerm calls this right after its waitpid: the pid is not ours now.
+        shellReaped = true
+        super.processTerminated(source, exitCode: exitCode)
+    }
+
+    func endShell() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard !shellReaped, !shellHandedOff, let process else { return }
+        let pid = process.shellPid
+        guard pid > 1 else { return }  // never started
+        // Not reaped yet, so still our child (alive or a zombie) even after
+        // end-of-file: terminate() may signal it, and it cancels SwiftTerm's
+        // exit monitor, so the reaper is the only waiter from here on.
+        shellHandedOff = true
+        Self.probeShellHandoffs += 1
+        terminate()
+        ChildReaper.shared.adopt(pid)
+    }
+    /// How many shells were handed to the reaper (the UI probe checks a shell
+    /// that exited by itself is never handed off or signalled).
+    nonisolated(unsafe) static var probeShellHandoffs = 0
+
     var copyOnSelect = true
     var paneTitle = ""
     /// Local filesystem path from OSC 7, when the shell reports one.
@@ -133,13 +174,27 @@ class PaneView: LocalProcessTerminalView {
     func liveHostsOfferCandidate() -> (endpoint: HostEndpoint, identity: String)? {
         guard hostConnection == nil, let process, process.running,
               let pgid = ProcessInspector.foregroundPgid(masterFd: process.childfd), pgid != process.shellPid,
-              let start = ProcessInspector.startTime(of: pgid), let argv = ProcessInspector.argv(of: pgid),
-              let executable = ProcessInspector.executablePath(of: pgid), Self.isSupportedSSH(executable),
-              ProcessInspector.startTime(of: pgid) == start,
-              let endpoint = HostEndpoint.fromSSHArgv(argv),
+              let start = ProcessInspector.startTime(of: pgid), let argv = ProcessInspector.argv(of: pgid)
+        else { return nil }
+        return hostsOfferCandidate(foregroundPid: pgid, start: start, argv: argv)
+    }
+
+    /// The offer for a foreground job the caller already sampled (argv read
+    /// between two start-time reads). Codex review 2026-12-27 §4: the 2 s
+    /// poll used to inspect the foreground job a second time for this, even
+    /// for local non-ssh jobs; it now passes its own sample, and argv decides
+    /// first, so only a plain `ssh host` costs the kernel executable check
+    /// (and the start-time recheck that pins it to the same process).
+    func hostsOfferCandidate(foregroundPid pid: pid_t, start: Int64,
+                             argv: [String]) -> (endpoint: HostEndpoint, identity: String)? {
+        guard hostConnection == nil,
+              let endpoint = HostsOfferSample.endpoint(argv: argv, confirm: {
+                  ProcessInspector.executablePath(of: pid).map(Self.isSupportedSSH) == true
+                      && ProcessInspector.startTime(of: pid) == start
+              }),
               (NSApp.delegate as? MemtermAppDelegate)?.hostsEnrollmentMatches(endpoint).count ?? 0 <= 1
         else { return nil }
-        return (endpoint, "\(pgid):\(start)")
+        return (endpoint, "\(pid):\(start)")
     }
 
     /// The system OpenSSH, or Homebrew's (by its real path, not argv[0]).
@@ -953,6 +1008,32 @@ class PaneView: LocalProcessTerminalView {
         }
         let rows = page.rows.map { ScrollbackText.Row(text: $0.text, isWrapped: $0.isWrapped) }
         return (page.start, ScrollbackText.assemble(rows: rows, maxLines: rows.count))
+    }
+
+    /// Codex review 2026-12-27 §4: agent status rebuilt liveScreenText (every
+    /// cell of the screen) for every agent pane on every pass. This is the
+    /// cheap "has the live screen changed" key: which buffer is up, where the
+    /// live screen starts, and each of its rows' BufferLine identity plus
+    /// mutation generation (SwiftTerm bumps it on every cell, wrap, image or
+    /// recycle change). One line lookup per row instead of every cell, and it
+    /// sees feed(text:) and hidden panes alike — a redraw hook would not:
+    /// SwiftTerm defers redraws while a pane is hidden (background tabs).
+    func screenChangeKey() -> AgentDetectionCache.ScreenKey {
+        let terminal = getTerminal()
+        let rows = terminal.rows
+        let top = liveScreenTop()
+        var hasher = Hasher()
+        hasher.combine(terminal.isCurrentBufferAlternate)
+        hasher.combine(top)
+        for row in top..<(top + rows) {
+            if let line = terminal.getScrollInvariantLine(row: row) {
+                hasher.combine(ObjectIdentifier(line))
+                hasher.combine(line.generation)
+            } else {
+                hasher.combine(-1)
+            }
+        }
+        return AgentDetectionCache.ScreenKey(fingerprint: hasher.finalize(), rows: rows, cols: terminal.cols)
     }
 
     func liveScreenText() -> String {

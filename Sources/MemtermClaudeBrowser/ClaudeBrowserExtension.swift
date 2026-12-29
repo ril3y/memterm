@@ -174,13 +174,26 @@ public final class ClaudeBrowserExtension: MemtermExtension {
 
     /// Event/timer funnel; also the probe seam (probes drive refresh
     /// synchronously instead of waiting on FSEvents latency).
+    /// Badges and panel share one host scan batch (Codex review
+    /// 2026-12-27 §3: one registry read per refresh, not one per project per
+    /// consumer).
     public func refreshNow() {
-        refreshBadges()
-        panel?.reload()
+        guard let host else {
+            panel?.reload()
+            return
+        }
+        host.claude.batchScans {
+            refreshBadges()
+            panel?.reload()
+        }
     }
 
     private func refreshBadges() {
         guard let host else { return }
+        host.claude.batchScans { applyBadges(host) }
+    }
+
+    private func applyBadges(_ host: MemtermHost) {
         let tabSessions = host.claude.tabSessions()
         // Scope session lookups to the slugs the live tabs actually name.
         var info: [ClaudeSessionID: ClaudeSessionInfo] = [:]

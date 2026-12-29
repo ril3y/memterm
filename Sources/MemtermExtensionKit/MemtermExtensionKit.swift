@@ -298,17 +298,26 @@ public struct ClaudeHost {
     /// Display-only string of the directory core scans ("~/.claude/projects"
     /// or the test-seam override) — for empty states. Never parse it.
     public let rootDisplayPath: () -> String
+    /// Runs `body` as ONE refresh: every sessions() call inside it shares a
+    /// single read of core's live-session registry and one scan per project
+    /// (Codex review 2026-12-27 §3: asked per project, the registry was read
+    /// again for every one, ~1,536 file reads per change). Nested calls join
+    /// the outer refresh; the next call reads afresh. Hosts without a cache
+    /// just run `body`.
+    public let batchScans: (() -> Void) -> Void
 
     public init(projects: @escaping () -> [ClaudeProject],
                 sessions: @escaping (ClaudeProject) -> [ClaudeSessionInfo],
                 tabSessions: @escaping () -> [ClaudeTabSession],
                 revealSession: @escaping (ClaudeSessionID, String) -> Void,
-                rootDisplayPath: @escaping () -> String) {
+                rootDisplayPath: @escaping () -> String,
+                batchScans: @escaping (() -> Void) -> Void = { body in body() }) {
         self.projects = projects
         self.sessions = sessions
         self.tabSessions = tabSessions
         self.revealSession = revealSession
         self.rootDisplayPath = rootDisplayPath
+        self.batchScans = batchScans
     }
 }
 

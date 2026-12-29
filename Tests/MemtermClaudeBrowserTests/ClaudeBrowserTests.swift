@@ -126,6 +126,12 @@ final class ClaudeBrowserTests: XCTestCase {
         var registeredPanels: [(id: String, title: String, shortcut: String?)] = []
         var openTabResult: TabRef? = TabRef(tabId: "new-tab")
         var stageResumeResult = true
+        var panelMakers: [() -> NSViewController] = []
+        /// host.claude.batchScans traffic: outermost batches begun, and
+        /// sessions() asks made outside any batch.
+        var batchDepth = 0
+        var outerBatches = 0
+        var sessionsOutsideBatch = 0
 
         lazy var host = MemtermHost(
             archive: ArchiveHost(query: { _ in [] }, search: { _ in [] },
@@ -135,6 +141,7 @@ final class ClaudeBrowserTests: XCTestCase {
                 projects: { [unowned self] in calls.append("projects"); return projects },
                 sessions: { [unowned self] project in
                     calls.append("sessions \(project.slug)")
+                    if batchDepth == 0 { sessionsOutsideBatch += 1 }
                     return sessionsBySlug[project.slug] ?? []
                 },
                 tabSessions: { [unowned self] in
@@ -143,7 +150,13 @@ final class ClaudeBrowserTests: XCTestCase {
                 revealSession: { [unowned self] id, slug in
                     calls.append("reveal \(id.raw) \(slug)")
                 },
-                rootDisplayPath: { "~/.claude/projects" }),
+                rootDisplayPath: { "~/.claude/projects" },
+                batchScans: { [unowned self] body in
+                    if batchDepth == 0 { outerBatches += 1 }
+                    batchDepth += 1
+                    body()
+                    batchDepth -= 1
+                }),
             workspace: WorkspaceHost(
                 openTab: { [unowned self] cwd, _ in
                     calls.append("openTab \(cwd?.path ?? "-")")
@@ -157,8 +170,9 @@ final class ClaudeBrowserTests: XCTestCase {
                     return stageResumeResult
                 }),
             ui: UIHost(
-                registerPanel: { [unowned self] id, title, shortcut, _ in
+                registerPanel: { [unowned self] id, title, shortcut, make in
                     registeredPanels.append((id, title, shortcut))
+                    panelMakers.append(make)
                 },
                 setBadge: { [unowned self] tab, state in
                     badges.append((tab.tabId, state))
@@ -230,6 +244,49 @@ final class ClaudeBrowserTests: XCTestCase {
             HostEventPayload(event: .claudeSessionsChanged, tab: nil))
         XCTAssertEqual(mock.badges.count, 1,
                        "no clear is sent for a tab that already closed")
+        ext.deactivate()
+    }
+
+    // MARK: - One registry read per refresh, no hidden panel work
+    // (Codex review 2026-12-27 §3)
+
+    /// Every sessions() ask of one refresh (each live tab's project, then
+    /// the panel's projects) happens inside ONE host batch, where core
+    /// shares a single registry read across them.
+    func testARefreshAsksForSessionsInsideOneHostBatch() {
+        let mock = MockHost()
+        let a = session("aaaa-1", slug: "pa", live: true)
+        let b = session("bbbb-2", slug: "pb", live: true, attention: true)
+        mock.tabSessions = [ClaudeTabSession(tab: TabRef(tabId: "t1"), id: a.id, projectSlug: "pa"),
+                            ClaudeTabSession(tab: TabRef(tabId: "t2"), id: b.id, projectSlug: "pb")]
+        mock.sessionsBySlug = ["pa": [a], "pb": [b]]
+        let ext = ClaudeBrowserExtension()
+        ext.activate(host: mock.host)
+        mock.handlers[.claudeSessionsChanged]?(
+            HostEventPayload(event: .claudeSessionsChanged, tab: nil))
+        XCTAssertEqual(mock.calls.filter { $0.hasPrefix("sessions") }.count, 2)
+        XCTAssertEqual(mock.outerBatches, 1, "one refresh, one batch")
+        XCTAssertEqual(mock.sessionsOutsideBatch, 0)
+        ext.deactivate()
+    }
+
+    /// A panel that is not on screen (closed, or never shown) does no host
+    /// scans on a change; it notes it is stale and rebuilds when shown.
+    func testAPanelNotOnScreenDoesNoScansOnAChange() {
+        let mock = MockHost()
+        mock.projects = [ClaudeProject(slug: "p", sessionCount: 1, lastActivity: nil)]
+        mock.sessionsBySlug["p"] = [session("aaaa-1", slug: "p")]
+        let ext = ClaudeBrowserExtension()
+        ext.activate(host: mock.host)
+        guard let panel = mock.panelMakers.first?() as? ClaudeSessionsPanelController else {
+            return XCTFail("panel not registered")
+        }
+        _ = panel.view  // loaded, in no window
+        mock.handlers[.claudeSessionsChanged]?(
+            HostEventPayload(event: .claudeSessionsChanged, tab: nil))
+        XCTAssertFalse(mock.calls.contains("projects"), "\(mock.calls)")
+        XCTAssertEqual(panel.probeRebuildState().count, 0)
+        XCTAssertTrue(panel.probeRebuildState().stale)
         ext.deactivate()
     }
 

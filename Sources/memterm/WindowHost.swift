@@ -736,8 +736,8 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
     /// FR-61: agent badges changed somewhere — repaint the chip marks in
     /// place (no chip-row rebuild, no remote tree broadcast). Changed tabs
     /// are repainted individually through tabChanged.
-    func refreshAgentBadges() {
-        workspaceBar?.refreshAgentBadges()
+    func refreshAgentBadges(_ workspaceIds: Set<String>) {
+        workspaceBar?.refreshAgentBadges(workspaceIds)
     }
 
     func refreshAgentList(_ entries: [AgentListEntry]) {
@@ -749,8 +749,9 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
     }
 
     func updateWorkspaceBar(workspaces: [WorkspaceRow], activeId: String,
-                            activity: [String: TabActivityState] = [:]) {
-        workspaceBar?.update(workspaces: workspaces, activeId: activeId, activity: activity)
+                            activity: [String: TabActivityState] = [:],
+                            hosts: [HostEnrollmentRow]? = nil) {
+        workspaceBar?.update(workspaces: workspaces, activeId: activeId, activity: activity, hosts: hosts)
         updateChromeVisibility()  // workspace_bar visibility follows config flips
     }
 

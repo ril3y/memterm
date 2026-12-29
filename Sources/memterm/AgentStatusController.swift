@@ -120,10 +120,16 @@ final class AgentStatusController {
     private var flushWork: DispatchWorkItem?
     private var timer: Timer?
     private var shownBadges: [String: AgentBadge] = [:]
+    /// Codex review 2026-12-27: the chips' roll-up, computed once per publish.
+    private(set) var workspaceBadges: [String: AgentBadge] = [:]
+    /// Probe support: how many workspace roll-ups were fanned out to bars.
+    private(set) var probeBadgeFanOuts = 0
     /// Founder report 2026-12-16: rule matching only when a pane's title or
     /// screen actually changed.
     private var detections = AgentDetectionCache()
     private var shownDock = -1
+    /// UI probe only: how many times each pane's screen text was built.
+    private(set) var probeScreenReads: [String: Int] = [:]
 
     static let outputCoalesce: TimeInterval = 0.3
 
@@ -229,9 +235,14 @@ final class AgentStatusController {
         if let report = reports[pane.paneId], report.kind != kind { reports[pane.paneId] = nil }
         var detection: AgentDetection?
         if let kind {
+            // Codex review 2026-12-27 §4: the screen text is built only when
+            // the pane's row fingerprint or grid size moved.
             detection = reports[pane.paneId]?.status.detection
                 ?? detections.detect(pane: pane.paneId, kind: kind, title: pane.paneTitle,
-                                     screen: pane.liveScreenText())
+                                     screenKey: pane.screenChangeKey(), screen: { [self] in
+                                         if ProbeSupport.isUIProbe { probeScreenReads[pane.paneId, default: 0] += 1 }
+                                         return pane.liveScreenText()
+                                     })
         }
         let looking = isLooking(controller)
         let now = ProcessInfo.processInfo.systemUptime
@@ -259,25 +270,35 @@ final class AgentStatusController {
         var changedTabs: [TerminalWindowController] = []
         var anyChange = false
         var seen: Set<String> = []
+        var tabBadges: [(workspaceId: String, badge: AgentBadge)] = []
         for controller in app.controllers {
             var tabChanged = false
+            var tabStrongest = AgentBadge.none
             for pane in controller.allPanes() {
                 seen.insert(pane.paneId)
                 let badge = tracker.badge(of: pane.paneId)
+                tabStrongest = max(tabStrongest, badge)
                 if (shownBadges[pane.paneId] ?? .none) != badge {
                     shownBadges[pane.paneId] = badge == .none ? nil : badge
                     tabChanged = true
                 }
             }
             if tabChanged { changedTabs.append(controller) }
+            tabBadges.append((controller.workspaceId, tabStrongest))
         }
         for id in shownBadges.keys where !seen.contains(id) { shownBadges[id] = nil; anyChange = true }
         anyChange = anyChange || !changedTabs.isEmpty
         for tab in changedTabs { tab.host?.tabChanged(tab) }
-        if anyChange {
-            for host in app.hosts { host.refreshAgentBadges() }
-            publishList()
+        // Roll up once; repaint only the chips whose workspace value moved
+        // (also catches a tab moved between workspaces, which changes no pane).
+        let rolled = WorkspaceBadges.rollUp(tabBadges)
+        let movedWorkspaces = WorkspaceBadges.changed(from: workspaceBadges, to: rolled)
+        workspaceBadges = rolled
+        if !movedWorkspaces.isEmpty {
+            probeBadgeFanOuts += 1
+            for host in app.hosts { host.refreshAgentBadges(movedWorkspaces) }
         }
+        if anyChange { publishList() }
         let dock = app.config.agentsDockBadge ? tracker.needsYouCount : 0
         if dock != shownDock {
             shownDock = dock
@@ -294,11 +315,7 @@ final class AgentStatusController {
 
     /// Workspace chip: blocked or done anywhere in the workspace. Working
     /// is left to the chip's existing output pulse.
-    func badge(forWorkspace id: String) -> AgentBadge {
-        let all = app.controllers.filter { $0.workspaceId == id }.map { badge(forTab: $0) }
-        let strongest = AgentBadge.strongest(all)
-        return strongest == .working ? .none : strongest
-    }
+    func badge(forWorkspace id: String) -> AgentBadge { workspaceBadges[id] ?? .none }
 
     // MARK: - Agents list (sidebar section + Window ▸ Agents)
 

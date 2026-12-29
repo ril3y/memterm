@@ -273,8 +273,9 @@ final class WorkspaceBarView: NSVisualEffectView {
     }
 
     /// FR-61: repaint each chip's agent mark in place.
-    func refreshAgentBadges() {
-        for chip in chipsById.values { chip.refreshAgentBadge() }
+    /// Codex review 2026-12-27: only the workspaces whose roll-up moved.
+    func refreshAgentBadges(_ workspaceIds: Set<String>) {
+        for id in workspaceIds { chipsById[id]?.refreshAgentBadge() }
     }
 
     /// FR-66: unread agent mail per workspace, shown on its chip.
@@ -285,8 +286,16 @@ final class WorkspaceBarView: NSVisualEffectView {
     /// Full refreshes so far (the UI probe checks output never causes one).
     private(set) var probeFullUpdates = 0
 
+    /// Codex review 2026-12-27: bar-side reads of the host enrollments (the
+    /// refresh passes one shared snapshot, so a refresh adds none here).
+    nonisolated(unsafe) static var probeEnrollmentReads = 0
+    private func readEnrollments() -> [HostEnrollmentRow] {
+        Self.probeEnrollmentReads += 1
+        return app.memory?.store.hostEnrollments() ?? []
+    }
+
     func update(workspaces: [WorkspaceRow], activeId: String,
-                activity: [String: TabActivityState] = [:]) {
+                activity: [String: TabActivityState] = [:], hosts snapshot: [HostEnrollmentRow]? = nil) {
         probeFullUpdates += 1
         // A chip is being dragged: the preview is the truth until release
         // (Codex review 2026-12-07), so refreshes wait.
@@ -300,9 +309,10 @@ final class WorkspaceBarView: NSVisualEffectView {
         // No view churn, so an in-progress inline rename keeps its editor
         // (removing a view that holds the first responder ends editing).
         let currentIds = stack.arrangedSubviews.compactMap { ($0 as? WorkspaceChipView)?.workspaceId }
-        let sections = sectionSignature(workspaces)
-        if currentIds == renderedOrder(workspaces), sections == lastSections {
-            noteSections(workspaces, activeId: activeId)
+        let hosts = snapshot ?? readEnrollments()
+        let sections = sectionSignature(workspaces, hosts: hosts)
+        if currentIds == renderedOrder(workspaces, hosts: hosts), sections == lastSections {
+            noteSections(workspaces, activeId: activeId, hosts: hosts)
             for workspace in workspaces {
                 guard let chip = chipsById[workspace.id] else { continue }
                 chip.apply(metrics: metrics)
@@ -331,7 +341,6 @@ final class WorkspaceBarView: NSVisualEffectView {
         lastSections = sections
         var kept: [String: WorkspaceChipView] = [:]
         let vertical = position.axis == .vertical
-        let hosts = app.memory?.store.hostEnrollments() ?? []
         let grouped = WorkspaceSections.group(rows: workspaces, hosts: hosts.map { ($0.id, $0.label) })
         // The sidebar shows This Mac and each host as sections (headers only
         // once a host exists); the top bar badges host workspaces instead.
@@ -339,14 +348,19 @@ final class WorkspaceBarView: NSVisualEffectView {
         let ordered: [(header: WorkspaceSections.Section?, row: WorkspaceRow?)] = showsSections
             ? grouped.flatMap { section in [(section, nil)] + section.rows.map { (nil, $0) } }
             : workspaces.map { (nil, $0) }
-        noteSections(workspaces, activeId: activeId)
+        noteSections(workspaces, activeId: activeId, hosts: hosts)
+        // Codex review 2026-12-27: headers are pooled by section key and
+        // reconfigured in place — remaking them left AppKit dependency
+        // records on this long-lived bar for every label ever created.
+        let pooled = sectionHeaders
         sectionHeaders = [:]
         for entry in ordered {
             if let section = entry.header {
                 let key = section.key
-                let header = HostSectionHeader(app: app, section: section,
-                                               enrollment: hosts.first { $0.id == section.hostId },
-                                               collapsed: collapsedSections.contains(key)) { [weak self] in
+                let header = pooled[key] ?? HostSectionHeader(app: app)
+                header.configure(section: section,
+                                 enrollment: hosts.first { $0.id == section.hostId },
+                                 collapsed: collapsedSections.contains(key)) { [weak self] in
                     self?.toggleSection(key)
                 }
                 sectionHeaders[key] = header
@@ -511,8 +525,7 @@ final class WorkspaceBarView: NSVisualEffectView {
 
     /// The sections the sidebar draws (none on the top bar, or before any
     /// host exists), for collapse.
-    private func noteSections(_ workspaces: [WorkspaceRow], activeId: String) {
-        let hosts = app.memory?.store.hostEnrollments() ?? []
+    private func noteSections(_ workspaces: [WorkspaceRow], activeId: String, hosts: [HostEnrollmentRow]) {
         drawnActiveId = activeId
         drawnSections = position.axis == .vertical && !hosts.isEmpty
             ? WorkspaceSections.group(rows: workspaces, hosts: hosts.map { ($0.id, $0.label) }) : []
@@ -531,16 +544,14 @@ final class WorkspaceBarView: NSVisualEffectView {
 
     /// Chip order as drawn: grouped by section in the sidebar (once hosts
     /// exist), switcher order otherwise.
-    private func renderedOrder(_ workspaces: [WorkspaceRow]) -> [String] {
-        let hosts = app.memory?.store.hostEnrollments() ?? []
+    private func renderedOrder(_ workspaces: [WorkspaceRow], hosts: [HostEnrollmentRow]) -> [String] {
         guard position.axis == .vertical, !hosts.isEmpty else { return workspaces.map(\.id) }
         return WorkspaceSections.group(rows: workspaces, hosts: hosts.map { ($0.id, $0.label) }).flatMap { $0.rows.map(\.id) }
     }
 
     /// What decides the section layout: hosts (with their connection state)
     /// and each workspace's place.
-    private func sectionSignature(_ workspaces: [WorkspaceRow]) -> [String] {
-        let hosts = app.memory?.store.hostEnrollments() ?? []
+    private func sectionSignature(_ workspaces: [WorkspaceRow], hosts: [HostEnrollmentRow]) -> [String] {
         let status = HostConnectCoordinator.shared.status
         return [position.axis == .vertical ? "v" : "h", "collapsed:" + collapsedSections.sorted().joined(separator: ",")]
             + hosts.map { "\($0.id):\($0.label):\(String(describing: status[$0.id])):\(HostConnectCoordinator.shared.reports[$0.id]?.headline ?? "")" }
@@ -1431,22 +1442,24 @@ final class WorkspaceChipView: NSView, NSTextFieldDelegate {
 /// menu offers Connect, New Workspace on the host and Remove Host.
 final class HostSectionHeader: NSView {
     private weak var app: MemtermAppDelegate?
-    private let enrollment: HostEnrollmentRow?
+    private var enrollment: HostEnrollmentRow?
     /// Founder 2026-12-17: a chevron folds the section's workspaces away.
     private let chevron = NSButton()
+    private let titleLabel = NSTextField(labelWithString: "")
     private let countLabel = NSTextField(labelWithString: "")
-    private let onToggle: () -> Void
+    private let statusDot = NSView()
+    private let warnLabel = NSTextField(labelWithString: "⚠")
+    private var onToggle: () -> Void = {}
     private(set) var isCollapsed = false
 
-    init(app: MemtermAppDelegate, section: WorkspaceSections.Section, enrollment: HostEnrollmentRow?,
-         collapsed: Bool = false, onToggle: @escaping () -> Void = {}) {
+    /// Codex review 2026-12-27: every view is made once here; `configure`
+    /// only changes their values (a header is reconfigured on each status,
+    /// headline or fold change, so it must never make new labels).
+    init(app: MemtermAppDelegate) {
         self.app = app
-        self.enrollment = enrollment
-        self.onToggle = onToggle
         super.init(frame: .zero)
-        let label = NSTextField(labelWithString: section.title.uppercased())
-        label.font = .systemFont(ofSize: 10, weight: .semibold)
-        label.textColor = .secondaryLabelColor
+        titleLabel.font = .systemFont(ofSize: 10, weight: .semibold)
+        titleLabel.textColor = .secondaryLabelColor
         chevron.isBordered = false
         chevron.setButtonType(.momentaryChange)
         chevron.imagePosition = .imageOnly
@@ -1458,34 +1471,16 @@ final class HostSectionHeader: NSView {
         chevron.heightAnchor.constraint(equalToConstant: 10).isActive = true
         countLabel.font = .systemFont(ofSize: 10)
         countLabel.textColor = .tertiaryLabelColor
-        countLabel.stringValue = "\(section.rows.count)"
-        var views: [NSView] = [chevron]
-        if let enrollment {
-            let dot = NSView()
-            dot.wantsLayer = true
-            dot.layer?.cornerRadius = 3.5
-            let status = HostConnectCoordinator.shared.status[enrollment.id] ?? .idle
-            dot.layer?.backgroundColor = (status == .connected ? NSColor.systemGreen
-                : status == .connecting ? NSColor.systemOrange : NSColor.tertiaryLabelColor).cgColor
-            dot.translatesAutoresizingMaskIntoConstraints = false
-            dot.widthAnchor.constraint(equalToConstant: 7).isActive = true
-            dot.heightAnchor.constraint(equalToConstant: 7).isActive = true
-            views.append(dot)
-            toolTip = status == .connected ? "Connected. Click to show its sessions."
-                : status == .connecting ? "Connecting…" : "Click to connect and reopen its sessions"
-            if let headline = HostConnectCoordinator.shared.reports[enrollment.id]?.headline {
-                toolTip = (toolTip ?? "") + "\n⚠ " + headline
-            }
-        }
-        views.append(label)
-        views.append(countLabel)
-        if let enrollment, HostConnectCoordinator.shared.reports[enrollment.id]?.headline != nil {
-            let warn = NSTextField(labelWithString: "⚠")
-            warn.font = .systemFont(ofSize: 10)
-            warn.textColor = .systemOrange
-            views.append(warn)
-        }
-        let stack = NSStackView(views: views)
+        statusDot.wantsLayer = true
+        statusDot.layer?.cornerRadius = 3.5
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        statusDot.widthAnchor.constraint(equalToConstant: 7).isActive = true
+        statusDot.heightAnchor.constraint(equalToConstant: 7).isActive = true
+        warnLabel.font = .systemFont(ofSize: 10)
+        warnLabel.textColor = .systemOrange
+        // Hidden views drop out of the stack, so the same row serves
+        // This Mac (no dot) and hosts with or without a warning.
+        let stack = NSStackView(views: [chevron, statusDot, titleLabel, countLabel, warnLabel])
         stack.spacing = 5
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 2, bottom: 2, right: 2)
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -1496,10 +1491,37 @@ final class HostSectionHeader: NSView {
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+    }
+
+    func configure(section: WorkspaceSections.Section, enrollment: HostEnrollmentRow?,
+                   collapsed: Bool, onToggle: @escaping () -> Void) {
+        self.enrollment = enrollment
+        self.onToggle = onToggle
+        let title = section.title.uppercased()
+        if titleLabel.stringValue != title { titleLabel.stringValue = title }
+        let count = "\(section.rows.count)"
+        if countLabel.stringValue != count { countLabel.stringValue = count }
+        var tip: String?
+        var headline: String?
+        if let enrollment {
+            let status = HostConnectCoordinator.shared.status[enrollment.id] ?? .idle
+            statusDot.layer?.backgroundColor = (status == .connected ? NSColor.systemGreen
+                : status == .connecting ? NSColor.systemOrange : NSColor.tertiaryLabelColor).cgColor
+            tip = status == .connected ? "Connected. Click to show its sessions."
+                : status == .connecting ? "Connecting…" : "Click to connect and reopen its sessions"
+            headline = HostConnectCoordinator.shared.reports[enrollment.id]?.headline
+            if let headline { tip = (tip ?? "") + "\n⚠ " + headline }
+        }
+        statusDot.isHidden = enrollment == nil
+        warnLabel.isHidden = headline == nil
+        toolTip = tip
         setCollapsed(collapsed)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    /// MEMTERM_UI_PROBE support: the header's text fields (identity checks).
+    var probeLabels: [NSTextField] { [titleLabel, countLabel, warnLabel] }
 
     func setCollapsed(_ collapsed: Bool) {
         isCollapsed = collapsed

@@ -180,22 +180,29 @@ final class MemoryEngine {
         guard !app.isTerminating else { return }
         // app.controllers, never visible windows: hidden workspaces' panes
         // (FR-59) are live and keep being captured exactly like visible ones.
+        // Codex review 2026-12-27 §4: the whole tick is journaled in one
+        // call; the store skips what is unchanged and commits the rest in
+        // one transaction, still within this tick.
+        var samples: [PanePollSample] = []
         for controller in app.controllers {
             for pane in controller.allPanes() {
-                pollPane(pane)
+                var sample = PanePollSample(paneId: pane.paneId)
+                pollPane(pane, into: &sample)
+                if sample.cwd != nil || sample.snapshot != nil { samples.append(sample) }
             }
         }
+        if !samples.isEmpty { store.journalPollTick(samples) }
     }
 
-    private func pollPane(_ pane: PaneView) {
+    private func pollPane(_ pane: PaneView, into sample: inout PanePollSample) {
         // feature/serial: a serial pane has no shell/pty — its snapshot is the
         // 'serial' adapter with port identity + line settings, so restore can
         // surface the consent-gated reconnect offer. Journaled whether or not
         // the device is currently attached (the identity is the memory).
         if let serial = pane as? SerialPaneView {
-            store.upsertSnapshot(pane.paneId, exe: "", argv: [], pid: 0, procStart: 0,
-                                 adapter: SerialAdapter.name,
-                                 adapterState: serial.adapterStateForJournal())
+            sample.snapshot = .upsert(exe: "", argv: [], pid: 0, procStart: 0,
+                                      adapter: SerialAdapter.name,
+                                      adapterState: serial.adapterStateForJournal())
             return
         }
         guard let process = pane.process, process.running else { return }
@@ -208,12 +215,14 @@ final class MemoryEngine {
             pane.lastKnownCwd = cwd
             pane.cwdSource = "kernel"
             disarmStaleRestoreOffer(pane, pane.restoredCarry.observe(cwd: cwd))
-            store.updatePaneCwd(pane.paneId, cwd: pane.journalCwd ?? cwd, source: "kernel")
+            sample.cwd = pane.journalCwd ?? cwd
+            sample.cwdSource = "kernel"
         } else if let cwd = pane.currentLocalDirectory {
             pane.lastKnownCwd = cwd
             pane.cwdSource = "osc7"
             disarmStaleRestoreOffer(pane, pane.restoredCarry.observe(cwd: cwd))
-            store.updatePaneCwd(pane.paneId, cwd: pane.journalCwd ?? cwd, source: "osc7")
+            sample.cwd = pane.journalCwd ?? cwd
+            sample.cwdSource = "osc7"
         }
 
         // Foreground job via the pty master; shell's child as fallback.
@@ -221,6 +230,9 @@ final class MemoryEngine {
         if fgPid == nil || fgPid == shellPid {
             fgPid = nil
         }
+        // The Hosts offer needs the pty's TRUE foreground job, never the
+        // child-pid fallback below (which may be a background job).
+        let sampleIsForeground = fgPid != nil
         if fgPid == nil {
             fgPid = ProcessInspector.childPids(of: shellPid).first
         }
@@ -232,8 +244,8 @@ final class MemoryEngine {
               let procStart = ProcessInspector.startTime(of: pid),
               let argv = ProcessInspector.argv(of: pid), !argv.isEmpty,
               ProcessInspector.startTime(of: pid) == procStart else {
-            journalSnapshot(pane, decision: pane.restoredCarry.snapshotDecision(liveAdapter: nil),
-                            live: nil)
+            sample.snapshot = journalSnapshot(pane.restoredCarry.snapshotDecision(liveAdapter: nil),
+                                              live: nil)
             if pane.hostConnection != nil { mtdrag("hostagent pane=\(pane.paneId.prefix(6)) no foreground process (waiting to connect)") }
             pane.setHostsOffer(nil)
             pane.lastClaudeSessionId = nil
@@ -243,10 +255,13 @@ final class MemoryEngine {
         }
         let exe = argv[0]
         // Reopen as a Hosts tab: a plain interactive ssh, this exact process.
-        pane.setHostsOffer(pane.liveHostsOfferCandidate())
+        // Codex review 2026-12-27 §4: from this tick's bracketed sample, not
+        // a second inspection of the process.
+        pane.setHostsOffer(sampleIsForeground
+            ? pane.hostsOfferCandidate(foregroundPid: pid, start: procStart, argv: argv) : nil)
         if let hit = Adapters.classify(argv: argv, cwd: pane.lastKnownCwd) {
-            journalSnapshot(pane, decision: pane.restoredCarry.snapshotDecision(liveAdapter: hit.adapter),
-                            live: (exe, argv, pid, procStart, hit.adapter, hit.state))
+            sample.snapshot = journalSnapshot(pane.restoredCarry.snapshotDecision(liveAdapter: hit.adapter),
+                                              live: (exe, argv, pid, procStart, hit.adapter, hit.state))
             // Stage 3 (claude-browser badges): keep the pane's live claude
             // binding current for ExtensionHostRuntime.claudeTabSessions().
             pane.lastClaudeSessionId = hit.adapter == ClaudeAdapter.name
@@ -254,8 +269,8 @@ final class MemoryEngine {
             // FR-61: agent status evaluates only panes running an agent.
             pane.agentKind = AgentKind(adapterName: hit.adapter)
         } else {
-            journalSnapshot(pane, decision: pane.restoredCarry.snapshotDecision(liveAdapter: ""),
-                            live: (exe, argv, pid, procStart, "", [:]))
+            sample.snapshot = journalSnapshot(pane.restoredCarry.snapshotDecision(liveAdapter: ""),
+                                              live: (exe, argv, pid, procStart, "", [:]))
             pane.lastClaudeSessionId = nil
             pane.agentKind = nil
         }
@@ -326,20 +341,19 @@ final class MemoryEngine {
 
     /// FR-27: a restored pane's offer stays journaled until a live adapter
     /// replaces it (RestoredCarry), so relaunching without using ⌘R offers it again.
-    private func journalSnapshot(_ pane: PaneView, decision: RestoredCarry.SnapshotDecision,
+    private func journalSnapshot(_ decision: RestoredCarry.SnapshotDecision,
                                  live: (exe: String, argv: [String], pid: pid_t, procStart: Int64,
-                                        adapter: String, state: [String: String])?) {
+                                        adapter: String, state: [String: String])?) -> PanePollSample.Snapshot {
         switch decision {
         case .clear:
-            store.clearSnapshot(pane.paneId)
+            return .clear
         case .journalCarried(let snap):
-            store.upsertSnapshot(pane.paneId, exe: snap.exe, argv: snap.argv, pid: 0,
-                                 adapter: snap.adapter, adapterState: snap.adapterState)
+            return .upsert(exe: snap.exe, argv: snap.argv, pid: 0, procStart: 0,
+                           adapter: snap.adapter, adapterState: snap.adapterState)
         case .journalLive:
-            guard let live else { store.clearSnapshot(pane.paneId); return }
-            store.upsertSnapshot(pane.paneId, exe: live.exe, argv: live.argv, pid: live.pid,
-                                 procStart: live.procStart,
-                                 adapter: live.adapter, adapterState: live.state)
+            guard let live else { return .clear }
+            return .upsert(exe: live.exe, argv: live.argv, pid: live.pid, procStart: live.procStart,
+                           adapter: live.adapter, adapterState: live.state)
         }
     }
 

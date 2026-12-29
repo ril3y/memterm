@@ -1267,8 +1267,13 @@ extension MemtermAppDelegate {
             case .tab:
                 if let owner = holder.owner { focus(owner.pane, in: owner.tab) }
             case .orphan:
+                // Codex review 2026-12-27 §5: the exact record classified
+                // here travels with the request; a replacement login that
+                // started since is never the one ended.
                 let connection = entry.connection
-                Task.detached(priority: .userInitiated) { Self.endOrphanLogin(connection) }
+                if let observed = holder.record {
+                    Task.detached(priority: .userInitiated) { Self.endOrphanLogin(connection, observed: observed) }
+                }
             case .otherCopy, .unknown:
                 break
             }
@@ -1292,46 +1297,69 @@ extension MemtermAppDelegate {
     /// a phantom (no tab), another copy of memterm, or unknown.
     func loginHolder(_ connection: HostConnection,
                              shells: [pid_t: (tab: TerminalWindowController, pane: PaneView)])
-        -> (kind: HostLoginWait.Holder, owner: (tab: TerminalWindowController, pane: PaneView)?) {
-        let state = Self.lockState(connection)
+        -> (kind: HostLoginWait.Holder, owner: (tab: TerminalWindowController, pane: PaneView)?,
+            record: HostLoginWait.LockRecord?) {
+        let record = Self.lockRecord(connection)
+        let state = record.map(Self.lockState(of:))
         let kind = HostLoginWait.classify(state) { pid in shells[pid]?.pane.paneId }
         let owner = state?.supervisorParent.flatMap { shells[$0] }
-        return (kind, owner)
+        return (kind, owner, record)
     }
 
     nonisolated static func lockState(_ connection: HostConnection) -> HostLoginWait.LockState? {
+        lockRecord(connection).map(lockState(of:))
+    }
+
+    /// The host's lock record as it is now (nil: missing or unreadable).
+    nonisolated static func lockRecord(_ connection: HostConnection) -> HostLoginWait.LockRecord? {
         guard case .record(let supervisor, let child) = HostsLockCommand.readRecord(connection.controlPath + ".lock.attempt")
         else { return nil }
-        let supervisorAlive = HostsLockCommand.liveness(supervisor) != .gone
+        return HostLoginWait.LockRecord(supervisor: .init(pid: supervisor.pid, start: supervisor.start),
+                                        child: child.map { .init(pid: $0.pid, start: $0.start) })
+    }
+
+    /// One record's processes checked against the live ones.
+    nonisolated static func lockState(of record: HostLoginWait.LockRecord) -> HostLoginWait.LockState {
+        let supervisorAlive = liveness(record.supervisor) != .gone
         return HostLoginWait.LockState(
             supervisorAlive: supervisorAlive,
-            supervisorParent: supervisorAlive ? ProcessInspector.parentPid(of: supervisor.pid) : nil,
-            childAlive: child.map { HostsLockCommand.liveness($0) != .gone } ?? false)
+            supervisorParent: supervisorAlive ? ProcessInspector.parentPid(of: record.supervisor.pid) : nil,
+            childAlive: record.child.map { liveness($0) != .gone } ?? false)
+    }
+
+    nonisolated private static func liveness(_ identity: HostLoginWait.ProcessIdentity) -> HostsLockCommand.Liveness {
+        HostsLockCommand.liveness((identity.pid, identity.start))
     }
 
     /// Ends a login no tab owns (the person pressed Enter in a waiting tab):
-    /// re-checked first, and only processes the record names that are still
-    /// the very same ones (pid and start time) and are what memterm started
-    /// for this host: its ssh on this host's socket, and its lock supervisor.
-    /// Asked to stop, then killed after two seconds if still there.
+    /// the lock record observed now, then the variant below.
     nonisolated static func endOrphanLogin(_ connection: HostConnection) {
-        guard case .orphan = HostLoginWait.classify(lockState(connection), paneOwning: { _ in nil }),
-              case .record(let supervisor, let child) = HostsLockCommand.readRecord(connection.controlPath + ".lock.attempt")
-        else { return }
-        var targets: [HostsLockCommand.Identity] = []
-        if let child, HostsLockCommand.liveness(child) == .live,
-           let argv = ProcessInspector.argv(of: child.pid),
-           (argv.first.map { ($0 as NSString).lastPathComponent } == "ssh"),
-           argv.contains(where: { $0.hasPrefix("ControlPath=" + connection.controlPath + "-") }) {
-            targets.append(child)
-        }
-        if HostsLockCommand.liveness(supervisor) == .live,
-           let argv = ProcessInspector.argv(of: supervisor.pid),
-           argv.count >= 3, argv[1] == "--hosts-lock", argv[2] == connection.controlPath + ".lock" {
-            targets.append(supervisor)
-        }
-        for target in targets { kill(target.pid, SIGTERM) }
-        Thread.sleep(forTimeInterval: 2)
-        for target in targets where HostsLockCommand.liveness(target) == .live { kill(target.pid, SIGKILL) }
+        guard let observed = lockRecord(connection) else { return }
+        endOrphanLogin(connection, observed: observed)
+    }
+
+    /// Ends the phantom `observed` names (HostLoginWait.endOrphan: acted on
+    /// only while the lock still holds that exact record, re-verified right
+    /// before each signal): only processes that are still the very same
+    /// ones (pid and start time) and are what memterm started for this host:
+    /// its ssh on this host's socket, and its lock supervisor. Asked to stop,
+    /// then killed after two seconds if still there.
+    nonisolated static func endOrphanLogin(_ connection: HostConnection, observed: HostLoginWait.LockRecord) {
+        let controlPath = connection.controlPath
+        HostLoginWait.endOrphan(observed: observed, HostLoginWait.OrphanEndSystem(
+            readRecord: { lockRecord(connection) },
+            lockState: { lockState(of: $0) },
+            isLive: { liveness($0) == .live },
+            isLoginChild: { child in
+                guard let argv = ProcessInspector.argv(of: child.pid) else { return false }
+                return argv.first.map { ($0 as NSString).lastPathComponent } == "ssh"
+                    && argv.contains(where: { $0.hasPrefix("ControlPath=" + controlPath + "-") })
+            },
+            isLoginSupervisor: { supervisor in
+                guard let argv = ProcessInspector.argv(of: supervisor.pid) else { return false }
+                return argv.count >= 3 && argv[1] == "--hosts-lock" && argv[2] == controlPath + ".lock"
+            },
+            signal: { pid, signal in _ = kill(pid, signal) },
+            pause: { Thread.sleep(forTimeInterval: $0) }))
     }
 }
