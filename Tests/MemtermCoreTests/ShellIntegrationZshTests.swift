@@ -439,10 +439,28 @@ final class ShellIntegrationZshTests: XCTestCase {
         let out = Pipe()
         process.standardOutput = out
         process.standardError = out
+        // Read as it arrives and stop when python exits, not at end of file:
+        // every zsh the script starts inherits this pipe, so one that
+        // outlives it would hold the pipe open and hang the whole suite
+        // (seen in CI on 2026-12-29: the release job hit its 40 min limit).
+        let collected = CollectedOutput()
+        out.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil } else { collected.append(chunk) }
+        }
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         try process.run()
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        let output = String(decoding: data, as: UTF8.self)
+        // The script dumps its stack and exits after 60 s (faulthandler).
+        if exited.wait(timeout: .now() + 90) == .timedOut {
+            kill(process.processIdentifier, SIGKILL)
+            _ = exited.wait(timeout: .now() + 5)
+            out.fileHandleForReading.readabilityHandler = nil
+            return XCTFail("restore widget checks did not finish in 90 s:\n\(collected.text)")
+        }
+        Thread.sleep(forTimeInterval: 0.3)  // the last bytes python wrote
+        out.fileHandleForReading.readabilityHandler = nil
+        let output = collected.text
         XCTAssertEqual(process.terminationStatus, 0, output)
         XCTAssertTrue(output.contains("ALL PASS"), output)
     }
@@ -514,3 +532,10 @@ private final class PtyZsh {
     }
 }
 
+/// Pipe output gathered on a background handler.
+private final class CollectedOutput: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    func append(_ chunk: Data) { lock.lock(); data.append(chunk); lock.unlock() }
+    var text: String { lock.lock(); defer { lock.unlock() }; return String(decoding: data, as: UTF8.self) }
+}

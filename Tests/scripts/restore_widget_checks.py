@@ -3,7 +3,11 @@
 # with the installed integration folder as argv[1].
 # The widget must run memterm's resume command only on an EMPTY line, and
 # leave a prefilled or partly typed line untouched.
-import os, pty, select, stat, sys, tempfile, time
+import faulthandler, os, pty, select, stat, sys, tempfile, time
+
+# A stuck check prints where it is stuck and exits, instead of hanging the
+# test run (the Swift side gives up at 90 s).
+faulthandler.dump_traceback_later(60, exit=True)
 
 integration = sys.argv[1]
 root = tempfile.mkdtemp(prefix="mtrw")
