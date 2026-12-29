@@ -6302,6 +6302,69 @@ extension MemtermAppDelegate {
             },
             onFailure: { tearDownRemoteLeg() }))
 
+        // Founder 2026-12-29: Claude Code and Codex keep their history inside
+        // them, so a phone swipe must reach them as the Mac's wheel does. The
+        // program turns mouse tracking on BEFORE the viewer attaches (the
+        // snapshot cannot carry it): the Mac must say so, encode the swipe
+        // with the pane's real modes, and drop it once tracking is off.
+        var appScrolled = false
+        probe.add(ProbeStep(
+            name: "remote-app-scroll-setup", timeout: 10,
+            action: { client.send(.input(Data("printf '\\033[?1049h\\033[?1000h\\033[?1006h'; cat\r".utf8))) },
+            condition: { pane?.wantsAppScroll == true },
+            assert: {},
+            onFailure: { tearDownRemoteLeg() }))
+        probe.add(ProbeStep(
+            name: "remote-app-scroll-attach", timeout: 10,
+            action: {
+                guard let paneId = pane?.paneId else { return }
+                client.send(.attach(paneId: paneId, includeHistory: true, styled: true, appScroll: true))
+            },
+            condition: { client.lastScrollMode == true },
+            assert: {},
+            onFailure: { tearDownRemoteLeg() }))
+        probe.add(ProbeStep(
+            name: "remote-app-scroll-wheel", timeout: 10,
+            action: { client.send(.scroll(lines: 2)) },
+            // The tty echoes the wheel reports cat receives (^[[<64;x;yM).
+            condition: { pane?.liveScreenText().contains("[<64;") == true },
+            assert: {
+                guard let text = pane?.liveScreenText(), !text.contains("^[[A") else {
+                    throw ProbeFailure("a swipe over a mouse-tracking program was sent as an arrow key")
+                }
+            },
+            onFailure: {
+                print("UIPROBE-REMOTE-APPSCROLL screen=\(pane?.liveScreenText().split(separator: "\n").suffix(3).joined(separator: " | ") ?? "")")
+                tearDownRemoteLeg()
+            }))
+        probe.add(ProbeStep(
+            name: "remote-app-scroll-off", timeout: 10,
+            action: {
+                client.send(.input(Data("\u{3}".utf8)))
+                client.send(.input(Data("printf '\\033[?1000l\\033[?1006l\\033[?1049l'; clear\r".utf8)))
+            },
+            condition: { client.lastScrollMode == false && pane?.wantsAppScroll == false },
+            assert: {
+                // Tracking is off: a stale swipe now must type nothing.
+                client.send(.scroll(lines: 1))
+                appScrolled = true
+                print("UIPROBE-REMOTE-APPSCROLL wheel=true off=true")
+            },
+            onFailure: { tearDownRemoteLeg() }))
+        var staleSentAt: TimeInterval = 0
+        probe.add(ProbeStep(
+            name: "remote-app-scroll-stale-dropped", timeout: 4,
+            action: { staleSentAt = ProcessInfo.processInfo.systemUptime },
+            condition: { ProcessInfo.processInfo.systemUptime - staleSentAt > 0.8 },
+            assert: {
+                guard let text = pane?.liveScreenText() else { return }
+                guard !text.contains("[<64;"), !text.contains("^[[A") else {
+                    throw ProbeFailure("a swipe after the program stopped tracking the mouse still typed into the shell")
+                }
+                _ = appScrolled
+            },
+            onFailure: { tearDownRemoteLeg() }))
+
         // Founder report 2026-12-16 ("memterm is lagging"): output no longer
         // repaints every chip (which also broadcast the tree), so a title
         // change reaches the phone on its own, coalesced; plain output with

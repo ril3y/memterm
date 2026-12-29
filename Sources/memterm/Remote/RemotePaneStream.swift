@@ -27,6 +27,9 @@ final class RemotePaneStream {
         var palette: [UInt32]?
         var historyGrid: (cols: Int, rows: Int)?
         let backlog: OutputBacklog
+        /// It understands `scrollMode`; the last one it was sent.
+        var appScroll = false
+        var sentScrollMode: Bool?
 
         init(send: @escaping (RemoteMessage, @escaping () -> Void) -> Void,
              backlogLimit: Int, inFlightThreshold: Int) {
@@ -83,10 +86,12 @@ final class RemotePaneStream {
     /// thread, once the transport's send for that message has finished (or
     /// failed) — it is the pump's only signal that a viewer's in-flight
     /// bytes have cleared and the backlog may drain further.
-    func addViewer(_ id: String, includeHistory: Bool = false, styled: Bool = false, palette: [UInt32]? = nil, send: @escaping (RemoteMessage, @escaping () -> Void) -> Void) {
+    func addViewer(_ id: String, includeHistory: Bool = false, styled: Bool = false, palette: [UInt32]? = nil,
+                   appScroll: Bool = false, send: @escaping (RemoteMessage, @escaping () -> Void) -> Void) {
         viewers[id] = Viewer(send: send, backlogLimit: backlogLimit, inFlightThreshold: inFlightThreshold)
         viewers[id]?.styled = styled
         viewers[id]?.palette = palette
+        viewers[id]?.appScroll = appScroll
         let screen = pane.visibleScreenBytes(live: includeHistory, styled: styled)
         viewers[id]?.historyGrid = includeHistory ? gridSize : nil
         let plain = includeHistory && !styled ? pane.remoteScrollback() : nil
@@ -96,7 +101,23 @@ final class RemotePaneStream {
         send(.screen(cols: screen.cols, rows: screen.rows, bytes: screen.bytes, history: plain?.text,
                      palette: styled ? palette : nil,
                      historyStart: includeHistory ? (plain.map { $0.start } ?? screen.historyStart) : nil)) {}
+        if let viewer = viewers[id] { reportScrollMode(to: viewer) }
         installTapIfNeeded()
+    }
+
+    /// Tells a viewer that asked whether a swipe should go to the program,
+    /// whenever that changes (the snapshot cannot carry the mouse modes).
+    private func reportScrollMode(to viewer: Viewer) {
+        guard viewer.appScroll else { return }
+        let app = pane.wantsAppScroll
+        guard viewer.sentScrollMode != app else { return }
+        viewer.sentScrollMode = app
+        viewer.send(.scrollMode(app: app)) {}
+    }
+
+    /// A viewer's swipe: what the Mac's own wheel would do in this pane now.
+    func scroll(lines: Int) {
+        pane.remoteScroll(lines: lines)
     }
 
     /// Detaches a viewer, dropping its backlog. The pane tap is removed when
@@ -133,6 +154,7 @@ final class RemotePaneStream {
         // Snapshot the values: a `send` that detaches its own viewer mid-chunk
         // must not invalidate the walk.
         for viewer in Array(viewers.values) {
+            reportScrollMode(to: viewer)
             if let previous = viewer.historyGrid, previous != gridSize {
                 // The local user resized the Mac. The tap fires after parsing,
                 // so this fresh screen already includes the current chunk.

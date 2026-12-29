@@ -37,13 +37,7 @@ struct TerminalScreen: View {
 
     var body: some View {
         TerminalViewHost(session: session, paneId: paneId, followRequest: followRequest,
-                         onWaitingOutput: { newOutput = $0 },
-                         onAppInput: { bytes in
-                             // Scrolling, not typing: it goes in order with
-                             // keys but does not jump the view to the bottom.
-                             guard session.phase == .attached(paneId: paneId) else { return }
-                             inputQueue.enqueue([bytes])
-                         })
+                         onWaitingOutput: { newOutput = $0 })
             .overlay(alignment: .bottomTrailing) {
                 if newOutput {
                     Button { followRequest += 1 } label: {

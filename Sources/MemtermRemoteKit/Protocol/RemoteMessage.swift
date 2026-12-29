@@ -8,7 +8,9 @@ import Foundation
 // without updating relay/ and the web client in lockstep.
 public enum RemoteMessage: Equatable {
     case list
-    case attach(paneId: String, includeHistory: Bool = false, styled: Bool = false)
+    /// `appScroll`: the viewer understands `scrollMode` and may send
+    /// `scroll` (a Mac that predates them ignores the field).
+    case attach(paneId: String, includeHistory: Bool = false, styled: Bool = false, appScroll: Bool = false)
     case detach
     case input(Data)
     case resize(cols: Int, rows: Int)
@@ -33,6 +35,19 @@ public enum RemoteMessage: Equatable {
     case treeChanged
     case refused(reason: String)
     case resized(cols: Int, rows: Int)
+    /// Mac → viewer (only one that attached with `appScroll`): whether a
+    /// swipe over the attached pane should go to the program in it, as the
+    /// Mac's own wheel does (it tracks the mouse, or it is a full-screen
+    /// program on the alternate screen). Sent on attach and on each change.
+    case scrollMode(app: Bool)
+    /// Viewer → Mac: wheel steps for the program in the attached pane,
+    /// positive toward older output. The Mac encodes them with the pane's
+    /// real modes at delivery, or drops them if the program no longer wants
+    /// the wheel.
+    case scroll(lines: Int)
+
+    /// The most wheel steps one `scroll` message may carry.
+    public static let maxScrollLines = 100
 
     /// The wire tag, for logs (never the payload).
     public var tag: String {
@@ -50,6 +65,8 @@ public enum RemoteMessage: Equatable {
         case .treeChanged: return "tree-changed"
         case .refused: return "refused"
         case .resized: return "resized"
+        case .scrollMode: return "scroll-mode"
+        case .scroll: return "scroll"
         case .historyRequest: return "history-request"
         case .historyPage: return "history-page"
         case .imageChunk: return "image-chunk"
@@ -79,6 +96,9 @@ public enum RemoteMessage: Equatable {
         var passphrase: String?
         var tree: RemoteTree?
         var reason: String?
+        var appScroll: Bool?
+        var app: Bool?
+        var lines: Int?
 
         init(
             t: String,
@@ -108,10 +128,11 @@ public enum RemoteMessage: Equatable {
         switch self {
         case .list:
             wire = Wire(t: "list")
-        case .attach(let paneId, let includeHistory, let styled):
+        case .attach(let paneId, let includeHistory, let styled, let appScroll):
             var attach = Wire(t: "attach", paneId: paneId)
             if includeHistory { attach.includeHistory = true }
             if styled { attach.styled = true }
+            if appScroll { attach.appScroll = true }
             wire = attach
         case .detach:
             wire = Wire(t: "detach")
@@ -155,6 +176,14 @@ public enum RemoteMessage: Equatable {
             wire = Wire(t: "refused", reason: reason)
         case .resized(let cols, let rows):
             wire = Wire(t: "resized", cols: cols, rows: rows)
+        case .scrollMode(let app):
+            var mode = Wire(t: "scroll-mode")
+            mode.app = app
+            wire = mode
+        case .scroll(let lines):
+            var scroll = Wire(t: "scroll")
+            scroll.lines = lines
+            wire = scroll
         }
         // sortedKeys: Darwin's JSONEncoder does not promise the same key
         // order across two encodes of one value, and an unstable encoding
@@ -176,7 +205,8 @@ public enum RemoteMessage: Equatable {
             return .list
         case "attach":
             guard let paneId = wire.paneId else { return nil }
-            return .attach(paneId: paneId, includeHistory: wire.includeHistory == true, styled: wire.styled == true)
+            return .attach(paneId: paneId, includeHistory: wire.includeHistory == true, styled: wire.styled == true,
+                           appScroll: wire.appScroll == true)
         case "detach":
             return .detach
         case "input":
@@ -221,6 +251,12 @@ public enum RemoteMessage: Equatable {
         case "resized":
             guard let cols = wire.cols, let rows = wire.rows else { return nil }
             return .resized(cols: cols, rows: rows)
+        case "scroll-mode":
+            guard let app = wire.app else { return nil }
+            return .scrollMode(app: app)
+        case "scroll":
+            guard let lines = wire.lines, lines != 0, abs(lines) <= maxScrollLines else { return nil }
+            return .scroll(lines: lines)
         default:
             return nil
         }

@@ -31,8 +31,15 @@ extension RemoteHost {
         case .list:
             send(.tree(buildTree()), to: session.deviceId)
 
-        case .attach(let paneId, let includeHistory, let styled):
-            attach(paneId: paneId, includeHistory: includeHistory, styled: styled, session: session)
+        case .attach(let paneId, let includeHistory, let styled, let appScroll):
+            attach(paneId: paneId, includeHistory: includeHistory, styled: styled, appScroll: appScroll,
+                   session: session)
+
+        case .scroll(let lines):
+            // The person's own swipe, for the attached pane only; the pane
+            // decides at delivery whether the program still wants the wheel.
+            guard let id = session.attachedPaneId, let stream = streams[id] else { return }
+            stream.scroll(lines: lines)
 
         case .detach:
             detach(session: session)
@@ -84,7 +91,7 @@ extension RemoteHost {
                 stream.pasteImage(image.data, fileExtension: image.fileExtension)
             }
 
-        case .tree, .screen, .output, .treeChanged, .refused, .resized, .historyPage:
+        case .tree, .screen, .output, .treeChanged, .refused, .resized, .historyPage, .scrollMode:
             // Host→client messages. A client sending one is confused or
             // hostile; either way there is nothing to do with it.
             break
@@ -139,7 +146,8 @@ extension RemoteHost {
 
     // MARK: - Attach / detach
 
-    private func attach(paneId: String, includeHistory: Bool, styled: Bool, session: Session) {
+    private func attach(paneId: String, includeHistory: Bool, styled: Bool, appScroll: Bool = false,
+                        session: Session) {
         guard let pane = app.controllers.flatMap({ $0.allPanes() })
             .first(where: { $0.paneId == paneId })
         else {
@@ -170,7 +178,8 @@ extension RemoteHost {
         // is the ONLY thing that keeps this viewer alive, so it must not
         // retain the host: a dropped session must be able to free it.
         let palette = app.config.ansiColors?.map { UInt32($0.red) << 16 | UInt32($0.green) << 8 | UInt32($0.blue) }
-        stream.addViewer(session.deviceId, includeHistory: includeHistory, styled: styled, palette: palette) { [weak self] message, completion in
+        stream.addViewer(session.deviceId, includeHistory: includeHistory, styled: styled, palette: palette,
+                         appScroll: appScroll) { [weak self] message, completion in
             guard let self else { completion(); return }
             self.send(message, to: session.deviceId, completion: completion)
         }

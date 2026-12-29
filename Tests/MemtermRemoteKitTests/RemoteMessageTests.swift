@@ -315,4 +315,17 @@ final class RemoteImagePasteTests: XCTestCase {
                                    payload: sealed).encode()
         XCTAssertLessThan(frame.count, 1 << 20)
     }
+
+    // Founder 2026-12-29: a swipe over Claude Code or Codex scrolls them.
+    func testScrollMessagesRoundTripAndAreBounded() {
+        for message: RemoteMessage in [.scrollMode(app: true), .scrollMode(app: false), .scroll(lines: 3), .scroll(lines: -7),
+                                       .attach(paneId: "p", includeHistory: true, styled: true, appScroll: true)] {
+            XCTAssertEqual(RemoteMessage.decode(message.encode()), message)
+        }
+        XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"scroll","lines":0}"#.utf8)))
+        XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"scroll","lines":101}"#.utf8)))
+        XCTAssertNil(RemoteMessage.decode(Data(#"{"t":"scroll"}"#.utf8)))
+        // An older viewer's attach (no field) asks for nothing new.
+        XCTAssertEqual(RemoteMessage.decode(Data(#"{"t":"attach","paneId":"p"}"#.utf8)), .attach(paneId: "p"))
+    }
 }

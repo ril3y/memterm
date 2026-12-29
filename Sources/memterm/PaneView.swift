@@ -863,6 +863,36 @@ class PaneView: LocalProcessTerminalView {
         super.send(source: source, data: data)
     }
 
+    /// What this pane's wheel goes to (MacTerminalView.scrollWheel): the
+    /// program when it tracks the mouse and reporting is allowed, or arrow
+    /// keys on the alternate screen with alternate scroll mode (DECSET 1007).
+    var wantsAppScroll: Bool {
+        let terminal = getTerminal()
+        return (mouseReportingConfigured && terminal.mouseMode != .off)
+            || (terminal.isCurrentBufferAlternate && terminal.alternateScrollMode)
+    }
+
+    /// A remote viewer's swipe, `lines` wheel steps (positive: toward older
+    /// output), encoded as this pane's own wheel would be, with its modes at
+    /// this moment. Nothing happens when the program no longer wants the
+    /// wheel (a stale swipe after it exited is dropped, not typed).
+    func remoteScroll(lines: Int) {
+        let terminal = getTerminal()
+        guard lines != 0, wantsAppScroll else { return }
+        let up = lines > 0
+        let count = min(abs(lines), RemoteMessage.maxScrollLines)
+        if mouseReportingConfigured && terminal.mouseMode != .off {
+            let flags = terminal.encodeButton(button: up ? 4 : 5, release: false, shift: false, meta: false, control: false)
+            let x = max(terminal.cols / 2, 0), y = max(terminal.rows / 2, 0)
+            // sendEvent writes through the terminal's delegate: this pane's pty.
+            for _ in 0..<count { terminal.sendEvent(buttonFlags: flags, x: x, y: y) }
+        } else {
+            let key = terminal.applicationCursor ? (up ? "\u{1b}OA" : "\u{1b}OB") : (up ? "\u{1b}[A" : "\u{1b}[B")
+            send(data: ArraySlice(Array(String(repeating: key, count: count).utf8)))
+        }
+        humanInputCount += 1
+    }
+
     func remoteInput(_ bytes: Data) {
         guard !bytes.isEmpty else { return }
         humanInputCount += 1  // the phone types too

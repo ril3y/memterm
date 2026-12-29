@@ -245,7 +245,7 @@ final class HostSessionTests: XCTestCase {
         let fresh = try completeHandshake()
         try send(.tree(tree(panes: ["p1"])), with: fresh)
         let attaches = try sentMessages(with: fresh).filter {
-            if case .attach(let id, _, _) = $0 { return id == "p1" } else { return false }
+            if case .attach(let id, _, _, _) = $0 { return id == "p1" } else { return false }
         }
         XCTAssertEqual(attaches.count, 1, "attach sent again on the fresh session")
         try send(.screen(cols: 80, rows: 24, bytes: Data()), with: fresh)
@@ -261,6 +261,35 @@ final class HostSessionTests: XCTestCase {
         guard case .offline = session.phase else {
             return XCTFail("expected .offline, got \(session.phase)")
         }
+    }
+
+    /// The phone scrolls a program only after the Mac says it wants the
+    /// wheel; an older Mac never says so, so it is never sent `scroll`.
+    func testScrollIsSentOnlyWhileTheMacSaysTheProgramWantsIt() throws {
+        let keys = try attachedSession()
+        session.scroll(lines: 3)  // before the Mac says so: dropped
+        try send(.scrollMode(app: true), with: keys)
+        XCTAssertTrue(session.appScroll)
+        session.scroll(lines: 3)
+        session.scroll(lines: 500)
+        try send(.scrollMode(app: false), with: keys)
+        session.scroll(lines: 2)  // the program stopped wanting it: dropped
+        // Read once: the Mac's receive counter is exact.
+        let sent = try sentMessages(with: keys)
+        XCTAssertEqual(sent.filter { $0 == .scroll(lines: 3) }.count, 1, "only the one after scrollMode")
+        XCTAssertTrue(sent.contains(.scroll(lines: RemoteMessage.maxScrollLines)), "bounded")
+        XCTAssertFalse(sent.contains(.scroll(lines: 2)))
+        XCTAssertTrue(sent.contains(.attach(paneId: "p1", includeHistory: true, styled: true, appScroll: true)))
+    }
+
+    func testANewAttachmentForgetsTheScrollMode() throws {
+        let keys = try attachedSession()
+        try send(.scrollMode(app: true), with: keys)
+        session.attach(paneId: "p1")
+        XCTAssertFalse(session.appScroll, "the Mac says again for the new attachment")
+        try send(.scrollMode(app: true), with: keys)
+        session.detach()
+        XCTAssertFalse(session.appScroll)
     }
 
     func testParkedWorkspacesAreNotShown() throws {

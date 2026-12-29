@@ -43,6 +43,8 @@ final class RemoteProbeClient {
     private(set) var receivedOutput = Data()
     private(set) var lastResized: (cols: Int, rows: Int)?
     private(set) var lastRefusedReason: String?
+    /// The last `scrollMode` the Mac sent (only after an appScroll attach).
+    private(set) var lastScrollMode: Bool?
     /// Bumped on every `treeChanged` envelope; the remote-close-prunes probe
     /// step snapshots this before closing a pane and polls for it to move.
     private(set) var treeChangedCount = 0
@@ -192,6 +194,7 @@ final class RemoteProbeClient {
         case .resized(let cols, let rows): lastResized = (cols, rows)
         case .refused(let reason): lastRefusedReason = reason
         case .treeChanged: treeChangedCount += 1
+        case .scrollMode(let app): lastScrollMode = app
         default: break
         }
     }

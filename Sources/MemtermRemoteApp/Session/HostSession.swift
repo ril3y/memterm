@@ -62,6 +62,10 @@ public final class HostSession: ObservableObject {
     public private(set) var attachmentGeneration = 0
     /// A page of older history: (before, start, text).
     public var onHistoryPage: ((Int, Int, String) -> Void)?
+    /// The Mac says a swipe over the attached pane goes to the program in it
+    /// (false until a Mac that knows `scrollMode` says so, and on every new
+    /// attachment).
+    @Published public private(set) var appScroll = false
     public private(set) var attachmentHistory: String?
 
     /// How long a Hello may go unanswered before the Mac is reported as away.
@@ -114,7 +118,10 @@ public final class HostSession: ObservableObject {
     private var livenessProbeWork: DispatchWorkItem?
     private var lastOnlineAction: Date?
 
-    private var attachedPaneId: String?
+    private var attachedPaneId: String? {
+        // A new or ended attachment: the Mac says again what a swipe does.
+        didSet { if attachedPaneId != oldValue { appScroll = false } }
+    }
     /// Survives a background/foreground cycle so the viewer comes back to
     /// the pane it was on, when that pane still exists.
     private var lastAttachedPaneId: String?
@@ -214,10 +221,12 @@ public final class HostSession: ObservableObject {
         lastAttachedPaneId = paneId
         phase = .attached(paneId: paneId)
         attachmentHistory = nil
-        send(.attach(paneId: paneId, includeHistory: true, styled: true))
+        appScroll = false
+        send(.attach(paneId: paneId, includeHistory: true, styled: true, appScroll: true))
     }
 
     public func detach() {
+        appScroll = false
         attachedPaneId = nil
         lastAttachedPaneId = nil
         phase = .ready
@@ -226,6 +235,15 @@ public final class HostSession: ObservableObject {
 
     public func input(_ bytes: Data) {
         send(.input(bytes))
+    }
+
+    /// Wheel steps for the program in the attached pane (positive: older).
+    /// Only while the Mac says the program wants them; the Mac checks again
+    /// when they arrive.
+    public func scroll(lines: Int) {
+        guard attachedPaneId != nil, appScroll, lines != 0 else { return }
+        let bounded = max(-RemoteMessage.maxScrollLines, min(RemoteMessage.maxScrollLines, lines))
+        send(.scroll(lines: bounded))
     }
 
     /// Pastes an image (PNG or JPEG bytes) into the attached pane: the Mac
@@ -585,12 +603,15 @@ public final class HostSession: ObservableObject {
             send(.list)
         case .refused(let reason):
             handleRefusal(reason)
+        case .scrollMode(let app):
+            guard attachedPaneId != nil else { return }
+            appScroll = app
         case .resized:
             break // the view asked for it; nothing to surface
         case .historyPage(let before, let start, let text):
             guard attachedPaneId != nil else { return }
             onHistoryPage?(before, start, text)
-        case .list, .attach, .detach, .input, .resize, .newTab, .unlock, .historyRequest, .imageChunk:
+        case .list, .attach, .detach, .input, .resize, .newTab, .unlock, .historyRequest, .imageChunk, .scroll:
             break // client-only: we send these, we never receive them
         }
     }
