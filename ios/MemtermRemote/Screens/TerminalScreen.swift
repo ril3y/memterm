@@ -172,9 +172,17 @@ struct TerminalScreen: View {
     private func sendDraft() {
         // An empty line would send a bare Enter; the ⏎ key is there for that.
         guard session.phase == .attached(paneId: paneId), !draft.isEmpty else { return }
-        inputQueue.enqueue(TerminalComposer.chunks(for: draft), gap: TerminalComposer.enterDelay)
+        let line = draft
+        inputQueue.enqueue(TerminalComposer.chunks(for: line), gap: TerminalComposer.enterDelay)
         draft = ""
-        fieldFocused = true
+        // Cleared again once the field has finished its own end of editing:
+        // with a plain Return key the field commits its text back to the
+        // binding after onSubmit, which put the sent line back in the box.
+        // Only if it still holds that line, so nothing typed since is lost.
+        DispatchQueue.main.async {
+            if draft == line { draft = "" }
+            fieldFocused = true
+        }
         followRequest += 1
     }
 

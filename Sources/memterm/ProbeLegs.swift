@@ -905,6 +905,102 @@ extension MemtermAppDelegate {
                 }
             }))
 
+        // Founder 2026-12-30: Back/Forward (⌘[ / ⌘], the mouse's side
+        // buttons) retrace the tabs selected, skip closed ones, and cross
+        // workspaces.
+        probe.addStateful(ProbeStep(
+            name: "tab-history-back-forward",
+            assert: { [self] in
+                guard let host = keyHost() else { throw ProbeFailure("no key host") }
+                try ensureTabs(4, in: host, label: "tab-history-back-forward")
+                let previouslySelected = host.selectedTab
+                defer { if let previouslySelected { host.select(previouslySelected, revealing: false) } }
+                let (t0, t1, t2, t3) = (host.tabs[0], host.tabs[1], host.tabs[2], host.tabs[3])
+                for tab in [t0, t2, t1] { host.select(tab) }
+                tabHistoryBackAction(nil)
+                let backOne = host.selectedTab === t2
+                tabHistoryBackAction(nil)
+                let backTwo = host.selectedTab === t0
+                // AppKit numbers the side buttons 3 (back) and 4 (forward).
+                let sideButton = CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown, mouseCursorPosition: .zero,
+                                         mouseButton: CGMouseButton(rawValue: 4)!).flatMap(NSEvent.init(cgEvent:))
+                let numbered = sideButton?.buttonNumber == 4
+                let taken = handleTabHistoryMouse(button: 4, in: host.window)
+                let forwardByMouse = host.selectedTab === t2
+                let elsewhereIgnored = !handleTabHistoryMouse(button: 3, in: nil) && host.selectedTab === t2
+                let middleIgnored = !handleTabHistoryMouse(button: 2, in: host.window)
+                // A new selection drops the forward part; a closed tab is skipped.
+                host.select(t3)
+                let noForward = !navigateTabHistory(back: false) && host.selectedTab === t3
+                tabHistory.forget(t2.tabId)
+                tabHistoryBackAction(nil)
+                let skippedClosed = host.selectedTab === t0
+                print("UIPROBE-TAB-HISTORY back_one=\(backOne) back_two=\(backTwo) numbered=\(numbered) taken=\(taken) forward_mouse=\(forwardByMouse) elsewhere_ignored=\(elsewhereIgnored) middle_ignored=\(middleIgnored) no_forward=\(noForward) skipped_closed=\(skippedClosed)")
+                guard backOne, backTwo, numbered, taken, forwardByMouse, elsewhereIgnored, middleIgnored, noForward, skippedClosed else {
+                    throw ProbeFailure("Back/Forward did not retrace the selected tabs")
+                }
+            }))
+        var historyWorkspace: String?
+        var historyHome: (workspace: String, tab: TerminalWindowController)?
+        probe.addStateful(ProbeStep(
+            name: "tab-history-crosses-workspaces", timeout: 15,
+            action: { [self] in
+                guard let host = keyHost() else { return }
+                try? ensureTabs(2, in: host, label: "tab-history-crosses-workspaces")
+                guard let tab = host.selectedTab, let id = createWorkspace(named: "Tab History Probe") else { return }
+                historyHome = (activeWorkspaceId, tab)
+                historyWorkspace = id
+                switchToWorkspace(id)
+            },
+            condition: { [self] in
+                guard let id = historyWorkspace else { return false }
+                return activeWorkspaceId == id && keyHost()?.selectedTab?.workspaceId == id
+            },
+            assert: { [self] in
+                guard let id = historyWorkspace, let home = historyHome, let away = keyHost()?.selectedTab else {
+                    throw ProbeFailure("history workspace lost")
+                }
+                defer {
+                    if activeWorkspaceId != home.workspace { switchToWorkspace(home.workspace) }
+                    forgetWorkspace(id)
+                }
+                tabHistoryBackAction(nil)
+                let backHome = activeWorkspaceId == home.workspace && keyHost()?.selectedTab === home.tab
+                tabHistoryForwardAction(nil)
+                let forwardAway = activeWorkspaceId == id && keyHost()?.selectedTab === away
+                // Codex review: a plain switch between two live workspaces
+                // also reselects the outgoing set in its hidden holder; Back
+                // must still show the workspace just left.
+                switchToWorkspace(home.workspace)
+                tabHistoryBackAction(nil)
+                let manualBack = activeWorkspaceId == id && keyHost()?.selectedTab === away
+                tabHistoryForwardAction(nil)
+                let manualForward = activeWorkspaceId == home.workspace && keyHost()?.selectedTab === home.tab
+                // A tab restored into a hidden holder is not a visit.
+                let before = tabHistory
+                let holder = makeHost(frame: nil)
+                let hiddenTab = TerminalWindowController(app: self, workspaceId: id, initialCwd: NSTemporaryDirectory())
+                registerController(hiddenTab)
+                holder.attach(hiddenTab, select: true)
+                let hiddenUnchanged = tabHistory == before && holder.window?.isVisible != true
+                holder.close(tab: hiddenTab, userInitiated: false)
+                // A tab clicked at once after Back switched workspace
+                // (mid-crossfade) is selected: the fading snapshot never
+                // takes the click.
+                tabHistoryBackAction(nil)
+                tabHistoryForwardAction(nil)
+                var clickLanded = false
+                if let homeHost = home.tab.host, let other = homeHost.tabs.first(where: { $0 !== home.tab }) {
+                    homeHost.tabStrip.probeClickTab(other.tabId, modifiers: [])
+                    clickLanded = homeHost.selectedTab === other
+                    homeHost.select(home.tab, revealing: false)
+                }
+                print("UIPROBE-TAB-HISTORY-WORKSPACES back_home=\(backHome) forward_away=\(forwardAway) manual_back=\(manualBack) manual_forward=\(manualForward) hidden_unchanged=\(hiddenUnchanged) click_mid_fade=\(clickLanded)")
+                guard backHome, forwardAway, manualBack, manualForward, hiddenUnchanged, clickLanded else {
+                    throw ProbeFailure("Back/Forward across workspaces: back_home=\(backHome) forward_away=\(forwardAway) manual_back=\(manualBack) manual_forward=\(manualForward) hidden_unchanged=\(hiddenUnchanged) click_mid_fade=\(clickLanded)")
+                }
+            }))
+
         // ---------------------------------------------------------------
         // FR-67 Task 7: multi-select, the group menus, drags, Collapse All.
         // ---------------------------------------------------------------

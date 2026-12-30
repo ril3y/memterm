@@ -571,7 +571,10 @@ final class WindowHostController: NSWindowController, NSWindowDelegate {
         content.cacheDisplay(in: content.bounds, to: rep)
         let image = NSImage(size: content.bounds.size)
         image.addRepresentation(rep)
-        let overlay = NSImageView(frame: content.bounds)
+        // Only a picture of the old content: clicks go through to the new one
+        // (a tab clicked right after a switch, or after Back crossed
+        // workspaces, was swallowed for the fade's 0.16 s).
+        let overlay = ClickThroughImageView(frame: content.bounds)
         overlay.image = image
         overlay.imageScaling = .scaleAxesIndependently
         overlay.autoresizingMask = [.width, .height]
@@ -1049,4 +1052,9 @@ final class HostWindow: NSWindow {
         }
         super.sendEvent(event)
     }
+}
+
+/// An image that never takes a click (the workspace crossfade's snapshot).
+final class ClickThroughImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

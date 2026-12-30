@@ -54,6 +54,7 @@ extension MemtermAppDelegate {
         // In its own window: just bring that window forward.
         if let own = hosts.first(where: { $0.ownWindow && $0.workspaceId == id }) {
             own.focusWindow()
+            if !navigatingTabHistory, let shown = own.selectedTab { tabHistory.visit(shown.tabId) }
             return
         }
         guard id != activeWorkspaceId else {
@@ -129,6 +130,12 @@ extension MemtermAppDelegate {
         // (hidden), so its topology keeps being captured in scope.
         materializedWorkspaceIds.insert(id)
         activeWorkspaceId = id
+        // Back/Forward: the tab this switch shows is the visit, once (a new
+        // workspace's window is built hidden, so its own selection was not;
+        // the outgoing set's hidden reselection never is).
+        if !navigatingTabHistory, let shown = primaryHost(ofWorkspace: id)?.selectedTab {
+            tabHistory.visit(shown.tabId)
+        }
         workspaceMRU.removeAll { $0 == outgoingId }
         workspaceMRU.insert(outgoingId, at: 0)
         // Founder UX: switching to a workspace sees its output — the chip's

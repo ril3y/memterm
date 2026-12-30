@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import MemtermCore
 
 /// `memterm --hosts-lock <file> <command> [args…]`: one login at a time per
 /// host (Codex reviews 2026-12-07). A supervisor, not an exec:
@@ -15,7 +16,14 @@ import Foundation
 ///    anything fails first, or the supervisor dies, the child sees end of
 ///    file and exits without dialing.
 /// 4. It holds the lock until the child exits, reaps it, clears the record
-///    and exits with the child's status.
+///    and exits with the child's status — or, sooner, until the login is
+///    done (founder 2026-12-30): when `MEMTERM_HOSTS_LOCK_READY` names a
+///    file and the child writes there the generation socket it is logging
+///    in on (`<file without .lock>-<16 hex>`), the record is cleared and the
+///    lock released as soon as that socket accepts a connection (OpenSSH
+///    listens only after authenticating). A finished login then no longer
+///    blocks the next one for as long as its tab lives; the child is still
+///    reaped and its status returned.
 ///
 /// SIGINT, SIGQUIT and SIGPIPE are ignored here and restored to their
 /// defaults in the child. No signal is sent to any process here. Exits: 73 can't open the lock, 74
@@ -100,9 +108,61 @@ enum HostsLockCommand {
         let go = Array("go\n".utf8)
         _ = write(gate[1], go, go.count)
         close(gate[1])
-        let status = reap(child)
-        unlink(recordPath)
-        return status
+        let ready = ProcessInfo.processInfo.environment["MEMTERM_HOSTS_LOCK_READY"]
+        guard let ready, !ready.isEmpty, lockPath.hasSuffix(".lock") else {
+            let status = reap(child)
+            unlink(recordPath)
+            return status
+        }
+        let base = String(lockPath.dropLast(5))
+        while true {
+            var raw: Int32 = 0
+            let reaped = waitpid(child, &raw, WNOHANG)
+            if reaped == child {
+                unlink(recordPath)
+                return decode(raw)
+            }
+            if reaped == -1 {
+                if errno == EINTR { continue }
+                unlink(recordPath)
+                return 71
+            }
+            if let socket = readySocket(ready, base: base), socketAnswers(socket) {
+                // The record goes first, so a successor never sees it; then
+                // the lock. From here on the path may be a successor's.
+                unlink(recordPath)
+                _ = flock(fd, LOCK_UN)
+                return reap(child)
+            }
+            usleep(200_000)
+        }
+    }
+
+    /// The socket the child said it logs in on: exactly `<base>-<16 hex>`.
+    private static func readySocket(_ file: String, base: String) -> String? {
+        guard let text = try? String(contentsOfFile: file, encoding: .utf8), text.utf8.count <= 1024 else { return nil }
+        let path = text.trimmingCharacters(in: .newlines)
+        guard path.hasPrefix(base + "-") else { return nil }
+        let id = String(path.dropFirst(base.count + 1))
+        return HostConnection.isGenerationId(id) ? path : nil
+    }
+
+    /// Something listens there (a connect that succeeds; nothing is sent).
+    private static func socketAnswers(_ path: String) -> Bool {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { return false }
+        withUnsafeMutableBytes(of: &address.sun_path) { buffer in
+            for (i, byte) in bytes.enumerated() { buffer[i] = byte }
+        }
+        let length = socklen_t(MemoryLayout<sockaddr_un>.size)
+        return withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, length) == 0 }
+        }
     }
 
     typealias Identity = (pid: pid_t, start: Int64)
@@ -119,7 +179,11 @@ enum HostsLockCommand {
             if errno == EINTR { continue }
             return 71  // never zero by default
         }
-        return (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
+        return decode(status)
+    }
+
+    private static func decode(_ status: Int32) -> Int32 {
+        (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
     }
 
     private static func diagnose(_ message: String) {

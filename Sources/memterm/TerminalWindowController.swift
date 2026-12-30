@@ -777,6 +777,11 @@ final class TerminalWindowController: NSResponder, LocalProcessTerminalViewDeleg
     /// The host selected this tab (or its window became key): everything is
     /// seen, the mark clears.
     func noteSelected() {
+        // History records what the person is shown: a selection in a
+        // hidden window (a workspace swap reselecting the outgoing set, a
+        // restore into a hidden holder) is not a visit (Codex review
+        // 2026-12-30). Back/Forward moves without adding entries.
+        if !app.navigatingTabHistory, host?.window?.isVisible == true { app.tabHistory.visit(tabId) }
         activity.recordSelected()
         refreshActivityIndicator()
         app.agentStatus.tabLooked(self)

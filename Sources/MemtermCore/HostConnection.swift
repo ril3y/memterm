@@ -231,9 +231,22 @@ public struct HostConnection: Equatable, Sendable {
     /// `remoteCommand` (the session keeper's attach, HostHolder): what the
     /// pane runs on the host instead of a bare login shell, on a terminal
     /// (`-t`). The connection check never carries it.
+    /// Sessions a pane joins a login with at most (founder 2026-12-30: a
+    /// login refused every new tab and paste once it carried ten, OpenSSH's
+    /// default MaxSessions). Below that, two stay free for a paste or a
+    /// helper job; at it, the next tab opens another login.
+    public static let sessionsPerLogin = 8
+
+    /// Counts this Mac's ssh sessions on the socket in "$p": each tab's
+    /// ssh names it in an option (the master itself is renamed "ssh: …
+    /// [mux]"; control operations are not sessions).
+    public static let defaultSessionCounter =
+        #"ps -axww -o command= | awk -v k="ControlPath=$p" '($1 == "ssh" || $1 ~ /\/ssh$/) && index($0, " " k " ") && !index($0, " -O ") { n++ } END { print n+0 }'"#
+
     public func paneWrapperArguments(waitFirst: Bool, wakeDirectory: String,
                                      sshPath: String = "/usr/bin/ssh", lockCommand: [String],
-                                     remoteCommand: String? = nil) -> [String] {
+                                     remoteCommand: String? = nil,
+                                     sessionCounter: String = HostConnection.defaultSessionCounter) -> [String] {
         // The socket is chosen per attempt: "$p" is the generation in use.
         let ssh = ([sshPath] + base).map(Self.quote).joined(separator: " ") + #" -o "ControlPath=$p""#
         let dest = "-- " + Self.quote(destination)
@@ -243,40 +256,71 @@ public struct HostConnection: Equatable, Sendable {
         // path nothing has used); joining is always mux-only.
         let leader = "\(ssh) -o ControlMaster=yes -o ControlPersist=600 \(session)"
         let follower = "\(ssh) -o ControlMaster=no -o ProxyCommand=/usr/bin/false \(session)"
+        // A join whose own diagnostics go to a file ("$e"), shown afterwards:
+        // the server refusing a session is told apart from any other exit.
+        let loggedFollower = "\(ssh) -o ControlMaster=no -o ProxyCommand=/usr/bin/false -E \"$e\" \(session)"
+        // F: the generations that refused this pane a session (the server's
+        // own limit), space separated; none is joined again by this attempt. A login with
+        // `sessionsPerLogin` sessions has no room either (founder
+        // 2026-12-30: ten tabs filled OpenSSH's default MaxSessions).
+        // pick: the current generation if it answers with room, else any
+        // other answering one of this host with room (an earlier login can
+        // outlive a newer one); p and g name it. Nothing: back to current.
+        let choose = [
+            "used() { \(sessionCounter); }",
+            #"roomy() { case " $F " in *" $g "*) return 1;; esac; [ "$(used)" -lt \#(Self.sessionsPerLogin) ]; }"#,
+            #"pick() { curgen; if answers && roomy; then return 0; fi; for q in "$b"-????????????????; do [ -S "$q" ] || continue; g=${q#"$b-"}; isgen "$g" || continue; p=$q; if answers && roomy; then return 0; fi; done; curgen; return 1; }"#,
+        ].joined(separator: "; ")
         let electedBody = [
             // Nothing happens before the supervisor's "go" on descriptor 3
             // (sent only once this attempt is recorded); end of file: stop.
             #"IFS= read -r go <&3 && [ "$go" = go ] || exit 70; exec 3<&-"#,
             Self.generationShellFunctions(controlPath: controlPath),
             "answers() { [ -n \"$p\" ] && \(check); }",
-            // "join <id>": the exact generation that answered.
-            #"curgen; if answers; then echo "join $g" > "$M"; exit 0; fi"#,
+            choose,
+            // "join <id>": the exact generation that answered with room. One
+            // found while the current one is dead becomes current again (the
+            // sidebar reads the selector), here under the lock.
+            #"if pick; then pg=$g; pp=$p; curgen; if ! answers; then printf '%s\n' "$pg" > "$sel.$$" && mv -f "$sel.$$" "$sel" || rm -f "$sel.$$"; fi; echo "join $pg" > "$M"; exit 0; fi"#,
             #"if ! newgen; then echo fail > "$M"; exit 0; fi"#,
             // The supervisor (memterm --hosts-lock) holds the lock until this
-            // login exits; ssh needn't keep any descriptor.
+            // login is done: the socket named here accepts a connection, or
+            // ssh exits. ssh needn't keep any descriptor.
+            #"[ -n "$MEMTERM_HOSTS_LOCK_READY" ] && printf '%s\n' "$p" > "$MEMTERM_HOSTS_LOCK_READY""#,
             #"echo dial > "$M"; exec \#(leader)"#,
         ].joined(separator: "; ")
         let connect = #"'\r\n[memterm] Hosts tab for %s. Press Enter to connect, or close the tab.\r\n'"#
         let reconnect = #"'\r\n[memterm] Disconnected from %s. Press Enter to reconnect, or close the tab.\r\n'"#
+        let full = #"'\r\n[memterm] The %s login has no free session. Press Enter to open another login, or close the tab.\r\n'"#
         let script = [
             "d=\(Self.quote(wakeDirectory)); label=\(Self.quote(enrollment.label)); mode=leader",
             // Generations: the selector's one line is a 16-hex-digit id; the
             // socket is "$b-<id>". A new one is reserved (its path unused)
             // and published atomically, or the attempt is abandoned.
             Self.generationShellFunctions(controlPath: controlPath),
-            "lk=\"$b.lock\"; answers() { [ -n \"$p\" ] && \(check); }",
+            "lk=\"$b.lock\"; F=; nr=; full=; answers() { [ -n \"$p\" ] && \(check); }",
+            choose,
+            #"e=$(mktemp "${TMPDIR:-/tmp}/memterm-mux.XXXXXX" 2>/dev/null) || e=; trap '[ -n "$e" ] && rm -f "$e"' EXIT"#,
+            // Joins "$p". Only ssh's own words for a refused session mark the
+            // login full (added to F; nr: a refusal new to this attempt); any
+            // other exit is what it always was.
+            #"ride() { if [ -n "$e" ]; then : > "$e"; \#(loggedFollower); s=$?; [ -s "$e" ] && cat "$e" >&2; "#
+                + #"nr=; if [ "$s" -eq 255 ] && grep -q '^mux_client_request_session: session request failed: Session open refused' "$e"; then case " $F " in *" $g "*) ;; *) F="$F $g"; nr=1;; esac; fi; "#
+                + #"else \#(follower); s=$?; fi; }"#,
             // One login at a time per host, across every pane: `lockCommand`
             // (memterm --hosts-lock) supervises the elected attempt, holding a
-            // kernel flock until it exits and recording it so a successor
+            // kernel flock while it logs in and recording it so a successor
             // never dials beside a login whose supervisor died. The elected body
             // says what it did in a marker before any ssh runs: "join" (a
-            // generation answered), "fail" (couldn't publish one) or "dial".
+            // generation answered with room), "fail" (couldn't publish one)
+            // or "dial".
             "elect=\(Self.quote(electedBody))",
-            #"leaderturn() { w=; while :; do M="$b.elect.$$"; rm -f "$M"; "#
-                + #"M="$M" \#(lockCommand.map(Self.quote).joined(separator: " ")) "$lk" /bin/sh -c "$elect"; r=$?; m=; [ -f "$M" ] && m=$(cat "$M"); rm -f "$M"; "#
-                // 75: another login holds the lock; 76: an earlier login is
-                // still running without its supervisor. Either way: wait or join.
-                + #"if [ -z "$m" ] && { [ "$r" -eq 75 ] || [ "$r" -eq 76 ]; }; then curgen; if answers; then m="join $g"; else "#
+            #"leaderturn() { w=; while :; do M="$b.elect.$$"; rm -f "$M" "$M.r"; "#
+                + #"M="$M" F="$F" MEMTERM_HOSTS_LOCK_READY="$M.r" \#(lockCommand.map(Self.quote).joined(separator: " ")) "$lk" /bin/sh -c "$elect"; r=$?; m=; [ -f "$M" ] && m=$(cat "$M"); rm -f "$M" "$M.r"; "#
+                // 75: another login is in progress; 76: an earlier login is
+                // still running without its supervisor. Either way: wait, or
+                // join a generation with room.
+                + #"if [ -z "$m" ] && { [ "$r" -eq 75 ] || [ "$r" -eq 76 ]; }; then if pick; then m="join $g"; else "#
                 // While waiting (HostLoginWait): mark this pane blocked, show
                 // the line memterm writes about who holds the login (control
                 // bytes dropped), turn Enter into a "goto" request for
@@ -289,7 +333,7 @@ public struct HostConnection: Equatable, Sendable {
                 + #"[ -n "$w" ] && rm -f "$d/blocked" "$d/holder" "$d/goto"; w=; "#
                 // Join exactly the generation that answered (re-derived from
                 // its id, never whatever the caller had in p).
-                + #"case "$m" in "join "*) g=${m#join }; if isgen "$g"; then p="$b-$g"; \#(follower); s=$?; else s=255; fi;; fail) s=255;; dial) s=$r;; "#
+                + #"case "$m" in "join "*) g=${m#join }; if isgen "$g"; then p="$b-$g"; ride; else s=255; fi;; fail) s=255;; dial) s=$r;; "#
                 + #"*) printf '\r\n[memterm] Could not take the login lock for %s.\r\n' "$label"; s=255;; esac; return; done; }"#,
             #"waitturn() { rm -f "$d"/wake.* 2>/dev/null; a=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n'); "#
                 + #"printf '%s\n' "$a" > "$d/.attempt" && mv -f "$d/.attempt" "$d/attempt"; printf "$1" "$label"; mode=; "#
@@ -301,16 +345,22 @@ public struct HostConnection: Equatable, Sendable {
                 + #"t=$SECONDS; read -t 1 _; s=$?; if [ $s -eq 0 ]; then mode=leader; elif [ "$SECONDS" -eq "$t" ]; then rm -f "$d/attempt"; exit 0; fi; done; "#
                 + #"rm -f "$d/attempt"; }"#,
             waitFirst ? "waitturn \(connect)" : ":",
-            // A leader joins the current generation if its master still
-            // answers (a new tab never forces a second login), otherwise
-            // starts a new one. A follower only ever joins the current one.
-            // A follower joins the current generation (none: back to waiting).
-            // A leader takes the lock: if a generation answers by then it
-            // joins it; otherwise it makes a new one and logs in (a failed
-            // publication abandons the attempt).
-            "while :; do if [ \"$mode\" = follower ]; then curgen; if [ -n \"$p\" ]; then \(follower); s=$?; else s=255; fi; "
+            // A follower (a wake from Connect) only ever joins: a generation
+            // with room, else the current one; a full login is said and
+            // waited on, never dialed past (no login prompt in a tab nobody
+            // is looking at). A leader takes the lock: a generation with room
+            // by then is joined, otherwise it makes a new one and logs in (a
+            // failed publication abandons the attempt).
+            "while :; do if [ \"$mode\" = follower ]; then if pick; then ride; else curgen; if answers; then full=1; s=255; elif [ -n \"$p\" ]; then ride; else s=255; fi; fi; "
                 + "else leaderturn; fi; "
-                + "[ \"$s\" -ne 255 ] && exit \"$s\"; waitturn \(reconnect); done",
+                + "[ \"$s\" -ne 255 ] && exit \"$s\"; "
+                // The server newly refused this tab a session: a leader goes
+                // straight on (another login with room, else a new one), not
+                // to a reconnect prompt that would rejoin the full one. A
+                // failed login or any other exit stops there; a follower
+                // says the login is full and waits.
+                + #"if [ -n "$nr" ]; then nr=; if [ "$mode" != follower ]; then printf '\r\n[memterm] The %s login has no free session (the server limit); trying another...\r\n' "$label"; continue; fi; full=1; fi; "#
+                + #"if [ -n "$full" ]; then full=; waitturn \#(full); else waitturn \#(reconnect); fi; F=; done"#,
         ].joined(separator: "; ")
         return ["-c", script]
     }
@@ -372,6 +422,34 @@ public struct HostConnection: Equatable, Sendable {
         common(generation) + ["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false",
                   "-T", "--", destination,
                   Self.uploadCommand(storeRoot: enrollment.storeRoot, fileName: fileName, size: size)]
+    }
+
+    /// ssh's own diagnostic, at the start of a line, when the master is up
+    /// but the server will not open another session on it (its MaxSessions):
+    /// "mux_client_request_session: session request failed: Session open
+    /// refused by peer".
+    public static func refusedForLackOfSession(stderr: Data) -> Bool {
+        String(decoding: stderr.prefix(16 * 1024), as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .contains { $0.hasPrefix("mux_client_request_session: session request failed: Session open refused") }
+    }
+
+    /// Why an upload's ssh did not deliver (nil: it ran; read its reply).
+    public enum UploadExit: Equatable, Sendable { case disconnected, noFreeSession, changed }
+
+    /// In this order (Codex review 2026-12-30): a deadline, then the
+    /// server's refusal (ssh may stop reading the file before it says so,
+    /// so it must win over "input not written"), then a source that
+    /// changed, then any other failure to deliver.
+    public static func uploadExit(timedOut: Bool, status: Int32?, stderr: Data, shortRead: Bool,
+                                  inputWritten: Bool) -> UploadExit? {
+        if timedOut { return .disconnected }
+        if status == 255, refusedForLackOfSession(stderr: stderr) { return .noFreeSession }
+        if shortRead { return .changed }
+        if !inputWritten { return .disconnected }
+        // 255 is ssh's own failure: no shared connection to ride.
+        if status == 255 { return .disconnected }
+        return nil
     }
 
     /// The upload's reply: exactly one absolute, control-free path and its

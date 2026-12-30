@@ -57,6 +57,10 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     // -- Workspaces (Group G) --
     /// The workspace whose tabs the user is working in right now.
     var activeWorkspaceId = StateStore.defaultWorkspaceId
+    /// Back/Forward through selected tabs (TabHistoryNavigation.swift).
+    var tabHistory = TabHistory()
+    var navigatingTabHistory = false
+    var tabHistoryMouseMonitor: Any?
     /// Workspaces with windows on screen this session; scopes topology saves
     /// so switched-away / parked workspaces' journal rows are never erased.
     var materializedWorkspaceIds: Set<String> = []
@@ -241,6 +245,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Before any pane exists, so every key press is counted (Restore All).
         installHumanInputMonitor()
+        installTabHistoryMouseMonitor()
         NSApp.mainMenu = buildMainMenu(for: self)
         // Hosts sidebar: a host's connection state redraws the bar.
         HostConnectCoordinator.shared.onChange = { [weak self] in self?.refreshWorkspaceChips() }
@@ -718,6 +723,7 @@ final class MemtermAppDelegate: NSObject, NSApplicationDelegate {
 
     func controllerClosed(_ controller: TerminalWindowController) {
         controllers.removeAll { $0 === controller }
+        tabHistory.forget(controller.tabId)
         // Remote attach (final-review Important 1): a whole-tab/window close
         // exits here without ever touching refreshWorkspaceChips(), so a
         // remote viewer's tree goes stale and pruneClosedPanes() never runs.

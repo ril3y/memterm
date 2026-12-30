@@ -663,7 +663,7 @@ class PaneView: LocalProcessTerminalView {
     }
 
     enum UploadFailure: Error {
-        case notAFile, empty, tooLarge, unreadable, changed, disconnected, refused
+        case notAFile, empty, tooLarge, unreadable, changed, disconnected, refused, noFreeSession
         var text: String {
             switch self {
             case .notAFile: return "not a regular file"
@@ -673,6 +673,10 @@ class PaneView: LocalProcessTerminalView {
             case .changed: return "changed while it was being copied"
             case .disconnected: return "not connected (log in to the host in this tab first)"
             case .refused: return "the host refused it"
+            case .noFreeSession:
+                return "this tab's login to the host has no free session (the server's MaxSessions limit, 10 unless set). "
+                    + "Open a new tab on the host and paste there (it opens another login if this one is full), "
+                    + "or raise MaxSessions in the host's sshd_config"
             }
         }
     }
@@ -712,11 +716,13 @@ class PaneView: LocalProcessTerminalView {
                                          input: .chunks({ try reader.next() }), deadline: 60, outputLimit: 4096)
         // A timeout returns at once; a reader still stuck (a stalled mount)
         // closes its descriptor whenever its thread lets go of it.
-        if outcome.timedOut { return .failure(.disconnected) }
-        if reader.shortRead { return .failure(.changed) }
-        if !outcome.inputWritten { return .failure(.disconnected) }
-        // 255 is ssh's own failure: here, no shared connection to ride.
-        if outcome.status == 255 { return .failure(.disconnected) }
+        switch HostConnection.uploadExit(timedOut: outcome.timedOut, status: outcome.status, stderr: outcome.stderr,
+                                         shortRead: reader.shortRead, inputWritten: outcome.inputWritten) {
+        case .disconnected: return .failure(.disconnected)
+        case .noFreeSession: return .failure(.noFreeSession)
+        case .changed: return .failure(.changed)
+        case nil: break
+        }
         guard outcome.succeeded,
               let path = HostConnection.parseUploadReply(outcome.stdout, expectedName: name) else { return .failure(.refused) }
         return .success(path)

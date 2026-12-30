@@ -209,6 +209,10 @@ func buildMainMenu(for app: MemtermAppDelegate) -> NSMenu {
     add("Show Next Tab", to: windowMenu,
         #selector(MemtermAppDelegate.selectNextTabAction(_:)), "]",
         modifiers: [.command, .shift], target: app)
+    // Founder 2026-12-30: the tabs selected before and after, like a
+    // browser (the mouse's side buttons do the same).
+    add("Back", to: windowMenu, #selector(MemtermAppDelegate.tabHistoryBackAction(_:)), "[", target: app)
+    add("Forward", to: windowMenu, #selector(MemtermAppDelegate.tabHistoryForwardAction(_:)), "]", target: app)
     let prevTabAlias = NSMenuItem(title: "Show Previous Tab",
                                   action: #selector(MemtermAppDelegate.selectPreviousTabAction(_:)),
                                   keyEquivalent: "\t")

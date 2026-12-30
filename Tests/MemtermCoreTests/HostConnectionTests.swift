@@ -154,6 +154,37 @@ final class HostConnectionTests: XCTestCase {
                        "sh -c '" + script.replacingOccurrences(of: "'", with: #"'\''"#) + "'")
     }
 
+    /// A paste on a full login says so (founder 2026-12-30), not "not connected".
+    func testAFullLoginIsToldApartFromADroppedOne() {
+        XCTAssertTrue(HostConnection.refusedForLackOfSession(stderr: Data(
+            "mux_client_request_session: session request failed: Session open refused by peer\r\nConnection closed by UNKNOWN port 65535\r\n".utf8)))
+        XCTAssertFalse(HostConnection.refusedForLackOfSession(stderr: Data("Control socket connect(/x): No such file or directory\n".utf8)))
+        XCTAssertFalse(HostConnection.refusedForLackOfSession(stderr: Data()))
+        XCTAssertFalse(HostConnection.refusedForLackOfSession(stderr: Data("remote: Session open refused\n".utf8)),
+                       "only ssh's own diagnostic, at the start of a line")
+        XCTAssertTrue(HostConnection.refusedForLackOfSession(stderr: Data(
+            "Warning: x\r\nmux_client_request_session: session request failed: Session open refused by peer\r\n".utf8)),
+                      "after a CRLF line too")
+    }
+
+    /// Codex review 2026-12-30: ssh can stop reading a large file before it
+    /// reports the refusal, so the refusal is recognised before "input not
+    /// written"; a deadline still wins.
+    func testARefusedUploadIsReportedAsFullWhateverWasWritten() {
+        let refused = Data("mux_client_request_session: session request failed: Session open refused by peer\n".utf8)
+        for written in [true, false] {
+            XCTAssertEqual(HostConnection.uploadExit(timedOut: false, status: 255, stderr: refused, shortRead: false,
+                                                     inputWritten: written), .noFreeSession)
+        }
+        XCTAssertEqual(HostConnection.uploadExit(timedOut: true, status: nil, stderr: refused, shortRead: false,
+                                                 inputWritten: false), .disconnected)
+        XCTAssertEqual(HostConnection.uploadExit(timedOut: false, status: 255, stderr: Data(), shortRead: false,
+                                                 inputWritten: true), .disconnected)
+        XCTAssertEqual(HostConnection.uploadExit(timedOut: false, status: 0, stderr: Data(), shortRead: true,
+                                                 inputWritten: true), .changed)
+        XCTAssertNil(HostConnection.uploadExit(timedOut: false, status: 0, stderr: Data(), shortRead: false, inputWritten: true))
+    }
+
     func testTheReplyMustNameTheRequestedFile() {
         XCTAssertEqual(HostConnection.parseUploadReply(Data("/h/.memterm/pasted/a.png\n".utf8), expectedName: "a.png"),
                        "/h/.memterm/pasted/a.png")
@@ -174,9 +205,10 @@ final class HostConnectionTests: XCTestCase {
     /// `drive` runs while it waits (e.g. dropping a wake file); `input` is
     /// what arrives on its stdin (EOF after it).
     private func runWrapper(waitFirst: Bool, sshExits: [Int32], input: String, holdInput: Double = 0,
-                            remoteCommand: String? = nil,
+                            remoteCommand: String? = nil, dialSeconds: Int = 0,
                             drive: ((URL) throws -> Void)? = nil) throws -> (output: String, status: Int32, log: String, paths: [String]) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-wrap-\(UUID().uuidString)")
+        // Short, so a real unix socket fits there (104 bytes).
+        let dir = URL(fileURLWithPath: "/tmp").appendingPathComponent("mtw-\(UUID().uuidString.prefix(8))")
         let wake = dir.appendingPathComponent("wake")
         try FileManager.default.createDirectory(at: wake, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -186,13 +218,19 @@ final class HostConnectionTests: XCTestCase {
         let codes = sshExits.map(String.init).joined(separator: " ")
         try """
         #!/bin/sh
-        case "$*" in *"-O check"*) [ -f '\(dir.path)/master' ] && exit 0; exit 1;; esac
+        cp=; elog=; prev=; for a in "$@"; do case "$a" in ControlPath=*) cp=${a#ControlPath=};; esac; [ "$prev" = "-E" ] && elog=$a; prev=$a; done
+        # "answers": only the sockets it lists answer; else "master": every one.
+        case "$*" in *"-O check"*) if [ -f '\(dir.path)/answers' ]; then grep -qxF "$cp" '\(dir.path)/answers' && exit 0; exit 1; fi; [ -f '\(dir.path)/master' ] && exit 0; exit 1;; esac
         n=$(cat '\(counter)' 2>/dev/null || echo 0); echo $((n + 1)) > '\(counter)'
         case "$*" in *ControlMaster=yes*) mkdir '\(dir.path)/dialing' 2>/dev/null || echo OVERLAP >> '\(log)'; sleep ${DIAL_SECONDS:-0}; rmdir '\(dir.path)/dialing';; esac
         for a in "$@"; do case "$a" in ControlPath=*) echo "${a#ControlPath=}" >> '\(log).paths';; esac; done
         seen=; tty=; for a in "$@"; do if [ -n "$seen" ]; then printf '%s\\n' "$a" >> '\(log).args'; fi; [ "$a" = "--" ] && seen=1; [ "$a" = "-t" ] && [ -z "$seen" ] && tty=1; done; [ -n "$tty" ] && echo TTY >> '\(log).args'
-        case "$*" in *ControlMaster=no*) echo follower >> '\(log)';; *) echo leader >> '\(log)';; esac
-        set -- \(codes); shift $n; echo "ssh-ran"; exit ${1:-0}
+        case "$*" in *ControlMaster=no*) echo follower >> '\(log)'; [ -f '\(dir.path)/dropmaster' ] && rm -f '\(dir.path)/master';; *) echo leader >> '\(log)';; esac
+        j=; case "$*" in *ControlMaster=no*) j=1;; esac
+        set -- \(codes); shift $n; echo "ssh-ran"
+        # "refuse": a join that fails says what ssh says on a full login.
+        if [ -n "$j" ] && [ "${1:-0}" = 255 ] && [ -f '\(dir.path)/refuse' ] && [ -n "$elog" ]; then echo 'mux_client_request_session: session request failed: Session open refused by peer' >> "$elog"; fi
+        exit ${1:-0}
         """.write(toFile: fake, atomically: true, encoding: .utf8)
         chmod(fake, 0o755)
         let connection = HostConnection(enrollment: row(), controlPath: dir.appendingPathComponent("sock").path)
@@ -200,7 +238,12 @@ final class HostConnectionTests: XCTestCase {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = connection.paneWrapperArguments(waitFirst: waitFirst, wakeDirectory: wake.path, sshPath: fake,
-                                                            lockCommand: Self.lockCommand, remoteCommand: remoteCommand)
+                                                            lockCommand: Self.lockCommand, remoteCommand: remoteCommand,
+                                                            // The sessions on any login: the file "used" (none without it).
+                                                            sessionCounter: "cat '\(dir.path)/used' 2>/dev/null || echo 0")
+        var environment = ProcessInfo.processInfo.environment
+        environment["DIAL_SECONDS"] = String(dialSeconds)
+        process.environment = environment
         let stdin = Pipe(), stdout = Pipe()
         process.standardInput = stdin
         process.standardOutput = stdout
@@ -210,6 +253,7 @@ final class HostConnectionTests: XCTestCase {
         if holdInput > 0 { Thread.sleep(forTimeInterval: holdInput) }
         try stdin.fileHandleForWriting.close()
         process.waitUntilExit()
+        lastSelector = (try? String(contentsOfFile: connection.selectorPath, encoding: .utf8)) ?? ""
         let ran = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
         let paths = ((try? String(contentsOfFile: log + ".paths", encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
         lastArgs = (try? String(contentsOfFile: log + ".args", encoding: .utf8)) ?? ""
@@ -217,6 +261,8 @@ final class HostConnectionTests: XCTestCase {
     }
 
     private var lastConnection: HostConnection?
+    /// The selector file as the last run left it.
+    private var lastSelector = ""
     /// What the last run's ssh got after `--` (one per line), then "TTY" if
     /// it was asked for a terminal.
     private var lastArgs = ""
@@ -240,6 +286,176 @@ final class HostConnectionTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.05)
         }
         throw NSError(domain: "no attempt", code: 1)
+    }
+
+    /// Sets up a live login `0a1b2c3d4e5f6a7b` carrying `used` sessions.
+    private func liveLogin(_ wake: URL, used: Int) throws {
+        let dir = wake.deletingLastPathComponent()
+        try "0a1b2c3d4e5f6a7b\n".write(toFile: dir.appendingPathComponent("sock").path + ".sel", atomically: true, encoding: .utf8)
+        try "".write(to: dir.appendingPathComponent("master"), atomically: true, encoding: .utf8)
+        try "\(used)\n".write(to: dir.appendingPathComponent("used"), atomically: true, encoding: .utf8)
+    }
+
+    /// Founder 2026-12-30: a login with ten sessions (OpenSSH's default
+    /// MaxSessions) refused every new tab. At `sessionsPerLogin` a new tab
+    /// opens another login, which becomes the current one.
+    func testANewTabOnAFullLoginOpensAnotherOne() throws {
+        let full = try runWrapper(waitFirst: false, sshExits: [0], input: "") { wake in
+            try self.liveLogin(wake, used: HostConnection.sessionsPerLogin)
+        }
+        XCTAssertEqual(full.log, "leader\n", "a login of its own, not a join of the full one")
+        XCTAssertEqual(full.paths.count, 1)
+        XCTAssertFalse(full.paths.first?.hasSuffix("-0a1b2c3d4e5f6a7b") ?? true)
+        XCTAssertEqual(lastSelector, String(full.paths.first?.suffix(16) ?? "") + "\n", "the new login is the current one")
+        let roomy = try runWrapper(waitFirst: false, sshExits: [0], input: "") { wake in
+            try self.liveLogin(wake, used: HostConnection.sessionsPerLogin - 1)
+        }
+        XCTAssertEqual(roomy.log, "follower\n", "below the limit it joins")
+    }
+
+    /// Only ssh's own words for a refused session mean "full": the tab then
+    /// opens another login at once instead of a prompt that would rejoin it.
+    func testARefusedSessionOpensAnotherLoginAtOnce() throws {
+        let run = try runWrapper(waitFirst: false, sshExits: [255, 0], input: "") { wake in
+            try self.liveLogin(wake, used: 0)
+            FileManager.default.createFile(atPath: wake.deletingLastPathComponent().appendingPathComponent("refuse").path, contents: Data())
+        }
+        XCTAssertEqual(run.log, "follower\nleader\n")
+        XCTAssertTrue(run.output.contains("has no free session"), run.output)
+        XCTAssertFalse(run.output.contains("Press Enter to reconnect"), run.output)
+        XCTAssertEqual(run.paths.count, 2)
+        XCTAssertNotEqual(run.paths.first, run.paths.last, "a new login, not the full one again")
+    }
+
+    /// Codex review 2026-12-30: a quick 255 from a live login is not proof of
+    /// a full one (the host may have ended the session itself).
+    func testAnyOtherFailedJoinOnALiveLoginJustWaits() throws {
+        let run = try runWrapper(waitFirst: false, sshExits: [255], input: "") { wake in
+            try self.liveLogin(wake, used: 0)
+        }
+        XCTAssertEqual(run.log, "follower\n", "no login started")
+        XCTAssertTrue(run.output.contains("Disconnected from nas"), run.output)
+    }
+
+    /// A wake from Connect only ever joins: on a full login it says so and
+    /// waits for Enter in that tab, never putting a login prompt there.
+    func testAFollowerNeverLogsInPastAFullLogin() throws {
+        let full = try runWrapper(waitFirst: true, sshExits: [0], input: "", holdInput: 2.5) { wake in
+            try self.liveLogin(wake, used: HostConnection.sessionsPerLogin)
+            XCTAssertTrue(HostConnection.requestWake(directory: wake.path, attempt: try self.waitingAttempt(wake), mode: .follower))
+        }
+        XCTAssertEqual(full.log, "", "neither a join of the full login nor a login of its own")
+        XCTAssertTrue(full.output.contains("has no free session. Press Enter to open another login"), full.output)
+        let refused = try runWrapper(waitFirst: true, sshExits: [255, 0], input: "", holdInput: 2.5) { wake in
+            try self.liveLogin(wake, used: 0)
+            FileManager.default.createFile(atPath: wake.deletingLastPathComponent().appendingPathComponent("refuse").path, contents: Data())
+            XCTAssertTrue(HostConnection.requestWake(directory: wake.path, attempt: try self.waitingAttempt(wake), mode: .follower))
+        }
+        XCTAssertEqual(refused.log, "follower\n", "refused, and no login after it")
+        XCTAssertTrue(refused.output.contains("has no free session. Press Enter"), refused.output)
+    }
+
+    /// Codex review 2026-12-30: a newer login can end while an older one
+    /// lives on; a new tab joins the older one (with room) instead of
+    /// waiting on the dead one or dialing a third.
+    func testAnEarlierLoginWithRoomIsJoinedWhenTheCurrentOneIsGone() throws {
+        var older = ""
+        let run = try runWrapper(waitFirst: false, sshExits: [0], input: "") { wake in
+            let dir = wake.deletingLastPathComponent()
+            let sock = dir.appendingPathComponent("sock").path
+            try "0a1b2c3d4e5f6a7b\n".write(toFile: sock + ".sel", atomically: true, encoding: .utf8)   // gone
+            older = sock + "-1111222233334444"
+            try Self.makeSocket(older)
+            try (older + "\n").write(to: dir.appendingPathComponent("answers"), atomically: true, encoding: .utf8)
+        }
+        XCTAssertEqual(run.log, "follower\n")
+        XCTAssertEqual(run.paths, [older])
+    }
+
+    /// Codex review 2026-12-30: two live logins that both refuse (a server
+    /// limit below ours) are each tried once, then a new login is opened;
+    /// no ping-pong between them.
+    func testEveryRefusingLoginIsTriedOnceThenANewOneOpens() throws {
+        var logins: [String] = []
+        let run = try runWrapper(waitFirst: false, sshExits: [255, 255, 0], input: "") { wake in
+            let dir = wake.deletingLastPathComponent()
+            let sock = dir.appendingPathComponent("sock").path
+            logins = [sock + "-aaaaaaaaaaaaaaaa", sock + "-bbbbbbbbbbbbbbbb"]
+            for login in logins { try Self.makeSocket(login) }
+            try "bbbbbbbbbbbbbbbb\n".write(toFile: sock + ".sel", atomically: true, encoding: .utf8)
+            try (logins.joined(separator: "\n") + "\n").write(to: dir.appendingPathComponent("answers"), atomically: true, encoding: .utf8)
+            FileManager.default.createFile(atPath: dir.appendingPathComponent("refuse").path, contents: Data())
+        }
+        XCTAssertEqual(run.log, "follower\nfollower\nleader\n", run.output)
+        XCTAssertEqual(Set(run.paths.prefix(2)), Set(logins), "each refusing login once")
+        XCTAssertFalse(logins.contains(run.paths.last ?? ""), "then a login of its own")
+    }
+
+    /// A login found while the current one is dead becomes current again.
+    func testARecoveredLoginIsMadeCurrent() throws {
+        _ = try runWrapper(waitFirst: false, sshExits: [0], input: "") { wake in
+            let dir = wake.deletingLastPathComponent()
+            let sock = dir.appendingPathComponent("sock").path
+            try "0a1b2c3d4e5f6a7b\n".write(toFile: sock + ".sel", atomically: true, encoding: .utf8)
+            try Self.makeSocket(sock + "-1111222233334444")
+            try (sock + "-1111222233334444\n").write(to: dir.appendingPathComponent("answers"), atomically: true, encoding: .utf8)
+        }
+        XCTAssertEqual(lastSelector, "1111222233334444\n")
+    }
+
+    /// A bound (not listening) unix socket file at `path`.
+    static func makeSocket(_ path: String) throws {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        defer { close(fd) }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        withUnsafeMutableBytes(of: &address.sun_path) { buffer in for (i, b) in bytes.enumerated() { buffer[i] = b } }
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        guard bound == 0 else { throw NSError(domain: "bind \(path)", code: Int(errno)) }
+    }
+
+    /// The login lock is held while a login is in progress, not for its
+    /// tab's whole life: once the socket the login named accepts a
+    /// connection the next login may start, and the supervisor still
+    /// returns the login's own status.
+    func testTheLoginLockIsReleasedOnceTheLoginAnswers() throws {
+        let dir = URL(fileURLWithPath: "/tmp").appendingPathComponent("mtl-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let lock = dir.appendingPathComponent("L.lock").path
+        let socketPath = dir.appendingPathComponent("L-0123456789abcdef").path
+        let ready = dir.appendingPathComponent("ready").path
+        func lockFree() throws -> Bool {
+            let probe = Process()
+            probe.executableURL = URL(fileURLWithPath: Self.memtermBinary)
+            probe.arguments = ["--hosts-lock", lock, "/usr/bin/true"]
+            probe.environment = [:]
+            try probe.run()
+            probe.waitUntilExit()
+            return probe.terminationStatus == 0
+        }
+        // The "login": names its socket, starts listening after a moment, lives on.
+        let login = Process()
+        login.executableURL = URL(fileURLWithPath: Self.memtermBinary)
+        login.arguments = ["--hosts-lock", lock, "/bin/sh", "-c",
+                           "read go <&3; printf '%s\\n' '\(socketPath)' > \"$MEMTERM_HOSTS_LOCK_READY\"; sleep 1; /usr/bin/nc -lU '\(socketPath)' & sleep 4; kill $! 2>/dev/null; exit 7"]
+        login.environment = ["MEMTERM_HOSTS_LOCK_READY": ready]
+        try login.run()
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertFalse(try lockFree(), "still logging in: the lock is held")
+        var freed = false
+        for _ in 0..<30 where !freed {
+            Thread.sleep(forTimeInterval: 0.1)
+            freed = try lockFree()
+        }
+        XCTAssertTrue(freed, "released once the socket answered")
+        XCTAssertTrue(login.isRunning, "while the login itself goes on")
+        login.waitUntilExit()
+        XCTAssertEqual(login.terminationStatus, 7, "the login's own status")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lock + ".attempt"), "its record is gone")
     }
 
     func testADroppedLinkWaitsForEnterAndAPlainExitEnds() throws {
@@ -437,6 +653,7 @@ final class HostConnectionTests: XCTestCase {
             try "0a1b2c3d4e5f6a7b\n".write(toFile: root.appendingPathComponent("sock").path + ".sel",
                                              atomically: true, encoding: .utf8)
             FileManager.default.createFile(atPath: root.appendingPathComponent("master").path, contents: Data())
+            FileManager.default.createFile(atPath: root.appendingPathComponent("dropmaster").path, contents: Data())
         }
         XCTAssertEqual(run.log, "follower\n", "joined the answering generation; no login started")
         XCTAssertEqual(run.paths.count, 1)
