@@ -203,6 +203,12 @@ struct TerminalViewHost: UIViewRepresentable {
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
 
         private var palette = [UIColor](repeating: .label, count: 256)
+        /// ANSI 0–15 for a light background.
+        static let lightBasic: [UIColor] = [
+            0x000000, 0xB3261E, 0x1E7A1E, 0x7A5C00, 0x1F4FC2, 0x9B2C9B, 0x0B6E78, 0x4A4A4A,
+            0x6E6E6E, 0xD0342C, 0x2A8F2A, 0x8F6B00, 0x2F62E0, 0xB03AB0, 0x0E7F8A, 0x1C1C1C,
+        ].map { UIColor(red: CGFloat(($0 >> 16) & 255) / 255, green: CGFloat(($0 >> 8) & 255) / 255,
+                        blue: CGFloat($0 & 255) / 255, alpha: 1) }
         private var readingPalette = false
         private var rows: [(line: BufferLine, generation: UInt64, wrapped: Bool, end: Int)] = []
         private var reset = true
@@ -216,8 +222,17 @@ struct TerminalViewHost: UIViewRepresentable {
             let fields = reply.split(separator: ";")
             guard fields.count == 3, let index = Int(fields[1]), palette.indices.contains(index),
                   let color = SwiftTerm.Color.parse(String(fields[2].prefix(while: { $0.isHexDigit || "rgb:/".contains($0) }))) else { return }
-            palette[index] = UIColor(red: CGFloat(color.red) / 65535, green: CGFloat(color.green) / 65535,
-                                     blue: CGFloat(color.blue) / 65535, alpha: 1)
+            let dark = UIColor(red: CGFloat(color.red) / 65535, green: CGFloat(color.green) / 65535,
+                               blue: CGFloat(color.blue) / 65535, alpha: 1)
+            // The 16 basic colors come from the Mac's (dark) theme; on a light
+            // background use darker versions so white, yellow and cyan text
+            // stay readable. Other colors are left as the program chose them.
+            if index < Self.lightBasic.count {
+                let light = Self.lightBasic[index]
+                palette[index] = UIColor { $0.userInterfaceStyle == .light ? light : dark }
+            } else {
+                palette[index] = dark
+            }
         }
         func isProcessTrusted(source: Terminal) -> Bool { false }
 

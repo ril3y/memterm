@@ -93,8 +93,10 @@ final class PhoneReaderTests: XCTestCase {
         reader.replace(cols: 80, rows: 24, bytes: Data("\u{1b}[38;2;255;0;0mHello\u{1b}[0m!".utf8),
                        history: nil, baseColors: palette)
         reader.render()
-        func assertColor(_ key: NSAttributedString.Key, at index: Int, rgb: [CGFloat], line: UInt = #line) throws {
+        func assertColor(_ key: NSAttributedString.Key, at index: Int, rgb: [CGFloat],
+                         style: UIUserInterfaceStyle = .dark, line: UInt = #line) throws {
             let value = try XCTUnwrap(view.textStorage.attribute(key, at: index, effectiveRange: nil) as? UIColor)
+                .resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
             var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, alpha: CGFloat = 0
             XCTAssertTrue(value.getRed(&r, green: &g, blue: &b, alpha: &alpha), line: line)
             for (actual, expected) in zip([r, g, b], rgb) {
@@ -106,6 +108,9 @@ final class PhoneReaderTests: XCTestCase {
         reader.render()
         XCTAssertEqual(view.text, "Hello!")
         try assertColor(.foregroundColor, at: 0, rgb: [0, 1, 0])
+        // Light appearance: the basic colors switch to darker, readable ones.
+        try assertColor(.foregroundColor, at: 0, rgb: [0x1E / 255, 0x7A / 255, 0x1E / 255], style: .light)
+        try assertColor(.backgroundColor, at: 0, rgb: [0, 0, 1], style: .light)
         try assertColor(.backgroundColor, at: 0, rgb: [0, 0, 1])
         XCTAssertNil(view.textStorage.attribute(.backgroundColor, at: 5, effectiveRange: nil))
         XCTAssertEqual(view.textStorage.attribute(.foregroundColor, at: 5, effectiveRange: nil) as? UIColor, .label)

@@ -60,6 +60,7 @@ struct MacsView: View {
             }
             .navigationTitle("Macs")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) { AppearanceMenu() }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         isPresentingPair = true
@@ -139,5 +140,52 @@ private struct MacSessionHost: View {
             }
         }
         .onAppear { model.startSession(for: host) }
+    }
+}
+
+/// Light / Dark / Auto for the whole app (founder 2026-12-31: dark is hard to
+/// read in sunlight). Auto follows the phone's own setting.
+enum AppAppearance: String, CaseIterable, Identifiable {
+    case system, light, dark
+    static let key = "appearance"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .system: return "Auto"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max"
+        case .dark: return "moon"
+        }
+    }
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+/// The toolbar button that switches it.
+struct AppearanceMenu: View {
+    @AppStorage(AppAppearance.key) private var appearance = AppAppearance.system.rawValue
+
+    var body: some View {
+        let current = AppAppearance(rawValue: appearance) ?? .system
+        Menu {
+            Picker("Appearance", selection: $appearance) {
+                ForEach(AppAppearance.allCases) { option in
+                    Label(option.title, systemImage: option.symbol).tag(option.rawValue)
+                }
+            }
+        } label: {
+            Label("Appearance: \(current.title)", systemImage: current.symbol)
+        }
     }
 }
